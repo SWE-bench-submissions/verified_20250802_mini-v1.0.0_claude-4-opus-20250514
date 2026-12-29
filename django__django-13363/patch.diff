@@ -1,0 +1,318 @@
+diff --git a/django/db/models/functions/datetime.py b/django/db/models/functions/datetime.py
+index b6594b043b..6828980733 100644
+--- a/django/db/models/functions/datetime.py
++++ b/django/db/models/functions/datetime.py
+@@ -292,7 +292,7 @@ class TruncDate(TruncBase):
+     def as_sql(self, compiler, connection):
+         # Cast to date rather than truncate to date.
+         lhs, lhs_params = compiler.compile(self.lhs)
+-        tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
++        tzname = self.get_tzname()
+         sql = connection.ops.datetime_cast_date_sql(lhs, tzname)
+         return sql, lhs_params
+ 
+@@ -305,7 +305,7 @@ class TruncTime(TruncBase):
+     def as_sql(self, compiler, connection):
+         # Cast to time rather than truncate to time.
+         lhs, lhs_params = compiler.compile(self.lhs)
+-        tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
++        tzname = self.get_tzname()
+         sql = connection.ops.datetime_cast_time_sql(lhs, tzname)
+         return sql, lhs_params
+ 
+diff --git a/test_aggregation.py b/test_aggregation.py
+new file mode 100644
+index 0000000000..cc8c938882
+--- /dev/null
++++ b/test_aggregation.py
+@@ -0,0 +1,86 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    TIME_ZONE='UTC',
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Count
++from django.db.models.functions import TruncDate
++import pytz
++from datetime import datetime, timedelta
++
++# Create a test model
++class TimeSlots(models.Model):
++    start_at = models.DateTimeField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TimeSlots)
++
++# Create test data across date boundaries
++ny_tz = pytz.timezone("America/New_York")
++utc_tz = pytz.UTC
++
++# Create multiple timeslots
++test_times = [
++    # Dec 31 in NY, but Jan 1 in UTC
++    ny_tz.localize(datetime(2023, 12, 31, 22, 0, 0)),  # 10 PM NY = 3 AM UTC next day
++    ny_tz.localize(datetime(2023, 12, 31, 23, 0, 0)),  # 11 PM NY = 4 AM UTC next day
++    ny_tz.localize(datetime(2023, 12, 31, 23, 30, 0)), # 11:30 PM NY = 4:30 AM UTC next day
++    # Jan 1 in both NY and UTC
++    ny_tz.localize(datetime(2024, 1, 1, 1, 0, 0)),     # 1 AM NY = 6 AM UTC same day
++    ny_tz.localize(datetime(2024, 1, 1, 2, 0, 0)),     # 2 AM NY = 7 AM UTC same day
++]
++
++for ny_time in test_times:
++    utc_time = ny_time.astimezone(utc_tz)
++    TimeSlots.objects.create(start_at=utc_time)
++    print(f"Created slot: NY={ny_time}, UTC={utc_time}")
++
++print("\n--- Aggregation with NY timezone ---")
++# This is the example from the PR description
++report = (
++    TimeSlots.objects.annotate(start_date=TruncDate("start_at", tzinfo=ny_tz))
++    .values("start_date")
++    .annotate(timeslot_count=Count("id"))
++    .values("start_date", "timeslot_count")
++    .order_by("start_date")
++)
++
++for entry in report:
++    print(f"Date: {entry['start_date']}, Count: {entry['timeslot_count']}")
++
++print("\n--- Aggregation with UTC timezone ---")
++report_utc = (
++    TimeSlots.objects.annotate(start_date=TruncDate("start_at"))
++    .values("start_date")
++    .annotate(timeslot_count=Count("id"))
++    .values("start_date", "timeslot_count")
++    .order_by("start_date")
++)
++
++for entry in report_utc:
++    print(f"Date: {entry['start_date']}, Count: {entry['timeslot_count']}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..8a65b81a3f
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,104 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    TIME_ZONE='UTC',
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models.functions import TruncDate, TruncTime
++import pytz
++from datetime import datetime
++
++# Create a test model
++class TimeSlots(models.Model):
++    start_at = models.DateTimeField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TimeSlots)
++
++# Test various timezones
++test_cases = [
++    ("America/New_York", datetime(2023, 12, 31, 23, 30, 0)),  # Near midnight
++    ("Asia/Tokyo", datetime(2023, 12, 31, 23, 30, 0)),       # Different timezone
++    ("Europe/London", datetime(2023, 6, 15, 0, 30, 0)),       # Summer time
++    ("Australia/Sydney", datetime(2023, 12, 31, 23, 30, 0)),  # Southern hemisphere
++]
++
++for tz_name, local_dt in test_cases:
++    print(f"\nTesting timezone: {tz_name}")
++    tz = pytz.timezone(tz_name)
++    
++    # Create localized datetime
++    local_datetime = tz.localize(local_dt)
++    utc_datetime = local_datetime.astimezone(pytz.UTC)
++    
++    print(f"Local datetime: {local_datetime}")
++    print(f"UTC datetime: {utc_datetime}")
++    
++    # Clear and create test data
++    TimeSlots.objects.all().delete()
++    TimeSlots.objects.create(start_at=utc_datetime)
++    
++    # Test TruncDate
++    result_with_tz = TimeSlots.objects.annotate(
++        start_date=TruncDate("start_at", tzinfo=tz)
++    ).values("start_date").first()
++    
++    result_utc = TimeSlots.objects.annotate(
++        start_date=TruncDate("start_at")
++    ).values("start_date").first()
++    
++    print(f"TruncDate with {tz_name}: {result_with_tz['start_date']}")
++    print(f"TruncDate with UTC: {result_utc['start_date']}")
++    
++    # Test TruncTime
++    result_time_with_tz = TimeSlots.objects.annotate(
++        start_time=TruncTime("start_at", tzinfo=tz)
++    ).values("start_time").first()
++    
++    result_time_utc = TimeSlots.objects.annotate(
++        start_time=TruncTime("start_at")
++    ).values("start_time").first()
++    
++    print(f"TruncTime with {tz_name}: {result_time_with_tz['start_time']}")
++    print(f"TruncTime with UTC: {result_time_utc['start_time']}")
++
++# Test with USE_TZ=False
++print("\n\nTesting with USE_TZ=False:")
++settings.USE_TZ = False
++
++TimeSlots.objects.all().delete()
++TimeSlots.objects.create(start_at=datetime(2023, 12, 31, 23, 30, 0))
++
++result = TimeSlots.objects.annotate(
++    start_date=TruncDate("start_at")
++).values("start_date").first()
++print(f"TruncDate result: {result['start_date']}")
++
++result_time = TimeSlots.objects.annotate(
++    start_time=TruncTime("start_at")
++).values("start_time").first()
++print(f"TruncTime result: {result_time['start_time']}")
+diff --git a/test_trunc_tzinfo.py b/test_trunc_tzinfo.py
+new file mode 100644
+index 0000000000..6167edf53a
+--- /dev/null
++++ b/test_trunc_tzinfo.py
+@@ -0,0 +1,88 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    TIME_ZONE='UTC',
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Count
++from django.db.models.functions import TruncDate, TruncTime
++import pytz
++from datetime import datetime
++
++# Create a test model
++class TimeSlots(models.Model):
++    start_at = models.DateTimeField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TimeSlots)
++
++# Create test data
++ny_tz = pytz.timezone("America/New_York")
++utc_tz = pytz.UTC
++
++# Create a datetime that's 11 PM in New York on Dec 31, which is 4 AM UTC on Jan 1
++ny_datetime = ny_tz.localize(datetime(2023, 12, 31, 23, 0, 0))
++utc_datetime = ny_datetime.astimezone(utc_tz)
++
++print(f"NY datetime: {ny_datetime}")
++print(f"UTC datetime: {utc_datetime}")
++
++# Save to database (will be stored in UTC)
++TimeSlots.objects.create(start_at=utc_datetime)
++
++# Test TruncDate with tzinfo parameter
++print("\nTesting TruncDate with tzinfo parameter:")
++result = (
++    TimeSlots.objects.annotate(start_date=TruncDate("start_at", tzinfo=ny_tz))
++    .values("start_date")
++    .first()
++)
++print(f"Result with NY timezone (should be 2023-12-31): {result['start_date']}")
++
++# Test without tzinfo (uses default timezone)
++result_default = (
++    TimeSlots.objects.annotate(start_date=TruncDate("start_at"))
++    .values("start_date")
++    .first()
++)
++print(f"Result with default timezone (UTC, should be 2024-01-01): {result_default['start_date']}")
++
++# Test TruncTime with tzinfo parameter
++print("\nTesting TruncTime with tzinfo parameter:")
++result_time = (
++    TimeSlots.objects.annotate(start_time=TruncTime("start_at", tzinfo=ny_tz))
++    .values("start_time")
++    .first()
++)
++print(f"Result time with NY timezone (should be 23:00:00): {result_time['start_time']}")
++
++result_time_default = (
++    TimeSlots.objects.annotate(start_time=TruncTime("start_at"))
++    .values("start_time")
++    .first()
++)
++print(f"Result time with default timezone (UTC, should be 04:00:00): {result_time_default['start_time']}")

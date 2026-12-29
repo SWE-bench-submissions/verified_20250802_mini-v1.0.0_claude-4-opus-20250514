@@ -1,0 +1,250 @@
+diff --git a/django/db/models/base.py b/django/db/models/base.py
+index 8ea6c05ef9..24453e218a 100644
+--- a/django/db/models/base.py
++++ b/django/db/models/base.py
+@@ -202,7 +202,7 @@ class ModelBase(type):
+                 continue
+             # Locate OneToOneField instances.
+             for field in base._meta.local_fields:
+-                if isinstance(field, OneToOneField):
++                if isinstance(field, OneToOneField) and field.remote_field.parent_link:
+                     related = resolve_relation(new_class, field.remote_field.model)
+                     parent_links[make_model_tuple(related)] = field
+ 
+diff --git a/test_final_verification.py b/test_final_verification.py
+new file mode 100644
+index 0000000000..7c9de0926c
+--- /dev/null
++++ b/test_final_verification.py
+@@ -0,0 +1,43 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++
++print("Testing Django MTI parent_link behavior after fix...")
++print("=" * 60)
++
++# The original issue from the PR
++class Document(models.Model):
++    class Meta:
++        app_label = 'test_app'
++
++class Picking(Document):
++    # This order should now work (it didn't before the fix)
++    document_ptr = models.OneToOneField(Document, on_delete=models.CASCADE, parent_link=True, related_name='+')
++    origin = models.OneToOneField(Document, related_name='picking', on_delete=models.PROTECT)
++    
++    class Meta:
++        app_label = 'test_app'
++
++print("[OK] Successfully created Picking model with parent_link field defined first")
++print("[OK] The order of OneToOneField declarations no longer matters")
++print("\nFix verified: Only OneToOneFields with parent_link=True are considered as parent links")
+diff --git a/test_mti_edge_cases.py b/test_mti_edge_cases.py
+new file mode 100644
+index 0000000000..6ff9b9fe51
+--- /dev/null
++++ b/test_mti_edge_cases.py
+@@ -0,0 +1,103 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++
++# Test case 1: Multiple OneToOneFields with explicit parent_link in different orders
++try:
++    class BaseDoc1(models.Model):
++        class Meta:
++            app_label = 'test_app'
++
++    class ChildDoc1(BaseDoc1):
++        # Three OneToOneFields, parent_link in the middle
++        ref1 = models.OneToOneField(BaseDoc1, related_name='ref1', on_delete=models.PROTECT)
++        base_doc1_ptr = models.OneToOneField(BaseDoc1, on_delete=models.CASCADE, parent_link=True, related_name='+')
++        ref2 = models.OneToOneField(BaseDoc1, related_name='ref2', on_delete=models.PROTECT)
++        
++        class Meta:
++            app_label = 'test_app'
++    
++    print("Edge Test 1 PASSED: Multiple OneToOneFields with parent_link in middle")
++except Exception as e:
++    print(f"Edge Test 1 FAILED: {type(e).__name__}: {e}")
++
++# Test case 2: Multiple inheritance levels
++try:
++    class Level1(models.Model):
++        class Meta:
++            app_label = 'test_app'
++
++    class Level2(Level1):
++        class Meta:
++            app_label = 'test_app'
++
++    class Level3(Level2):
++        # Add extra OneToOneField to grandparent
++        extra_ref = models.OneToOneField(Level1, related_name='level3_ref', on_delete=models.PROTECT)
++        
++        class Meta:
++            app_label = 'test_app'
++    
++    print("Edge Test 2 PASSED: Multiple inheritance levels with extra OneToOneField")
++except Exception as e:
++    print(f"Edge Test 2 FAILED: {type(e).__name__}: {e}")
++
++# Test case 3: Abstract base with OneToOneField
++try:
++    class AbstractBase(models.Model):
++        ref_field = models.OneToOneField('self', null=True, on_delete=models.SET_NULL)
++        
++        class Meta:
++            app_label = 'test_app'
++            abstract = True
++
++    class ConcreteChild(AbstractBase):
++        class Meta:
++            app_label = 'test_app'
++    
++    print("Edge Test 3 PASSED: Abstract base with OneToOneField")
++except Exception as e:
++    print(f"Edge Test 3 FAILED: {type(e).__name__}: {e}")
++
++# Test case 4: Wrong parent_link usage (should fail)
++try:
++    class WrongBase(models.Model):
++        class Meta:
++            app_label = 'test_app'
++
++    class OtherModel(models.Model):
++        class Meta:
++            app_label = 'test_app'
++
++    class WrongChild(WrongBase):
++        # parent_link to wrong model should fail
++        wrong_ptr = models.OneToOneField(OtherModel, on_delete=models.CASCADE, parent_link=True)
++        
++        class Meta:
++            app_label = 'test_app'
++    
++    print("Edge Test 4 FAILED: Should have raised error for wrong parent_link target")
++except Exception as e:
++    print(f"Edge Test 4 PASSED: Correctly raised {type(e).__name__} for wrong parent_link target")
++
++print("\nAll tests completed!")
+diff --git a/test_mti_issue.py b/test_mti_issue.py
+new file mode 100644
+index 0000000000..15df620fb4
+--- /dev/null
++++ b/test_mti_issue.py
+@@ -0,0 +1,73 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++
++# Test case 1: This should fail according to the PR
++try:
++    class Document(models.Model):
++        class Meta:
++            app_label = 'test_app'
++
++    class Picking1(Document):
++        document_ptr = models.OneToOneField(Document, on_delete=models.CASCADE, parent_link=True, related_name='+')
++        origin = models.OneToOneField(Document, related_name='picking1', on_delete=models.PROTECT)
++        
++        class Meta:
++            app_label = 'test_app'
++    
++    print("Test 1 PASSED: No error when parent_link field is defined first")
++except Exception as e:
++    print(f"Test 1 FAILED: {type(e).__name__}: {e}")
++
++# Test case 2: This should work according to the PR
++try:
++    class Document2(models.Model):
++        class Meta:
++            app_label = 'test_app'
++
++    class Picking2(Document2):
++        origin = models.OneToOneField(Document2, related_name='picking2', on_delete=models.PROTECT)
++        document_ptr = models.OneToOneField(Document2, on_delete=models.CASCADE, parent_link=True, related_name='+')
++        
++        class Meta:
++            app_label = 'test_app'
++    
++    print("Test 2 PASSED: No error when parent_link field is defined second")
++except Exception as e:
++    print(f"Test 2 FAILED: {type(e).__name__}: {e}")
++
++# Test case 3: Without explicit parent_link field
++try:
++    class Document3(models.Model):
++        class Meta:
++            app_label = 'test_app'
++
++    class Picking3(Document3):
++        origin = models.OneToOneField(Document3, related_name='picking3', on_delete=models.PROTECT)
++        
++        class Meta:
++            app_label = 'test_app'
++    
++    print("Test 3 PASSED: No error with implicit parent_link")
++except Exception as e:
++    print(f"Test 3 FAILED: {type(e).__name__}: {e}")

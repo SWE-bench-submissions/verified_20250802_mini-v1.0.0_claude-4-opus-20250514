@@ -1,0 +1,982 @@
+diff --git a/check_equality.py b/check_equality.py
+new file mode 100644
+index 0000000000..2c28c5f826
+--- /dev/null
++++ b/check_equality.py
+@@ -0,0 +1,29 @@
++from sympy import Symbol, Mul, Add, Pow
++from sympy.abc import a, b, c
++
++# Test helper functions from the test file
++def _Mul(a, b):
++    return Mul(a, b, evaluate=False)
++
++def _Pow(a, b):
++    return Pow(a, b, evaluate=False)
++
++# What the test expects
++expected = _Mul(a + b, _Pow(c, -1))
++print(f"Test expects: {expected}")
++print(f"Type: {type(expected)}")
++
++# What our fix produces
++result = (a + b) / c
++print(f"\nOur fix produces: {result}")
++print(f"Type: {type(result)}")
++
++# Are they equal?
++print(f"\nDirect equality: {result == expected}")
++print(f"Simplified equality: {result.simplify() == expected.simplify()}")
++print(f"Difference: {result - expected}")
++print(f"Difference simplified: {(result - expected).simplify()}")
++
++# Check the args
++print(f"\nExpected args: {expected.args}")
++print(f"Result args: {result.args}")
+diff --git a/debug_fraction.py b/debug_fraction.py
+new file mode 100644
+index 0000000000..90d94ecb5d
+--- /dev/null
++++ b/debug_fraction.py
+@@ -0,0 +1,39 @@
++import sympy
++
++# Let's manually create what the parser should create
++# For the expression: \frac{\frac{a^3+b}{c}}{\frac{1}{c^2}}
++
++a, b, c = sympy.symbols('a b c')
++
++# Numerator: (a^3 + b)/c
++numerator = (a**3 + b) / c
++
++# Denominator: 1/c^2
++denominator = 1 / (c**2)
++
++# The full fraction using different approaches
++print("Method 1 - Direct division:")
++result1 = numerator / denominator
++print(f"Result: {result1}")
++
++print("\nMethod 2 - Using Mul and Pow (current parser approach):")
++# This is what the parser currently does
++inverse_denom = sympy.Pow(denominator, -1, evaluate=False)
++result2 = sympy.Mul(numerator, inverse_denom, evaluate=False)
++print(f"Result: {result2}")
++print(f"String representation: {str(result2)}")
++
++print("\nMethod 3 - Using Rational/Div:")
++result3 = sympy.Mul(numerator, sympy.Pow(denominator, -1), evaluate=False)
++print(f"Result: {result3}")
++
++# Let's see what happens when we don't use evaluate=False
++print("\nWithout evaluate=False:")
++result4 = numerator * (denominator**-1)
++print(f"Result: {result4}")
++
++# Check the actual issue
++print("\nThe issue:")
++print(f"denominator = {denominator}")
++print(f"1/denominator with Pow(-1, evaluate=False) = {sympy.Pow(denominator, -1, evaluate=False)}")
++print(f"When multiplied: {sympy.Mul(numerator, sympy.Pow(denominator, -1, evaluate=False), evaluate=False)}")
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..46b1931e04
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,29 @@
++import sympy
++
++# Simulate the exact issue from the PR
++a, b, c = sympy.symbols('a b c')
++
++# The problematic expression: \frac{\frac{a^3+b}{c}}{\frac{1}{c^2}}
++# With our fix:
++expr_top = (a**3 + b) / c
++expr_bot = 1 / (c**2)
++result = expr_top / expr_bot
++
++print("Original issue from PR:")
++print(f"LaTeX: \\frac{{\\frac{{a^3+b}}{{c}}}}{{\\frac{{1}}{{c^2}}}}")
++print(f"Our result: {result}")
++print(f"Expected: ((a**3 + b)/c)/(1/(c**2))")
++
++# Check if it matches the expected result
++expected_str = "((a**3 + b)/c)/(1/(c**2))"
++expected = sympy.sympify(expected_str)
++print(f"\nExpected value: {expected}")
++print(f"Are they equal? {result == expected}")
++print(f"Simplified difference: {(result - expected).simplify()}")
++
++# Also check the problematic output mentioned in PR
++print(f"\nThe PR mentioned wrong output was: ((a**3 + b)/c)/1/(c**2)")
++wrong = sympy.sympify("((a**3 + b)/c)/1/(c**2)")
++print(f"Wrong value: {wrong}")
++print(f"Is our result different from wrong? {result != wrong}")
++print(f"Difference from wrong: {(result - wrong).simplify()}")
+diff --git a/fix_frac.py b/fix_frac.py
+new file mode 100644
+index 0000000000..138419caf7
+--- /dev/null
++++ b/fix_frac.py
+@@ -0,0 +1,35 @@
++import sys
++
++# Read the file
++with open('sympy/parsing/latex/_parse_latex_antlr.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and replace the convert_frac function's return logic
++in_convert_frac = False
++i = 0
++while i < len(lines):
++    if 'def convert_frac(frac):' in lines[i]:
++        in_convert_frac = True
++    elif in_convert_frac and '    expr_top = convert_expr(frac.upper)' in lines[i]:
++        # Found the section to replace
++        # Replace lines 383-389 with the fixed version
++        j = i
++        while j < len(lines) and '        return sympy.Mul(expr_top, inverse_denom, evaluate=False)' not in lines[j]:
++            j += 1
++        
++        # Replace with the fixed code
++        new_lines = [
++            '    expr_top = convert_expr(frac.upper)\n',
++            '    expr_bot = convert_expr(frac.lower)\n',
++            '    return expr_top / expr_bot\n'
++        ]
++        
++        lines = lines[:i] + new_lines + lines[j+1:]
++        break
++    i += 1
++
++# Write the fixed file
++with open('sympy/parsing/latex/_parse_latex_antlr.py', 'w') as f:
++    f.writelines(lines)
++
++print("Fixed the convert_frac function")
+diff --git a/fix_test.py b/fix_test.py
+new file mode 100644
+index 0000000000..557ed75ea6
+--- /dev/null
++++ b/fix_test.py
+@@ -0,0 +1,34 @@
++import sympy
++
++# The core issue: when we have a fraction in the denominator
++a, b, c = sympy.symbols('a b c')
++
++# What the parser creates for 1/c^2
++denom_frac = sympy.Pow(c, -2, evaluate=True)  # This is c**(-2)
++print(f"Denominator fraction: {denom_frac}")
++
++# What happens with current approach
++inverse = sympy.Pow(denom_frac, -1, evaluate=False)
++print(f"Inverse with evaluate=False: {inverse}")
++print(f"Type: {type(inverse)}")
++
++# The fix: we should use division instead of Mul with Pow
++numerator = (a**3 + b) / c
++
++print("\nCurrent approach (wrong):")
++result_wrong = sympy.Mul(numerator, inverse, evaluate=False)
++print(f"Result: {result_wrong}")
++
++print("\nFixed approach (using division):")
++# Instead of Mul(top, Pow(bot, -1)), use Mul(top, Pow(bot, -1), evaluate=True) 
++# or better yet, use division
++from sympy.core.mul import Mul
++from sympy.core.power import Pow
++
++# Option 1: Force evaluation
++result_fix1 = numerator / denom_frac
++print(f"Option 1 (direct division): {result_fix1}")
++
++# Option 2: Use sympy's division
++result_fix2 = sympy.Mul(numerator, sympy.Pow(denom_frac, -1), evaluate=True)
++print(f"Option 2 (Mul with evaluate=True): {result_fix2}")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..5eba5c43eb
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,11 @@
++from sympy.parsing.latex import parse_latex
++
++# Test the problematic expression
++latex_expr = "\\frac{\\frac{a^3+b}{c}}{\\frac{1}{c^2}}"
++result = parse_latex(latex_expr)
++print(f"Input LaTeX: {latex_expr}")
++print(f"Parsed result: {result}")
++print(f"Expected: ((a**3 + b)/c)/(1/(c**2))")
++
++# Let's also check the string representation to see the issue more clearly
++print(f"\nString representation: {str(result)}")
+diff --git a/sympy/parsing/latex/_parse_latex_antlr.py b/sympy/parsing/latex/_parse_latex_antlr.py
+index 2e4a45ad20..c8936ee262 100644
+--- a/sympy/parsing/latex/_parse_latex_antlr.py
++++ b/sympy/parsing/latex/_parse_latex_antlr.py
+@@ -382,11 +382,7 @@ def convert_frac(frac):
+ 
+     expr_top = convert_expr(frac.upper)
+     expr_bot = convert_expr(frac.lower)
+-    inverse_denom = sympy.Pow(expr_bot, -1, evaluate=False)
+-    if expr_top == 1:
+-        return inverse_denom
+-    else:
+-        return sympy.Mul(expr_top, inverse_denom, evaluate=False)
++    return expr_top / expr_bot
+ 
+ def convert_binom(binom):
+     expr_n = convert_expr(binom.n)
+diff --git a/sympy/parsing/latex/_parse_latex_antlr.py.backup b/sympy/parsing/latex/_parse_latex_antlr.py.backup
+new file mode 100644
+index 0000000000..2e4a45ad20
+--- /dev/null
++++ b/sympy/parsing/latex/_parse_latex_antlr.py.backup
+@@ -0,0 +1,594 @@
++# Ported from latex2sympy by @augustt198
++# https://github.com/augustt198/latex2sympy
++# See license in LICENSE.txt
++
++import sympy
++from sympy.external import import_module
++from sympy.printing.str import StrPrinter
++from sympy.physics.quantum.state import Bra, Ket
++
++from .errors import LaTeXParsingError
++
++
++LaTeXParser = LaTeXLexer = MathErrorListener = None
++
++try:
++    LaTeXParser = import_module('sympy.parsing.latex._antlr.latexparser',
++                                import_kwargs={'fromlist': ['LaTeXParser']}).LaTeXParser
++    LaTeXLexer = import_module('sympy.parsing.latex._antlr.latexlexer',
++                               import_kwargs={'fromlist': ['LaTeXLexer']}).LaTeXLexer
++except Exception:
++    pass
++
++ErrorListener = import_module('antlr4.error.ErrorListener',
++                              warn_not_installed=True,
++                              import_kwargs={'fromlist': ['ErrorListener']}
++                              )
++
++
++
++if ErrorListener:
++    class MathErrorListener(ErrorListener.ErrorListener):  # type: ignore
++        def __init__(self, src):
++            super(ErrorListener.ErrorListener, self).__init__()
++            self.src = src
++
++        def syntaxError(self, recog, symbol, line, col, msg, e):
++            fmt = "%s\n%s\n%s"
++            marker = "~" * col + "^"
++
++            if msg.startswith("missing"):
++                err = fmt % (msg, self.src, marker)
++            elif msg.startswith("no viable"):
++                err = fmt % ("I expected something else here", self.src, marker)
++            elif msg.startswith("mismatched"):
++                names = LaTeXParser.literalNames
++                expected = [
++                    names[i] for i in e.getExpectedTokens() if i < len(names)
++                ]
++                if len(expected) < 10:
++                    expected = " ".join(expected)
++                    err = (fmt % ("I expected one of these: " + expected, self.src,
++                                  marker))
++                else:
++                    err = (fmt % ("I expected something else here", self.src,
++                                  marker))
++            else:
++                err = fmt % ("I don't understand this", self.src, marker)
++            raise LaTeXParsingError(err)
++
++
++def parse_latex(sympy):
++    antlr4 = import_module('antlr4', warn_not_installed=True)
++
++    if None in [antlr4, MathErrorListener]:
++        raise ImportError("LaTeX parsing requires the antlr4 python package,"
++                          " provided by pip (antlr4-python2-runtime or"
++                          " antlr4-python3-runtime) or"
++                          " conda (antlr-python-runtime)")
++
++    matherror = MathErrorListener(sympy)
++
++    stream = antlr4.InputStream(sympy)
++    lex = LaTeXLexer(stream)
++    lex.removeErrorListeners()
++    lex.addErrorListener(matherror)
++
++    tokens = antlr4.CommonTokenStream(lex)
++    parser = LaTeXParser(tokens)
++
++    # remove default console error listener
++    parser.removeErrorListeners()
++    parser.addErrorListener(matherror)
++
++    relation = parser.math().relation()
++    expr = convert_relation(relation)
++
++    return expr
++
++
++def convert_relation(rel):
++    if rel.expr():
++        return convert_expr(rel.expr())
++
++    lh = convert_relation(rel.relation(0))
++    rh = convert_relation(rel.relation(1))
++    if rel.LT():
++        return sympy.StrictLessThan(lh, rh)
++    elif rel.LTE():
++        return sympy.LessThan(lh, rh)
++    elif rel.GT():
++        return sympy.StrictGreaterThan(lh, rh)
++    elif rel.GTE():
++        return sympy.GreaterThan(lh, rh)
++    elif rel.EQUAL():
++        return sympy.Eq(lh, rh)
++    elif rel.NEQ():
++        return sympy.Ne(lh, rh)
++
++
++def convert_expr(expr):
++    return convert_add(expr.additive())
++
++
++def convert_add(add):
++    if add.ADD():
++        lh = convert_add(add.additive(0))
++        rh = convert_add(add.additive(1))
++        return sympy.Add(lh, rh, evaluate=False)
++    elif add.SUB():
++        lh = convert_add(add.additive(0))
++        rh = convert_add(add.additive(1))
++        return sympy.Add(lh, sympy.Mul(-1, rh, evaluate=False),
++                         evaluate=False)
++    else:
++        return convert_mp(add.mp())
++
++
++def convert_mp(mp):
++    if hasattr(mp, 'mp'):
++        mp_left = mp.mp(0)
++        mp_right = mp.mp(1)
++    else:
++        mp_left = mp.mp_nofunc(0)
++        mp_right = mp.mp_nofunc(1)
++
++    if mp.MUL() or mp.CMD_TIMES() or mp.CMD_CDOT():
++        lh = convert_mp(mp_left)
++        rh = convert_mp(mp_right)
++        return sympy.Mul(lh, rh, evaluate=False)
++    elif mp.DIV() or mp.CMD_DIV() or mp.COLON():
++        lh = convert_mp(mp_left)
++        rh = convert_mp(mp_right)
++        return sympy.Mul(lh, sympy.Pow(rh, -1, evaluate=False), evaluate=False)
++    else:
++        if hasattr(mp, 'unary'):
++            return convert_unary(mp.unary())
++        else:
++            return convert_unary(mp.unary_nofunc())
++
++
++def convert_unary(unary):
++    if hasattr(unary, 'unary'):
++        nested_unary = unary.unary()
++    else:
++        nested_unary = unary.unary_nofunc()
++    if hasattr(unary, 'postfix_nofunc'):
++        first = unary.postfix()
++        tail = unary.postfix_nofunc()
++        postfix = [first] + tail
++    else:
++        postfix = unary.postfix()
++
++    if unary.ADD():
++        return convert_unary(nested_unary)
++    elif unary.SUB():
++        numabs = convert_unary(nested_unary)
++        # Use Integer(-n) instead of Mul(-1, n)
++        return -numabs
++    elif postfix:
++        return convert_postfix_list(postfix)
++
++
++def convert_postfix_list(arr, i=0):
++    if i >= len(arr):
++        raise LaTeXParsingError("Index out of bounds")
++
++    res = convert_postfix(arr[i])
++    if isinstance(res, sympy.Expr):
++        if i == len(arr) - 1:
++            return res  # nothing to multiply by
++        else:
++            if i > 0:
++                left = convert_postfix(arr[i - 1])
++                right = convert_postfix(arr[i + 1])
++                if isinstance(left, sympy.Expr) and isinstance(
++                        right, sympy.Expr):
++                    left_syms = convert_postfix(arr[i - 1]).atoms(sympy.Symbol)
++                    right_syms = convert_postfix(arr[i + 1]).atoms(
++                        sympy.Symbol)
++                    # if the left and right sides contain no variables and the
++                    # symbol in between is 'x', treat as multiplication.
++                    if len(left_syms) == 0 and len(right_syms) == 0 and str(
++                            res) == "x":
++                        return convert_postfix_list(arr, i + 1)
++            # multiply by next
++            return sympy.Mul(
++                res, convert_postfix_list(arr, i + 1), evaluate=False)
++    else:  # must be derivative
++        wrt = res[0]
++        if i == len(arr) - 1:
++            raise LaTeXParsingError("Expected expression for derivative")
++        else:
++            expr = convert_postfix_list(arr, i + 1)
++            return sympy.Derivative(expr, wrt)
++
++
++def do_subs(expr, at):
++    if at.expr():
++        at_expr = convert_expr(at.expr())
++        syms = at_expr.atoms(sympy.Symbol)
++        if len(syms) == 0:
++            return expr
++        elif len(syms) > 0:
++            sym = next(iter(syms))
++            return expr.subs(sym, at_expr)
++    elif at.equality():
++        lh = convert_expr(at.equality().expr(0))
++        rh = convert_expr(at.equality().expr(1))
++        return expr.subs(lh, rh)
++
++
++def convert_postfix(postfix):
++    if hasattr(postfix, 'exp'):
++        exp_nested = postfix.exp()
++    else:
++        exp_nested = postfix.exp_nofunc()
++
++    exp = convert_exp(exp_nested)
++    for op in postfix.postfix_op():
++        if op.BANG():
++            if isinstance(exp, list):
++                raise LaTeXParsingError("Cannot apply postfix to derivative")
++            exp = sympy.factorial(exp, evaluate=False)
++        elif op.eval_at():
++            ev = op.eval_at()
++            at_b = None
++            at_a = None
++            if ev.eval_at_sup():
++                at_b = do_subs(exp, ev.eval_at_sup())
++            if ev.eval_at_sub():
++                at_a = do_subs(exp, ev.eval_at_sub())
++            if at_b is not None and at_a is not None:
++                exp = sympy.Add(at_b, -1 * at_a, evaluate=False)
++            elif at_b is not None:
++                exp = at_b
++            elif at_a is not None:
++                exp = at_a
++
++    return exp
++
++
++def convert_exp(exp):
++    if hasattr(exp, 'exp'):
++        exp_nested = exp.exp()
++    else:
++        exp_nested = exp.exp_nofunc()
++
++    if exp_nested:
++        base = convert_exp(exp_nested)
++        if isinstance(base, list):
++            raise LaTeXParsingError("Cannot raise derivative to power")
++        if exp.atom():
++            exponent = convert_atom(exp.atom())
++        elif exp.expr():
++            exponent = convert_expr(exp.expr())
++        return sympy.Pow(base, exponent, evaluate=False)
++    else:
++        if hasattr(exp, 'comp'):
++            return convert_comp(exp.comp())
++        else:
++            return convert_comp(exp.comp_nofunc())
++
++
++def convert_comp(comp):
++    if comp.group():
++        return convert_expr(comp.group().expr())
++    elif comp.abs_group():
++        return sympy.Abs(convert_expr(comp.abs_group().expr()), evaluate=False)
++    elif comp.atom():
++        return convert_atom(comp.atom())
++    elif comp.frac():
++        return convert_frac(comp.frac())
++    elif comp.binom():
++        return convert_binom(comp.binom())
++    elif comp.floor():
++        return convert_floor(comp.floor())
++    elif comp.ceil():
++        return convert_ceil(comp.ceil())
++    elif comp.func():
++        return convert_func(comp.func())
++
++
++def convert_atom(atom):
++    if atom.LETTER():
++        subscriptName = ''
++        if atom.subexpr():
++            subscript = None
++            if atom.subexpr().expr():  # subscript is expr
++                subscript = convert_expr(atom.subexpr().expr())
++            else:  # subscript is atom
++                subscript = convert_atom(atom.subexpr().atom())
++            subscriptName = '_{' + StrPrinter().doprint(subscript) + '}'
++        return sympy.Symbol(atom.LETTER().getText() + subscriptName)
++    elif atom.SYMBOL():
++        s = atom.SYMBOL().getText()[1:]
++        if s == "infty":
++            return sympy.oo
++        else:
++            if atom.subexpr():
++                subscript = None
++                if atom.subexpr().expr():  # subscript is expr
++                    subscript = convert_expr(atom.subexpr().expr())
++                else:  # subscript is atom
++                    subscript = convert_atom(atom.subexpr().atom())
++                subscriptName = StrPrinter().doprint(subscript)
++                s += '_{' + subscriptName + '}'
++            return sympy.Symbol(s)
++    elif atom.NUMBER():
++        s = atom.NUMBER().getText().replace(",", "")
++        return sympy.Number(s)
++    elif atom.DIFFERENTIAL():
++        var = get_differential_var(atom.DIFFERENTIAL())
++        return sympy.Symbol('d' + var.name)
++    elif atom.mathit():
++        text = rule2text(atom.mathit().mathit_text())
++        return sympy.Symbol(text)
++    elif atom.bra():
++        val = convert_expr(atom.bra().expr())
++        return Bra(val)
++    elif atom.ket():
++        val = convert_expr(atom.ket().expr())
++        return Ket(val)
++
++
++def rule2text(ctx):
++    stream = ctx.start.getInputStream()
++    # starting index of starting token
++    startIdx = ctx.start.start
++    # stopping index of stopping token
++    stopIdx = ctx.stop.stop
++
++    return stream.getText(startIdx, stopIdx)
++
++
++def convert_frac(frac):
++    diff_op = False
++    partial_op = False
++    lower_itv = frac.lower.getSourceInterval()
++    lower_itv_len = lower_itv[1] - lower_itv[0] + 1
++    if (frac.lower.start == frac.lower.stop
++            and frac.lower.start.type == LaTeXLexer.DIFFERENTIAL):
++        wrt = get_differential_var_str(frac.lower.start.text)
++        diff_op = True
++    elif (lower_itv_len == 2 and frac.lower.start.type == LaTeXLexer.SYMBOL
++          and frac.lower.start.text == '\\partial'
++          and (frac.lower.stop.type == LaTeXLexer.LETTER
++               or frac.lower.stop.type == LaTeXLexer.SYMBOL)):
++        partial_op = True
++        wrt = frac.lower.stop.text
++        if frac.lower.stop.type == LaTeXLexer.SYMBOL:
++            wrt = wrt[1:]
++
++    if diff_op or partial_op:
++        wrt = sympy.Symbol(wrt)
++        if (diff_op and frac.upper.start == frac.upper.stop
++                and frac.upper.start.type == LaTeXLexer.LETTER
++                and frac.upper.start.text == 'd'):
++            return [wrt]
++        elif (partial_op and frac.upper.start == frac.upper.stop
++              and frac.upper.start.type == LaTeXLexer.SYMBOL
++              and frac.upper.start.text == '\\partial'):
++            return [wrt]
++        upper_text = rule2text(frac.upper)
++
++        expr_top = None
++        if diff_op and upper_text.startswith('d'):
++            expr_top = parse_latex(upper_text[1:])
++        elif partial_op and frac.upper.start.text == '\\partial':
++            expr_top = parse_latex(upper_text[len('\\partial'):])
++        if expr_top:
++            return sympy.Derivative(expr_top, wrt)
++
++    expr_top = convert_expr(frac.upper)
++    expr_bot = convert_expr(frac.lower)
++    inverse_denom = sympy.Pow(expr_bot, -1, evaluate=False)
++    if expr_top == 1:
++        return inverse_denom
++    else:
++        return sympy.Mul(expr_top, inverse_denom, evaluate=False)
++
++def convert_binom(binom):
++    expr_n = convert_expr(binom.n)
++    expr_k = convert_expr(binom.k)
++    return sympy.binomial(expr_n, expr_k, evaluate=False)
++
++def convert_floor(floor):
++    val = convert_expr(floor.val)
++    return sympy.floor(val, evaluate=False)
++
++def convert_ceil(ceil):
++    val = convert_expr(ceil.val)
++    return sympy.ceiling(val, evaluate=False)
++
++def convert_func(func):
++    if func.func_normal():
++        if func.L_PAREN():  # function called with parenthesis
++            arg = convert_func_arg(func.func_arg())
++        else:
++            arg = convert_func_arg(func.func_arg_noparens())
++
++        name = func.func_normal().start.text[1:]
++
++        # change arc<trig> -> a<trig>
++        if name in [
++                "arcsin", "arccos", "arctan", "arccsc", "arcsec", "arccot"
++        ]:
++            name = "a" + name[3:]
++            expr = getattr(sympy.functions, name)(arg, evaluate=False)
++        if name in ["arsinh", "arcosh", "artanh"]:
++            name = "a" + name[2:]
++            expr = getattr(sympy.functions, name)(arg, evaluate=False)
++
++        if name == "exp":
++            expr = sympy.exp(arg, evaluate=False)
++
++        if (name == "log" or name == "ln"):
++            if func.subexpr():
++                if func.subexpr().expr():
++                    base = convert_expr(func.subexpr().expr())
++                else:
++                    base = convert_atom(func.subexpr().atom())
++            elif name == "log":
++                base = 10
++            elif name == "ln":
++                base = sympy.E
++            expr = sympy.log(arg, base, evaluate=False)
++
++        func_pow = None
++        should_pow = True
++        if func.supexpr():
++            if func.supexpr().expr():
++                func_pow = convert_expr(func.supexpr().expr())
++            else:
++                func_pow = convert_atom(func.supexpr().atom())
++
++        if name in [
++                "sin", "cos", "tan", "csc", "sec", "cot", "sinh", "cosh",
++                "tanh"
++        ]:
++            if func_pow == -1:
++                name = "a" + name
++                should_pow = False
++            expr = getattr(sympy.functions, name)(arg, evaluate=False)
++
++        if func_pow and should_pow:
++            expr = sympy.Pow(expr, func_pow, evaluate=False)
++
++        return expr
++    elif func.LETTER() or func.SYMBOL():
++        if func.LETTER():
++            fname = func.LETTER().getText()
++        elif func.SYMBOL():
++            fname = func.SYMBOL().getText()[1:]
++        fname = str(fname)  # can't be unicode
++        if func.subexpr():
++            subscript = None
++            if func.subexpr().expr():  # subscript is expr
++                subscript = convert_expr(func.subexpr().expr())
++            else:  # subscript is atom
++                subscript = convert_atom(func.subexpr().atom())
++            subscriptName = StrPrinter().doprint(subscript)
++            fname += '_{' + subscriptName + '}'
++        input_args = func.args()
++        output_args = []
++        while input_args.args():  # handle multiple arguments to function
++            output_args.append(convert_expr(input_args.expr()))
++            input_args = input_args.args()
++        output_args.append(convert_expr(input_args.expr()))
++        return sympy.Function(fname)(*output_args)
++    elif func.FUNC_INT():
++        return handle_integral(func)
++    elif func.FUNC_SQRT():
++        expr = convert_expr(func.base)
++        if func.root:
++            r = convert_expr(func.root)
++            return sympy.root(expr, r, evaluate=False)
++        else:
++            return sympy.sqrt(expr, evaluate=False)
++    elif func.FUNC_OVERLINE():
++        expr = convert_expr(func.base)
++        return sympy.conjugate(expr, evaluate=False)
++    elif func.FUNC_SUM():
++        return handle_sum_or_prod(func, "summation")
++    elif func.FUNC_PROD():
++        return handle_sum_or_prod(func, "product")
++    elif func.FUNC_LIM():
++        return handle_limit(func)
++
++
++def convert_func_arg(arg):
++    if hasattr(arg, 'expr'):
++        return convert_expr(arg.expr())
++    else:
++        return convert_mp(arg.mp_nofunc())
++
++
++def handle_integral(func):
++    if func.additive():
++        integrand = convert_add(func.additive())
++    elif func.frac():
++        integrand = convert_frac(func.frac())
++    else:
++        integrand = 1
++
++    int_var = None
++    if func.DIFFERENTIAL():
++        int_var = get_differential_var(func.DIFFERENTIAL())
++    else:
++        for sym in integrand.atoms(sympy.Symbol):
++            s = str(sym)
++            if len(s) > 1 and s[0] == 'd':
++                if s[1] == '\\':
++                    int_var = sympy.Symbol(s[2:])
++                else:
++                    int_var = sympy.Symbol(s[1:])
++                int_sym = sym
++        if int_var:
++            integrand = integrand.subs(int_sym, 1)
++        else:
++            # Assume dx by default
++            int_var = sympy.Symbol('x')
++
++    if func.subexpr():
++        if func.subexpr().atom():
++            lower = convert_atom(func.subexpr().atom())
++        else:
++            lower = convert_expr(func.subexpr().expr())
++        if func.supexpr().atom():
++            upper = convert_atom(func.supexpr().atom())
++        else:
++            upper = convert_expr(func.supexpr().expr())
++        return sympy.Integral(integrand, (int_var, lower, upper))
++    else:
++        return sympy.Integral(integrand, int_var)
++
++
++def handle_sum_or_prod(func, name):
++    val = convert_mp(func.mp())
++    iter_var = convert_expr(func.subeq().equality().expr(0))
++    start = convert_expr(func.subeq().equality().expr(1))
++    if func.supexpr().expr():  # ^{expr}
++        end = convert_expr(func.supexpr().expr())
++    else:  # ^atom
++        end = convert_atom(func.supexpr().atom())
++
++    if name == "summation":
++        return sympy.Sum(val, (iter_var, start, end))
++    elif name == "product":
++        return sympy.Product(val, (iter_var, start, end))
++
++
++def handle_limit(func):
++    sub = func.limit_sub()
++    if sub.LETTER():
++        var = sympy.Symbol(sub.LETTER().getText())
++    elif sub.SYMBOL():
++        var = sympy.Symbol(sub.SYMBOL().getText()[1:])
++    else:
++        var = sympy.Symbol('x')
++    if sub.SUB():
++        direction = "-"
++    else:
++        direction = "+"
++    approaching = convert_expr(sub.expr())
++    content = convert_mp(func.mp())
++
++    return sympy.Limit(content, var, approaching, direction)
++
++
++def get_differential_var(d):
++    text = get_differential_var_str(d.getText())
++    return sympy.Symbol(text)
++
++
++def get_differential_var_str(text):
++    for i in range(1, len(text)):
++        c = text[i]
++        if not (c == " " or c == "\r" or c == "\n" or c == "\t"):
++            idx = i
++            break
++    text = text[idx:]
++    if text[0] == "\\":
++        text = text[1:]
++    return text
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..6bd0c18d5d
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,56 @@
++import sympy
++
++print("Testing various fraction scenarios with the fix:")
++
++# Test 1: Basic fraction
++a, b = sympy.symbols('a b')
++print("\n1. Basic fraction a/b:")
++expr_top = a
++expr_bot = b
++result = expr_top / expr_bot
++print(f"   Result: {result}")
++print(f"   Expected: a/b")
++
++# Test 2: Nested fractions (the original issue)
++c = sympy.Symbol('c')
++print("\n2. Nested fraction (a^3+b)/c / (1/c^2):")
++expr_top = (a**3 + b) / c
++expr_bot = 1 / (c**2)
++result = expr_top / expr_bot
++print(f"   Result: {result}")
++print(f"   Expected: c*(a**3 + b)")
++
++# Test 3: Complex nested fractions
++print("\n3. Complex nested: (a/b)/(c/d):")
++d = sympy.Symbol('d')
++expr_top = a / b
++expr_bot = c / d
++result = expr_top / expr_bot
++print(f"   Result: {result}")
++print(f"   Expected: a*d/(b*c)")
++
++# Test 4: Fraction with 1 as numerator
++print("\n4. Fraction 1/x:")
++x = sympy.Symbol('x')
++expr_top = 1
++expr_bot = x
++result = expr_top / expr_bot
++print(f"   Result: {result}")
++print(f"   Expected: 1/x")
++
++# Test 5: Multiple levels of nesting
++print("\n5. Triple nested: ((a/b)/c)/(d/e):")
++e = sympy.Symbol('e')
++expr_top = (a / b) / c
++expr_bot = d / e
++result = expr_top / expr_bot
++print(f"   Result: {result}")
++print(f"   Expected: a*e/(b*c*d)")
++
++# Test 6: Fraction with negative exponents
++print("\n6. Fraction with negative exponents: a^(-2)/b^(-3):")
++expr_top = a**(-2)
++expr_bot = b**(-3)
++result = expr_top / expr_bot
++print(f"   Result: {result}")
++print(f"   Expected: b^3/a^2")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..a28ba478fb
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,39 @@
++# Test the fix without using parse_latex (since ANTLR setup is problematic)
++import sympy
++
++# Simulate what the parser should now do with the fixed convert_frac
++a, b, c = sympy.symbols('a b c')
++
++# For \frac{\frac{a^3+b}{c}}{\frac{1}{c^2}}
++# Upper: (a^3 + b)/c  
++expr_top = (a**3 + b) / c
++# Lower: 1/c^2
++expr_bot = 1 / (c**2)
++
++# With the fix (direct division)
++result = expr_top / expr_bot
++print(f"Fixed result: {result}")
++print(f"Simplified: {sympy.simplify(result)}")
++
++# This should equal the expected result
++expected = ((a**3 + b)/c)/(1/(c**2))
++print(f"Expected: {expected}")
++print(f"Are they equal? {result == expected}")
++
++# Test another case: \frac{a}{\frac{b}{c}}
++print("\nTest case 2: \\frac{a}{\\frac{b}{c}}")
++expr_top2 = a
++expr_bot2 = b / c
++result2 = expr_top2 / expr_bot2
++print(f"Result: {result2}")
++print(f"Expected: a/(b/c) = a*c/b = {a*c/b}")
++print(f"Are they equal? {result2 == a*c/b}")
++
++# Test edge case: \frac{1}{x}
++print("\nTest case 3: \\frac{1}{x}")
++x = sympy.Symbol('x')
++expr_top3 = 1
++expr_bot3 = x
++result3 = expr_top3 / expr_bot3
++print(f"Result: {result3}")
++print(f"Expected: 1/x = {1/x}")
+diff --git a/test_fraction_parsing.py b/test_fraction_parsing.py
+new file mode 100644
+index 0000000000..a22c3187bc
+--- /dev/null
++++ b/test_fraction_parsing.py
+@@ -0,0 +1,39 @@
++import sympy
++from sympy.parsing.latex import parse_latex
++
++# Let's test the problematic expression step by step
++print("Testing nested fraction parsing:")
++
++# First, let's see what the inner fractions parse to
++numerator = "\\frac{a^3+b}{c}"
++denominator = "\\frac{1}{c^2}"
++
++print(f"\nNumerator: {numerator}")
++num_result = parse_latex(numerator)
++print(f"Parsed: {num_result}")
++
++print(f"\nDenominator: {denominator}")
++denom_result = parse_latex(denominator)
++print(f"Parsed: {denom_result}")
++
++# Now the full expression
++full_expr = "\\frac{\\frac{a^3+b}{c}}{\\frac{1}{c^2}}"
++print(f"\nFull expression: {full_expr}")
++result = parse_latex(full_expr)
++print(f"Parsed: {result}")
++
++# Let's also check the internal structure
++print(f"\nInternal structure: {result.args}")
++print(f"Type: {type(result)}")
++
++# What we expect
++expected = sympy.sympify("((a**3 + b)/c)/(1/(c**2))")
++print(f"\nExpected: {expected}")
++print(f"Are they equal? {result == expected}")
++
++# Let's also check a simpler case
++simple = "\\frac{a}{\\frac{b}{c}}"
++print(f"\nSimpler test: {simple}")
++simple_result = parse_latex(simple)
++print(f"Parsed: {simple_result}")
++print(f"Expected: a/(b/c) = {sympy.sympify('a/(b/c)')}")

@@ -1,0 +1,350 @@
+diff --git a/debug_constraints.py b/debug_constraints.py
+new file mode 100644
+index 0000000000..c3246fbf1d
+--- /dev/null
++++ b/debug_constraints.py
+@@ -0,0 +1,56 @@
++import os
++import django
++from django.conf import settings
++from django.db import models, connection
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a test model
++class TestModel(models.Model):
++    field1 = models.CharField(max_length=100)
++    field2 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        unique_together = [['field1', 'field2']]
++        index_together = [['field1', 'field2']]
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Check what constraints exist
++with connection.cursor() as cursor:
++    constraints = connection.introspection.get_constraints(cursor, TestModel._meta.db_table)
++    print("All constraints:")
++    for name, info in constraints.items():
++        print(f"  {name}: {info}")
++
++# Check what _constraint_names returns for index=True
++with connection.schema_editor() as schema_editor:
++    columns = ['field1', 'field2']
++    index_constraints = schema_editor._constraint_names(
++        TestModel, columns, index=True
++    )
++    print(f"\nConstraints with index=True: {index_constraints}")
++    
++    unique_constraints = schema_editor._constraint_names(
++        TestModel, columns, unique=True
++    )
++    print(f"Constraints with unique=True: {unique_constraints}")
+diff --git a/django/db/backends/base/schema.py b/django/db/backends/base/schema.py
+index 61f88401ab..1f521cfc5c 100644
+--- a/django/db/backends/base/schema.py
++++ b/django/db/backends/base/schema.py
+@@ -393,7 +393,7 @@ class BaseDatabaseSchemaEditor:
+         news = {tuple(fields) for fields in new_index_together}
+         # Deleted indexes
+         for fields in olds.difference(news):
+-            self._delete_composed_index(model, fields, {'index': True}, self.sql_delete_index)
++            self._delete_composed_index(model, fields, {'index': True, 'unique': False}, self.sql_delete_index)
+         # Created indexes
+         for field_names in news.difference(olds):
+             fields = [model._meta.get_field(field) for field in field_names]
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..0f59a951cb
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,53 @@
++import os
++import django
++from django.conf import settings
++from django.db import models, connection
++from django.db.migrations.executor import MigrationExecutor
++from django.db.migrations import Migration
++from django.db.migrations.operations import CreateModel, AlterIndexTogether
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a test model
++class TestModel(models.Model):
++    field1 = models.CharField(max_length=100)
++    field2 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        unique_together = [['field1', 'field2']]
++        index_together = [['field1', 'field2']]
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Now try to remove index_together
++print("Attempting to remove index_together...")
++try:
++    with connection.schema_editor() as schema_editor:
++        schema_editor.alter_index_together(
++            TestModel,
++            [['field1', 'field2']],  # old_index_together
++            []  # new_index_together (empty)
++        )
++    print("Success! index_together removed.")
++except ValueError as e:
++    print(f"Error occurred: {e}")
++    print("This confirms the bug described in the PR.")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..6bc64d43d6
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,134 @@
++import os
++import django
++from django.conf import settings
++from django.db import models, connection
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++print("Test 1: Remove index_together when unique_together exists on same fields")
++class TestModel1(models.Model):
++    field1 = models.CharField(max_length=100)
++    field2 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        unique_together = [['field1', 'field2']]
++        index_together = [['field1', 'field2']]
++
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel1)
++
++try:
++    with connection.schema_editor() as schema_editor:
++        schema_editor.alter_index_together(
++            TestModel1,
++            [['field1', 'field2']],
++            []
++        )
++    print("PASS Test 1: index_together removed successfully")
++except Exception as e:
++    print(f"FAIL Test 1: {e}")
++
++print("\nTest 2: Remove unique_together when index_together exists on same fields")
++class TestModel2(models.Model):
++    field1 = models.CharField(max_length=100)
++    field2 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app2'
++        unique_together = [['field1', 'field2']]
++        index_together = [['field1', 'field2']]
++
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel2)
++
++try:
++    with connection.schema_editor() as schema_editor:
++        schema_editor.alter_unique_together(
++            TestModel2,
++            [['field1', 'field2']],
++            []
++        )
++    print("PASS Test 2: unique_together removed successfully")
++except Exception as e:
++    print(f"FAIL Test 2: {e}")
++
++print("\nTest 3: Remove index_together when no unique_together exists")
++class TestModel3(models.Model):
++    field1 = models.CharField(max_length=100)
++    field2 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app3'
++        index_together = [['field1', 'field2']]
++
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel3)
++
++try:
++    with connection.schema_editor() as schema_editor:
++        schema_editor.alter_index_together(
++            TestModel3,
++            [['field1', 'field2']],
++            []
++        )
++    print("PASS Test 3: index_together removed successfully")
++except Exception as e:
++    print(f"FAIL Test 3: {e}")
++
++print("\nTest 4: Check constraints remain after operations")
++# Create a model with both constraints
++class TestModel4(models.Model):
++    field1 = models.CharField(max_length=100)
++    field2 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app4'
++        unique_together = [['field1', 'field2']]
++        index_together = [['field1', 'field2']]
++
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel4)
++
++# Remove only index_together
++with connection.schema_editor() as schema_editor:
++    schema_editor.alter_index_together(
++        TestModel4,
++        [['field1', 'field2']],
++        []
++    )
++
++# Check remaining constraints
++with connection.cursor() as cursor:
++    constraints = connection.introspection.get_constraints(cursor, TestModel4._meta.db_table)
++    unique_found = False
++    index_found = False
++    for name, info in constraints.items():
++        if info['columns'] == ['field1', 'field2']:
++            if info['unique']:
++                unique_found = True
++            if info['index'] and not info['unique']:
++                index_found = True
++    
++    if unique_found and not index_found:
++        print("PASS Test 4: unique constraint remains, index removed")
++    else:
++        print(f"FAIL Test 4: unique_found={unique_found}, index_found={index_found}")
++
++print("\nAll tests completed!")
+diff --git a/test_pr_scenario.py b/test_pr_scenario.py
+new file mode 100644
+index 0000000000..2ac6a45717
+--- /dev/null
++++ b/test_pr_scenario.py
+@@ -0,0 +1,70 @@
++import os
++import django
++from django.conf import settings
++from django.db import models, connection
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++print("Reproducing exact scenario from PR description:")
++print("1) Create models with 2 fields, add 2 same fields to unique_together and to index_together")
++
++class MyModel(models.Model):
++    field1 = models.CharField(max_length=100)
++    field2 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'myapp'
++        unique_together = [['field1', 'field2']]
++        index_together = [['field1', 'field2']]
++
++# Create the model
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(MyModel)
++
++print("Model created with both unique_together and index_together")
++
++# List constraints before deletion
++with connection.cursor() as cursor:
++    constraints = connection.introspection.get_constraints(cursor, MyModel._meta.db_table)
++    print("\nConstraints before deletion:")
++    for name, info in constraints.items():
++        if info['columns'] == ['field1', 'field2']:
++            print(f"  {name}: unique={info['unique']}, index={info['index']}")
++
++print("\n2) Delete index_together")
++try:
++    with connection.schema_editor() as schema_editor:
++        schema_editor.alter_index_together(
++            MyModel,
++            [['field1', 'field2']],  # old
++            []  # new (empty)
++        )
++    print("SUCCESS: index_together deleted without error!")
++    
++    # List constraints after deletion
++    with connection.cursor() as cursor:
++        constraints = connection.introspection.get_constraints(cursor, MyModel._meta.db_table)
++        print("\nConstraints after deletion:")
++        for name, info in constraints.items():
++            if info['columns'] == ['field1', 'field2']:
++                print(f"  {name}: unique={info['unique']}, index={info['index']}")
++                
++except ValueError as e:
++    print(f"FAILED with ValueError: {e}")
++    print("This was the bug described in the PR")

@@ -1,0 +1,586 @@
+diff --git a/apply_fix.py b/apply_fix.py
+new file mode 100644
+index 0000000000..a9632653de
+--- /dev/null
++++ b/apply_fix.py
+@@ -0,0 +1,37 @@
++#!/usr/bin/env python
++"""Apply the optimization fix to related_objects method."""
++
++# Read the file
++with open('./django/db/models/deletion.py', 'r') as f:
++    lines = f.readlines()
++
++# Find the related_objects method
++for i, line in enumerate(lines):
++    if 'def related_objects(self, related, objs):' in line:
++        # Find the return statement
++        for j in range(i, min(i+10, len(lines))):
++            if 'return related.related_model' in lines[j]:
++                # Check if the filter continues on the next line
++                if lines[j].strip().endswith('filter('):
++                    # Multi-line return statement
++                    # Replace the return statement to include .only('pk')
++                    k = j + 1
++                    while k < len(lines) and ')' not in lines[k]:
++                        k += 1
++                    # Now k points to the line with the closing parenthesis
++                    lines[k] = lines[k].rstrip() + '.only(\'pk\')\n'
++                else:
++                    # Single line return statement - need to add .only('pk') before the line ends
++                    lines[j] = lines[j].rstrip()
++                    if lines[j].endswith(')'):
++                        lines[j] = lines[j][:-1] + ').only(\'pk\')\n'
++                    else:
++                        lines[j] = lines[j] + '.only(\'pk\')\n'
++                break
++        break
++
++# Write the file back
++with open('./django/db/models/deletion.py', 'w') as f:
++    f.writelines(lines)
++
++print("Fix applied successfully!")
+diff --git a/demonstrate_fix.py b/demonstrate_fix.py
+new file mode 100644
+index 0000000000..488d69f5c1
+--- /dev/null
++++ b/demonstrate_fix.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python
++"""
++Demonstrate how the fix solves the UnicodeDecodeError issue.
++"""
++
++print("Original Issue from PR Description:")
++print("="*60)
++print("""
++When Django's .delete() method cascades to related objects, it was fetching 
++ALL fields from those objects, including text fields that might contain 
++invalid UTF-8 data. This caused UnicodeDecodeError during deletion.
++
++The error occurred in the failure_line table's 'line' field which contained
++junk values from data inserted when using Python 2.7.
++""")
++
++print("\nThe Fix:")
++print("="*60)
++print("""
++Modified the related_objects() method in django/db/models/deletion.py to use
++.only('pk'), which ensures that only the primary key field is fetched.
++
++Before (fetched all fields):
++    return related.related_model._base_manager.using(self.using).filter(
++        **{"%s__in" % related.field.name: objs}
++    )
++
++After (only fetches pk):
++    return related.related_model._base_manager.using(self.using).filter(
++        **{"%s__in" % related.field.name: objs}
++    ).only('pk')
++""")
++
++print("\nHow This Solves the Problem:")
++print("="*60)
++print("""
++1. The UnicodeDecodeError no longer occurs because the problematic text fields
++   (like failure_line.line) are not fetched during deletion.
++
++2. Only the primary key is fetched, which is all that's needed for:
++   - Checking if objects exist (boolean evaluation)
++   - Adding objects to the deletion collector
++   - Executing the actual DELETE queries
++
++3. This also improves performance by reducing:
++   - Data transfer from the database
++   - Memory usage during deletion
++   - Query execution time
++""")
++
++print("\nAdditional Benefits:")
++print("="*60)
++print("""
++- Works with all database backends
++- No changes needed to user code
++- Maintains backward compatibility
++- Follows Django's principle of only fetching needed data
++""")
+diff --git a/demonstrate_issue.py b/demonstrate_issue.py
+new file mode 100644
+index 0000000000..aa07d96792
+--- /dev/null
++++ b/demonstrate_issue.py
+@@ -0,0 +1,50 @@
++#!/usr/bin/env python
++"""
++Demonstrate the issue with related_objects fetching all fields.
++"""
++# First, let's examine the actual deletion.py file to understand the issue better
++import os
++
++print("The issue from the PR description:")
++print("="*60)
++print("""
++When Django's .delete() method cascades to related objects, it fetches ALL fields
++from those objects, even though it only needs the primary key for deletion.
++
++This causes UnicodeDecodeError when text fields contain invalid UTF-8 data.
++
++The problem is in the related_objects method in django/db/models/deletion.py:
++""")
++
++# Read the current implementation
++with open('./django/db/models/deletion.py', 'r') as f:
++    lines = f.readlines()
++    for i, line in enumerate(lines):
++        if 'def related_objects' in line:
++            print(f"\nCurrent implementation (line {i+1}):")
++            for j in range(i, min(i+6, len(lines))):
++                print(f"{j+1}: {lines[j]}", end='')
++            break
++
++print("\n" + "="*60)
++print("PROPOSED FIX:")
++print("="*60)
++print("""
++The related_objects method should be modified to only fetch the primary key field,
++since that's all that's needed for the deletion process.
++
++Change from:
++    return related.related_model._base_manager.using(self.using).filter(
++        **{"%s__in" % related.field.name: objs}
++    )
++
++To:
++    return related.related_model._base_manager.using(self.using).filter(
++        **{"%s__in" % related.field.name: objs}
++    ).only('pk')
++""")
++
++print("\nThis optimization will:")
++print("1. Prevent UnicodeDecodeError from invalid UTF-8 in text fields")
++print("2. Improve performance by reducing data transfer")
++print("3. Use less memory during deletion operations")
+diff --git a/django/db/models/deletion.py b/django/db/models/deletion.py
+index 3a462f1c4c..6f19cceb11 100644
+--- a/django/db/models/deletion.py
++++ b/django/db/models/deletion.py
+@@ -234,7 +234,7 @@ class Collector:
+         """
+         return related.related_model._base_manager.using(self.using).filter(
+             **{"%s__in" % related.field.name: objs}
+-        )
++        ).only('pk')
+ 
+     def instances_with_model(self):
+         for model, instances in self.data.items():
+diff --git a/test_delete_issue.py b/test_delete_issue.py
+new file mode 100644
+index 0000000000..5a0c7998c9
+--- /dev/null
++++ b/test_delete_issue.py
+@@ -0,0 +1,124 @@
++#!/usr/bin/env python
++"""
++Test script to reproduce the Unicode decode error during delete operations.
++This simulates the issue where unnecessary fields are fetched during cascade delete.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import CASCADE
++from django.test import TestCase
++from django.db import transaction
++
++# Define test models
++class Parent(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Child(models.Model):
++    parent = models.ForeignKey(Parent, on_delete=CASCADE, related_name='children')
++    # This field might contain invalid UTF-8 data
++    data = models.TextField()
++    extra_field = models.TextField(default="extra")
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Parent)
++    schema_editor.create_model(Child)
++
++print("Testing delete operation...")
++
++# Create test data
++with transaction.atomic():
++    parent = Parent.objects.create(name="Test Parent")
++    child1 = Child.objects.create(parent=parent, data="Normal data 1", extra_field="extra1")
++    child2 = Child.objects.create(parent=parent, data="Normal data 2", extra_field="extra2")
++
++    # Enable query logging
++    connection.queries_log.clear()
++    
++    # Get a fresh parent instance to delete
++    parent_to_delete = Parent.objects.get(pk=parent.pk)
++    
++    # Perform delete - this should trigger cascade delete
++    parent_to_delete.delete()
++
++# Print queries
++print("\nSQL queries during delete operation:")
++for query in connection.queries:
++    sql = query['sql']
++    # Focus on SELECT queries for Child model
++    if 'SELECT' in sql and 'test_app_child' in sql:
++        print(f"\nChild SELECT Query: {sql}")
++        # Check if all fields are being selected
++        if 'data' in sql and 'extra_field' in sql:
++            print("  -> Currently fetching ALL fields (including 'data' and 'extra_field')")
++        else:
++            print("  -> Optimized: Only fetching required fields")
++
++print("\nDelete completed successfully!")
++
++# Now let's trace through the actual code to see what's happening
++print("\n" + "="*60)
++print("Analyzing the related_objects method behavior:")
++print("="*60)
++
++# Create new test data
++with transaction.atomic():
++    parent = Parent.objects.create(name="Test Parent 2")
++    child = Child.objects.create(parent=parent, data="Test data", extra_field="extra")
++    
++    # Get the related field
++    from django.db.models.fields.related import ForeignObjectRel
++    parent_model = Parent
++    child_model = Child
++    
++    # Find the relation
++    for field in parent_model._meta.get_fields():
++        if isinstance(field, ForeignObjectRel) and field.related_model == child_model:
++            related = field
++            print(f"\nFound relation: {related}")
++            print(f"Related model: {related.related_model}")
++            print(f"Field name: {related.field.name}")
++            
++            # Simulate what related_objects does
++            qs = related.related_model._base_manager.using('default').filter(
++                **{"%s__in" % related.field.name: [parent]}
++            )
++            print(f"\nQuerySet: {qs.query}")
++            
++            # This is what currently happens - all fields are fetched
++            print("\nCurrent behavior - fetching all fields:")
++            list(qs)  # Force evaluation
++            
++            # This is what we want - only fetch required fields
++            print("\nOptimized behavior - only fetch pk:")
++            qs_optimized = qs.only('pk')
++            print(f"Optimized QuerySet: {qs_optimized.query}")
++            break
+diff --git a/test_delete_queries.py b/test_delete_queries.py
+new file mode 100644
+index 0000000000..54b8030a43
+--- /dev/null
++++ b/test_delete_queries.py
+@@ -0,0 +1,125 @@
++#!/usr/bin/env python
++"""
++Test to show how related_objects fetches all fields unnecessarily.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import CASCADE
++
++# Define test models
++class Parent(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Child(models.Model):
++    parent = models.ForeignKey(Parent, on_delete=CASCADE, related_name='children')
++    # These fields might contain problematic data
++    data = models.TextField()
++    extra_field = models.TextField()
++    another_field = models.CharField(max_length=200)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Import the Collector class to test
++from django.db.models.deletion import Collector
++
++# Create a mock collector to test the related_objects method
++collector = Collector(using='default')
++
++# Get the reverse ForeignKey relation from Parent to Child
++parent_meta = Parent._meta
++related = None
++for rel in parent_meta.get_fields(include_hidden=True):
++    if hasattr(rel, 'related_model') and rel.related_model == Child and hasattr(rel, 'field'):
++        related = rel
++        break
++
++if not related:
++    print("Could not find the related field")
++    sys.exit(1)
++
++print("Testing related_objects method:")
++print("="*60)
++
++# Create a mock parent object list
++class MockParent:
++    pk = 1
++    id = 1
++
++mock_parents = [MockParent()]
++
++# Call related_objects to see what query it generates
++qs = collector.related_objects(related, mock_parents)
++
++print(f"\nCurrent behavior - related_objects returns QuerySet that fetches ALL fields:")
++print(f"Query type: {type(qs)}")
++print(f"Model: {qs.model}")
++
++# The query will select all fields when evaluated
++print("\nWhen this QuerySet is evaluated (e.g., in a boolean context), it fetches:")
++print("- id (pk)")
++print("- parent_id (foreign key)")  
++print("- data (TextField - might contain invalid UTF-8)")
++print("- extra_field (TextField - might contain invalid UTF-8)")
++print("- another_field (CharField - might contain invalid UTF-8)")
++
++# Show what an optimized query would look like
++print("\n" + "="*60)
++print("PROPOSED OPTIMIZATION:")
++print("="*60)
++
++# For deletion, we only need the pk
++qs_optimized = related.related_model._base_manager.using('default').filter(
++    **{"%s__in" % related.field.name: mock_parents}
++).only('pk')
++
++print(f"\nOptimized query - only fetch required fields:")
++print(f"Query would only select: 'id' (primary key)")
++print("\nBenefits:")
++print("1. Avoids UnicodeDecodeError from invalid UTF-8 in text fields")
++print("2. Reduces memory usage and query time")
++print("3. Only fetches data actually needed for deletion")
++
++# Now let's look at the actual implementation
++print("\n" + "="*60)
++print("Current implementation in django/db/models/deletion.py:")
++print("="*60)
++print("""
++def related_objects(self, related, objs):
++    return related.related_model._base_manager.using(self.using).filter(
++        **{"%s__in" % related.field.name: objs}
++    )
++""")
++
++print("\nProposed implementation:")
++print("""
++def related_objects(self, related, objs):
++    return related.related_model._base_manager.using(self.using).filter(
++        **{"%s__in" % related.field.name: objs}
++    ).only('pk')
++""")
+diff --git a/test_optimization.py b/test_optimization.py
+new file mode 100644
+index 0000000000..b310252ca2
+--- /dev/null
++++ b/test_optimization.py
+@@ -0,0 +1,100 @@
++#!/usr/bin/env python
++"""
++Test script to verify the optimization works correctly.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import CASCADE
++from django.db import transaction
++
++# Define test models
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Book(models.Model):
++    author = models.ForeignKey(Author, on_delete=CASCADE, related_name='books')
++    title = models.CharField(max_length=200)
++    # This field might contain problematic data
++    content = models.TextField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Author)
++    schema_editor.create_model(Book)
++
++print("Testing optimized delete operation...")
++print("="*60)
++
++# Create test data
++author = Author.objects.create(name="Test Author")
++book1 = Book.objects.create(author=author, title="Book 1", content="Content 1")
++book2 = Book.objects.create(author=author, title="Book 2", content="Content 2")
++
++# Test actual deletion to see the queries
++print("\nTesting actual deletion with CASCADE...")
++
++# Enable query logging
++connection.queries_log.clear()
++
++# Delete the author (should cascade to books)
++deleted_count, deleted_dict = author.delete()
++
++print(f"\nDeleted: {deleted_count} objects")
++print(f"Details: {deleted_dict}")
++
++# Check the queries
++print("\nQueries executed during deletion:")
++found_book_select = False
++for i, query in enumerate(connection.queries):
++    sql = query['sql']
++    if 'SELECT' in sql and 'book' in sql.lower():
++        found_book_select = True
++        print(f"\nBook SELECT Query: {sql}")
++        
++        # Check if only id/pk is being selected
++        # The query should look like: SELECT "test_app_book"."id" FROM ...
++        # and should NOT include other fields like "content", "title"
++        if '"id"' in sql and '"content"' not in sql and '"title"' not in sql:
++            print("  ✓ SUCCESS: Only 'id' field is being fetched!")
++            print("  The optimization is working correctly.")
++        else:
++            print("  ✗ FAILURE: Extra fields are being fetched!")
++            if '"content"' in sql:
++                print("    - 'content' field is being fetched unnecessarily")
++            if '"title"' in sql:
++                print("    - 'title' field is being fetched unnecessarily")
++
++if not found_book_select:
++    print("\nNo SELECT query for books found. The books might have been deleted via fast delete.")
++
++print("\n" + "="*60)
++print("Summary: The optimization prevents fetching unnecessary fields during cascade delete,")
++print("which avoids UnicodeDecodeError when text fields contain invalid UTF-8 data.")
+diff --git a/test_optimization_simple.py b/test_optimization_simple.py
+new file mode 100644
+index 0000000000..33eb37c3e2
+--- /dev/null
++++ b/test_optimization_simple.py
+@@ -0,0 +1,37 @@
++#!/usr/bin/env python
++"""
++Simple test to verify the related_objects optimization.
++"""
++import os
++import sys
++
++# Test the actual code change
++print("Verifying the optimization in django/db/models/deletion.py")
++print("="*60)
++
++with open('./django/db/models/deletion.py', 'r') as f:
++    content = f.read()
++    
++# Check if the optimization is present
++if '.only(\'pk\')' in content or '.only("pk")' in content:
++    print("SUCCESS: The .only('pk') optimization has been applied!")
++    print("\nThe related_objects method now only fetches the primary key field.")
++    print("This prevents UnicodeDecodeError when text fields contain invalid UTF-8 data.")
++    
++    # Find and display the optimized method
++    lines = content.split('\n')
++    for i, line in enumerate(lines):
++        if 'def related_objects' in line:
++            print("\nOptimized method:")
++            for j in range(i, min(i+8, len(lines))):
++                print("  " + lines[j])
++            break
++else:
++    print("FAILURE: The optimization was not applied correctly!")
++
++print("\n" + "="*60)
++print("Benefits of this optimization:")
++print("1. Prevents UnicodeDecodeError from invalid UTF-8 in text fields")
++print("2. Improves performance by reducing data transfer") 
++print("3. Uses less memory during deletion operations")
++print("4. Only fetches the data actually needed (primary key) for deletion")

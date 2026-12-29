@@ -1,0 +1,318 @@
+diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py
+index 81f8f79c71..6847710880 100644
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -1210,17 +1210,25 @@ class Exists(Subquery):
+         return clone
+ 
+     def as_sql(self, compiler, connection, template=None, **extra_context):
+-        query = self.query.exists(using=connection.alias)
+-        sql, params = super().as_sql(
+-            compiler,
+-            connection,
+-            template=template,
+-            query=query,
+-            **extra_context,
+-        )
+-        if self.negated:
+-            sql = 'NOT {}'.format(sql)
+-        return sql, params
++        try:
++            query = self.query.exists(using=connection.alias)
++            sql, params = super().as_sql(
++                compiler,
++                connection,
++                template=template,
++                query=query,
++                **extra_context,
++            )
++            if self.negated:
++                sql = 'NOT {}'.format(sql)
++            return sql, params
++        except EmptyResultSet:
++            # If the subquery is empty, EXISTS should return FALSE
++            # and NOT EXISTS should return TRUE
++            if self.negated:
++                return '1=1', []
++            else:
++                return '1=0', []
+ 
+     def select_format(self, compiler, sql, params):
+         # Wrap EXISTS() with a CASE WHEN expression if a database backend
+diff --git a/fix_exists.py b/fix_exists.py
+new file mode 100644
+index 0000000000..18b38e36bb
+--- /dev/null
++++ b/fix_exists.py
+@@ -0,0 +1,58 @@
++import re
++
++# Read the expressions.py file
++with open('./django/db/models/expressions.py', 'r') as f:
++    content = f.read()
++
++# Find the Exists.as_sql method and replace it
++old_method = '''    def as_sql(self, compiler, connection, template=None, **extra_context):
++        query = self.query.exists(using=connection.alias)
++        sql, params = super().as_sql(
++            compiler,
++            connection,
++            template=template,
++            query=query,
++            **extra_context,
++        )
++        if self.negated:
++            sql = 'NOT {}'.format(sql)
++        return sql, params'''
++
++new_method = '''    def as_sql(self, compiler, connection, template=None, **extra_context):
++        try:
++            query = self.query.exists(using=connection.alias)
++            sql, params = super().as_sql(
++                compiler,
++                connection,
++                template=template,
++                query=query,
++                **extra_context,
++            )
++            if self.negated:
++                sql = 'NOT {}'.format(sql)
++            return sql, params
++        except EmptyResultSet:
++            # If the subquery is empty, EXISTS should return FALSE
++            # and NOT EXISTS should return TRUE
++            if self.negated:
++                return '1=1', []
++            else:
++                return '1=0', []'''
++
++# Replace the method
++content = content.replace(old_method, new_method)
++
++# Also need to import EmptyResultSet
++import_line = "from django.core.exceptions import EmptyResultSet"
++if import_line not in content:
++    # Find the imports section and add it
++    import_section = re.search(r'(from django\..*?\n)+', content)
++    if import_section:
++        end_pos = import_section.end()
++        content = content[:end_pos] + import_line + '\n' + content[end_pos:]
++
++# Write the fixed content back
++with open('./django/db/models/expressions.py', 'w') as f:
++    f.write(content)
++
++print("Fixed the Exists.as_sql method")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..5c46e008a7
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,52 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a simple model
++class MyModel(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(MyModel)
++
++# Test the issue
++print("Testing ~Exists(MyModel.objects.none()) with name='test'")
++qs = MyModel.objects.filter(~models.Exists(MyModel.objects.none()), name='test')
++print(f"QuerySet: {qs}")
++print(f"Query: {qs.query}")
++
++# Also test without the negation
++print("\nTesting Exists(MyModel.objects.none()) with name='test'")
++qs2 = MyModel.objects.filter(models.Exists(MyModel.objects.none()), name='test')
++print(f"QuerySet: {qs2}")
++print(f"Query: {qs2.query}")
++
++# Test with a normal queryset
++print("\nTesting ~Exists(MyModel.objects.filter(pk=1)) with name='test'")
++qs3 = MyModel.objects.filter(~models.Exists(MyModel.objects.filter(pk=1)), name='test')
++print(f"QuerySet: {qs3}")
++print(f"Query: {qs3.query}")
+diff --git a/test_annotation.py b/test_annotation.py
+new file mode 100644
+index 0000000000..f6e6658fb8
+--- /dev/null
++++ b/test_annotation.py
+@@ -0,0 +1,61 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define models
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Book(models.Model):
++    title = models.CharField(max_length=100)
++    author = models.ForeignKey(Author, on_delete=models.CASCADE, null=True)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Author)
++    schema_editor.create_model(Book)
++
++# Create test data
++author = Author.objects.create(name='Test Author')
++Book.objects.create(title='Book 1', author=author)
++Book.objects.create(title='Book 2', author=None)
++
++# Test annotation with Exists(none())
++from django.db.models import Count, Exists
++qs = Book.objects.all().annotate(
++    count=Count('id'),
++    exists=Exists(Author.objects.none()),
++)
++
++print("Books with Exists annotation:")
++for book in qs:
++    print(f"  {book.title}: exists={book.exists}, count={book.count}")
++
++print(f"\nTotal books: {len(qs)}")
++print(f"Query: {qs.query}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..3193a6e0ec
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,82 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import Q
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a simple model
++class MyModel(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(MyModel)
++
++# Create some test data
++MyModel.objects.create(name='test')
++MyModel.objects.create(name='other')
++
++print("=== Testing various Exists scenarios ===\n")
++
++# Test 1: ~Exists with empty queryset
++print("1. ~Exists(MyModel.objects.none())")
++qs = MyModel.objects.filter(~models.Exists(MyModel.objects.none()))
++print(f"Count: {qs.count()}")  # Should return all records
++print(f"Query: {qs.query}\n")
++
++# Test 2: Exists with empty queryset
++print("2. Exists(MyModel.objects.none())")
++qs = MyModel.objects.filter(models.Exists(MyModel.objects.none()))
++print(f"Count: {qs.count()}")  # Should return 0 records
++print(f"Query: {qs.query}\n")
++
++# Test 3: Combined with other filters
++print("3. ~Exists(MyModel.objects.none()) & name='test'")
++qs = MyModel.objects.filter(~models.Exists(MyModel.objects.none()), name='test')
++print(f"Count: {qs.count()}")  # Should return 1 record
++print(f"Query: {qs.query}\n")
++
++# Test 4: Using Q objects
++print("4. Q(~Exists(MyModel.objects.none()))")
++qs = MyModel.objects.filter(Q(~models.Exists(MyModel.objects.none())))
++print(f"Count: {qs.count()}")  # Should return all records
++print(f"Query: {qs.query}\n")
++
++# Test 5: Multiple Exists conditions
++print("5. ~Exists(none()) & Exists(filter(name='test'))")
++qs = MyModel.objects.filter(
++    ~models.Exists(MyModel.objects.none()),
++    models.Exists(MyModel.objects.filter(name='test'))
++)
++print(f"Count: {qs.count()}")  # Should return all records (since test exists)
++print(f"Query: {qs.query}\n")
++
++# Test 6: Nested in OR condition
++print("6. Q(name='test') | Q(~Exists(MyModel.objects.none()))")
++qs = MyModel.objects.filter(Q(name='test') | Q(~models.Exists(MyModel.objects.none())))
++print(f"Count: {qs.count()}")  # Should return all records
++print(f"Query: {qs.query}\n")
++
++print("All tests completed successfully!")

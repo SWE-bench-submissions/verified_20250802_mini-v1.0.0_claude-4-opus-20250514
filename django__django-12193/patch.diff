@@ -1,0 +1,312 @@
+diff --git a/django/contrib/postgres/forms/array.py b/django/contrib/postgres/forms/array.py
+index 2e19cd574a..dd7d30e0a1 100644
+--- a/django/contrib/postgres/forms/array.py
++++ b/django/contrib/postgres/forms/array.py
+@@ -144,10 +144,12 @@ class SplitArrayWidget(forms.Widget):
+                 widget_value = value[i]
+             except IndexError:
+                 widget_value = None
++            # Create a fresh copy of attrs for each widget to prevent mutation issues
++            widget_attrs = copy.deepcopy(final_attrs)
+             if id_:
+-                final_attrs = {**final_attrs, 'id': '%s_%s' % (id_, i)}
++                widget_attrs['id'] = '%s_%s' % (id_, i)
+             context['widget']['subwidgets'].append(
+-                self.widget.get_context(name + '_%s' % i, widget_value, final_attrs)['widget']
++                self.widget.get_context(name + '_%s' % i, widget_value, widget_attrs)['widget']
+             )
+         return context
+ 
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..abc7a20726
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python
++import os
++import sys
++
++# Add Django to path
++sys.path.insert(0, '/testbed')
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'tests.settings')
++
++# Minimal setup to import Django modules
++import django
++from django.conf import settings
++if not settings.configured:
++    settings.configure(
++        DEBUG=True,
++        DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},
++        INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth'],
++        USE_TZ=True,
++    )
++    django.setup()
++
++# Now we can import the classes
++from django.forms import BooleanField
++from django.forms.widgets import CheckboxInput
++
++# Test CheckboxInput behavior
++print("Testing CheckboxInput mutation behavior:")
++print("-" * 50)
++
++# Create a CheckboxInput widget
++widget = CheckboxInput()
++
++# Test with shared attrs dict
++shared_attrs = {'class': 'my-checkbox'}
++print(f"Initial shared_attrs: {shared_attrs}")
++
++# First widget with False value
++ctx1 = widget.get_context('cb1', False, shared_attrs)
++print(f"After widget 1 (value=False): shared_attrs = {shared_attrs}")
++
++# Second widget with True value
++ctx2 = widget.get_context('cb2', True, shared_attrs)
++print(f"After widget 2 (value=True): shared_attrs = {shared_attrs}")
++
++# Third widget with False value - this will incorrectly have checked=True
++ctx3 = widget.get_context('cb3', False, shared_attrs)
++print(f"After widget 3 (value=False): shared_attrs = {shared_attrs}")
++
++print("\nWidget contexts:")
++print(f"Widget 1: {ctx1['widget']['attrs']}")
++print(f"Widget 2: {ctx2['widget']['attrs']}")
++print(f"Widget 3: {ctx3['widget']['attrs']} <- BUG: This has 'checked': True even though value is False!")
++
++print("\nThis demonstrates why SplitArrayWidget needs to use deepcopy for each widget's attrs.")
+diff --git a/fix_splitarray.py b/fix_splitarray.py
+new file mode 100644
+index 0000000000..371e80d7db
+--- /dev/null
++++ b/fix_splitarray.py
+@@ -0,0 +1,19 @@
++import sys
++
++# Read the file
++with open('./django/contrib/postgres/forms/array.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and fix the problematic line
++for i, line in enumerate(lines):
++    if line.strip() == "final_attrs = {**final_attrs, 'id': '%s_%s' % (id_, i)}":
++        # Replace with a proper copy that won't be affected by mutations
++        lines[i] = "                final_attrs = dict(self.build_attrs(attrs), id='%s_%s' % (id_, i))\n"
++        print(f"Fixed line {i+1}: {lines[i].strip()}")
++        break
++
++# Write back
++with open('./django/contrib/postgres/forms/array.py', 'w') as f:
++    f.writelines(lines)
++
++print("File updated successfully")
+diff --git a/fix_splitarray_v2.py b/fix_splitarray_v2.py
+new file mode 100644
+index 0000000000..5f3c1698b3
+--- /dev/null
++++ b/fix_splitarray_v2.py
+@@ -0,0 +1,59 @@
++import sys
++
++# Read the file
++with open('./django/contrib/postgres/forms/array.py', 'r') as f:
++    content = f.read()
++
++# Replace the get_context method with the fixed version
++old_method = '''    def get_context(self, name, value, attrs=None):
++        attrs = {} if attrs is None else attrs
++        context = super().get_context(name, value, attrs)
++        if self.is_localized:
++            self.widget.is_localized = self.is_localized
++        value = value or []
++        context['widget']['subwidgets'] = []
++        final_attrs = self.build_attrs(attrs)
++        id_ = final_attrs.get('id')
++        for i in range(max(len(value), self.size)):
++            try:
++                widget_value = value[i]
++            except IndexError:
++                widget_value = None
++            if id_:
++                final_attrs = dict(self.build_attrs(attrs), id='%s_%s' % (id_, i))
++            context['widget']['subwidgets'].append(
++                self.widget.get_context(name + '_%s' % i, widget_value, final_attrs)['widget']
++            )
++        return context'''
++
++new_method = '''    def get_context(self, name, value, attrs=None):
++        attrs = {} if attrs is None else attrs
++        context = super().get_context(name, value, attrs)
++        if self.is_localized:
++            self.widget.is_localized = self.is_localized
++        value = value or []
++        context['widget']['subwidgets'] = []
++        final_attrs = self.build_attrs(attrs)
++        id_ = final_attrs.get('id')
++        for i in range(max(len(value), self.size)):
++            try:
++                widget_value = value[i]
++            except IndexError:
++                widget_value = None
++            # Create a fresh copy of attrs for each widget to prevent mutation issues
++            widget_attrs = copy.deepcopy(final_attrs)
++            if id_:
++                widget_attrs['id'] = '%s_%s' % (id_, i)
++            context['widget']['subwidgets'].append(
++                self.widget.get_context(name + '_%s' % i, widget_value, widget_attrs)['widget']
++            )
++        return context'''
++
++# Replace the method
++content = content.replace(old_method, new_method)
++
++# Write back
++with open('./django/contrib/postgres/forms/array.py', 'w') as f:
++    f.write(content)
++
++print("Fixed the get_context method to use copy.deepcopy for widget attributes")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..0374c6c030
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,33 @@
++import os
++import sys
++sys.path.insert(0, '/testbed')
++
++# Import the classes directly without Django setup
++from django.forms import BooleanField
++from django.contrib.postgres.forms.array import SplitArrayField, SplitArrayWidget
++
++# Create a test to show the issue
++print("Testing SplitArrayField with BooleanField issue...")
++print("="*60)
++
++# Create a BooleanField
++bool_field = BooleanField(required=False)
++
++# Create a SplitArrayWidget with the BooleanField's widget
++widget = SplitArrayWidget(widget=bool_field.widget, size=5)
++
++# Test with data that has True in the middle: [False, True, False, False, False]
++test_data = [False, True, False, False, False]
++
++# Get the context - this is where the bug occurs
++context = widget.get_context('test_field', test_data, {})
++
++# Check the subwidgets
++print("\nChecking subwidget contexts:")
++for i, subwidget in enumerate(context['widget']['subwidgets']):
++    attrs = subwidget.get('attrs', {})
++    checked = attrs.get('checked', 'Not set')
++    print(f"Widget {i} (value={test_data[i]}): checked attribute = {checked}")
++    
++print("\nExpected: Only widget 1 should have checked=True")
++print("Actual: All widgets after widget 1 have checked=True (BUG!)")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..84a06f10f5
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,48 @@
++# Test script to verify the fix works
++import copy
++
++# Simulate the CheckboxInput behavior
++class MockCheckboxInput:
++    def get_context(self, name, value, attrs):
++        # This simulates the CheckboxInput modifying attrs
++        if value:  # if checkbox should be checked
++            if attrs is None:
++                attrs = {}
++            attrs['checked'] = True
++        return {'widget': {'name': name, 'value': value, 'attrs': attrs}}
++
++# Simulate the old buggy behavior
++print("OLD BUGGY BEHAVIOR:")
++print("-" * 50)
++widget = MockCheckboxInput()
++values = [False, True, False, False, False]
++final_attrs = {'class': 'form-control'}
++
++for i, value in enumerate(values):
++    # Old way - reusing the same attrs dict (with shallow copy for id)
++    if i == 0:
++        widget_attrs = final_attrs
++    else:
++        widget_attrs = {**final_attrs, 'id': f'field_{i}'}
++    
++    result = widget.get_context(f'field_{i}', value, widget_attrs)
++    print(f"Widget {i} (value={value}): attrs = {result['widget']['attrs']}")
++
++print("\n\nNEW FIXED BEHAVIOR:")
++print("-" * 50)
++widget = MockCheckboxInput()
++values = [False, True, False, False, False]
++final_attrs = {'class': 'form-control'}
++
++for i, value in enumerate(values):
++    # New way - using deepcopy to create fresh attrs for each widget
++    widget_attrs = copy.deepcopy(final_attrs)
++    if i > 0:
++        widget_attrs['id'] = f'field_{i}'
++    
++    result = widget.get_context(f'field_{i}', value, widget_attrs)
++    print(f"Widget {i} (value={value}): attrs = {result['widget']['attrs']}")
++
++print("\n\nSUMMARY:")
++print("In the old behavior, once 'checked' is added to attrs, all subsequent widgets have it.")
++print("In the new behavior, each widget gets its own copy of attrs, preventing this issue.")
+diff --git a/test_fix_accurate.py b/test_fix_accurate.py
+new file mode 100644
+index 0000000000..7c5229bc32
+--- /dev/null
++++ b/test_fix_accurate.py
+@@ -0,0 +1,45 @@
++# More accurate test script to show the actual bug
++import copy
++
++# Simulate the CheckboxInput behavior
++class MockCheckboxInput:
++    def get_context(self, name, value, attrs):
++        # This simulates the CheckboxInput modifying attrs directly
++        if value:  # if checkbox should be checked
++            if attrs is None:
++                attrs = {}
++            attrs['checked'] = True  # This modifies the dict in-place!
++        return {'widget': {'name': name, 'value': value, 'attrs': attrs.copy()}}
++
++# Simulate the actual old buggy behavior from SplitArrayWidget
++print("OLD BUGGY BEHAVIOR (actual bug):")
++print("-" * 50)
++widget = MockCheckboxInput()
++values = [False, True, False, False, False]
++attrs = {'class': 'form-control'}
++final_attrs = attrs.copy()  # build_attrs would do something like this
++
++for i, value in enumerate(values):
++    # This is what the old code was doing - passing the same final_attrs reference
++    result = widget.get_context(f'field_{i}', value, final_attrs)
++    print(f"Widget {i} (value={value}): attrs = {result['widget']['attrs']}")
++    print(f"  final_attrs after call: {final_attrs}")
++
++print("\n\nNEW FIXED BEHAVIOR:")
++print("-" * 50)
++widget = MockCheckboxInput()
++values = [False, True, False, False, False]
++attrs = {'class': 'form-control'}
++final_attrs = attrs.copy()  # build_attrs would do something like this
++
++for i, value in enumerate(values):
++    # New way - using deepcopy to create fresh attrs for each widget
++    widget_attrs = copy.deepcopy(final_attrs)
++    result = widget.get_context(f'field_{i}', value, widget_attrs)
++    print(f"Widget {i} (value={value}): attrs = {result['widget']['attrs']}")
++    print(f"  final_attrs after call: {final_attrs}")
++
++print("\n\nSUMMARY:")
++print("In the old behavior, CheckboxInput modifies final_attrs when value is True.")
++print("This causes all subsequent widgets to have 'checked': True.")
++print("In the new behavior, each widget gets its own copy, so modifications don't affect others.")

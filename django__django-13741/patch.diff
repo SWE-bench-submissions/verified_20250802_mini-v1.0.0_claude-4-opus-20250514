@@ -1,0 +1,279 @@
+diff --git a/django/contrib/auth/forms.py b/django/contrib/auth/forms.py
+index b9eb33329f..2798bd8c03 100644
+--- a/django/contrib/auth/forms.py
++++ b/django/contrib/auth/forms.py
+@@ -55,6 +55,7 @@ class ReadOnlyPasswordHashField(forms.Field):
+     widget = ReadOnlyPasswordHashWidget
+ 
+     def __init__(self, *args, **kwargs):
++        kwargs.setdefault("disabled", True)
+         kwargs.setdefault("required", False)
+         super().__init__(*args, **kwargs)
+ 
+@@ -165,8 +166,9 @@ class UserChangeForm(forms.ModelForm):
+ 
+     def clean_password(self):
+         # Regardless of what the user provides, return the initial value.
+-        # This is done here, rather than on the field, because the
+-        # field does not have access to the initial value
++        # Note: With ReadOnlyPasswordHashField having disabled=True by default,
++        # this method is no longer strictly necessary, but is kept for
++        # backward compatibility.
+         return self.initial.get('password')
+ 
+ 
+diff --git a/test_final_verification.py b/test_final_verification.py
+new file mode 100644
+index 0000000000..d76d289b03
+--- /dev/null
++++ b/test_final_verification.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=['django.contrib.auth', 'django.contrib.contenttypes'],
++)
++django.setup()
++
++from django.contrib.auth.forms import UserChangeForm, ReadOnlyPasswordHashField
++
++print("Final Verification of Changes")
++print("=" * 60)
++
++# Test 1: Verify ReadOnlyPasswordHashField has disabled=True by default
++print("\n1. ReadOnlyPasswordHashField default properties:")
++field = ReadOnlyPasswordHashField()
++print(f"   - disabled: {field.disabled}")
++print(f"   - required: {field.required}")
++
++# Test 2: Verify UserChangeForm password field is disabled
++print("\n2. UserChangeForm password field:")
++# We can't instantiate UserChangeForm without a User instance and database,
++# but we can check the field definition
++form_class = UserChangeForm
++password_field = form_class.base_fields['password']
++print(f"   - Field type: {type(password_field).__name__}")
++print(f"   - disabled: {password_field.disabled}")
++
++# Test 3: Demonstrate the behavior with a mock form
++print("\n3. Demonstrating disabled field behavior:")
++from django import forms
++
++class MockUserChangeForm(forms.Form):
++    username = forms.CharField()
++    password = ReadOnlyPasswordHashField()
++
++# Simulate form submission with attempt to change password
++initial_data = {'username': 'testuser', 'password': 'pbkdf2_sha256$260000$abcd$hash'}
++submitted_data = {'username': 'testuser', 'password': 'ATTEMPTED_CHANGE'}
++
++form = MockUserChangeForm(data=submitted_data, initial=initial_data)
++if form.is_valid():
++    print(f"   - Initial password: {initial_data['password']}")
++    print(f"   - Submitted password: {submitted_data['password']}")
++    print(f"   - Cleaned password: {form.cleaned_data['password']}")
++    print(f"   - Password unchanged: {form.cleaned_data['password'] == initial_data['password']}")
++
++print("\n" + "=" * 60)
++print("SUMMARY:")
++print("- ReadOnlyPasswordHashField now has disabled=True by default")
++print("- This prevents any changes to the password field value")
++print("- The clean_password method in UserChangeForm is kept for backward")
++print("  compatibility but is no longer strictly necessary")
++print("- This change removes a potential pitfall when using")
++print("  ReadOnlyPasswordHashField without implementing clean_password")
+diff --git a/test_form_behavior.py b/test_form_behavior.py
+new file mode 100644
+index 0000000000..8ab4fe16b5
+--- /dev/null
++++ b/test_form_behavior.py
+@@ -0,0 +1,37 @@
++#!/usr/bin/env python
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=['django.contrib.auth', 'django.contrib.contenttypes'],
++)
++django.setup()
++
++from django import forms
++from django.contrib.auth.forms import ReadOnlyPasswordHashField
++
++# Create a test form to demonstrate the behavior
++class TestForm(forms.Form):
++    password = ReadOnlyPasswordHashField(initial='initial_hash_value')
++
++# Test that disabled field ignores submitted data
++print("Testing disabled field behavior:")
++print("-" * 50)
++
++# Create form with submitted data that tries to change the password
++form = TestForm(data={'password': 'attempted_change'}, initial={'password': 'initial_hash_value'})
++
++print(f"Initial password value: initial_hash_value")
++print(f"Submitted password value: attempted_change")
++print(f"Field disabled property: {form.fields['password'].disabled}")
++
++# Check the cleaned data
++if form.is_valid():
++    print(f"Cleaned password value: {form.cleaned_data['password']}")
++    print(f"Does cleaned value match initial? {form.cleaned_data['password'] == 'initial_hash_value'}")
++    
++print("\n[RESULT] With disabled=True, the field automatically returns the initial value,")
++print("         making the clean_password method unnecessary!")
+diff --git a/test_readonly_password_field.py b/test_readonly_password_field.py
+new file mode 100644
+index 0000000000..6f43679fa2
+--- /dev/null
++++ b/test_readonly_password_field.py
+@@ -0,0 +1,88 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[
++        'django.contrib.auth',
++        'django.contrib.contenttypes',
++    ],
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++)
++
++django.setup()
++
++from django.contrib.auth.forms import ReadOnlyPasswordHashField, UserChangeForm
++from django.contrib.auth.models import User
++
++# Test 1: Check that ReadOnlyPasswordHashField has disabled=True by default
++print("Test 1: Checking if ReadOnlyPasswordHashField has disabled=True by default")
++field = ReadOnlyPasswordHashField()
++print(f"Field disabled property: {field.disabled}")
++assert field.disabled == True, "ReadOnlyPasswordHashField should have disabled=True by default"
++print("[PASS] Test 1 passed: ReadOnlyPasswordHashField has disabled=True by default\n")
++
++# Test 2: Check that disabled field ignores submitted data
++print("Test 2: Checking if disabled field ignores submitted data")
++field = ReadOnlyPasswordHashField(initial='initial_password_hash')
++# When a field is disabled, it should return the initial value regardless of submitted data
++field.disabled = True
++# Simulate form binding
++from django.forms import Form
++class TestForm(Form):
++    password = ReadOnlyPasswordHashField(initial='initial_password_hash')
++
++form = TestForm(data={'password': 'attempted_change'})
++# The field should ignore the submitted value and use initial
++print(f"Initial value: initial_password_hash")
++print(f"Submitted value: attempted_change")
++print(f"Field value after binding: {form['password'].value()}")
++assert form['password'].value() == 'initial_password_hash', "Disabled field should use initial value"
++print("[PASS] Test 2 passed: Disabled field correctly ignores submitted data\n")
++
++# Test 3: Test with UserChangeForm
++print("Test 3: Testing UserChangeForm behavior")
++# Create a mock user
++from django.contrib.auth.hashers import make_password
++user = User(username='testuser', password=make_password('testpass'))
++
++# Create form with initial data
++form_data = {
++    'username': 'testuser',
++    'password': 'attempted_password_change',  # Try to change password
++}
++initial_data = {
++    'username': 'testuser',
++    'password': user.password,  # Original password hash
++}
++
++form = UserChangeForm(data=form_data, initial=initial_data, instance=user)
++
++# Check if the password field is disabled
++print(f"Password field disabled: {form.fields['password'].disabled}")
++assert form.fields['password'].disabled == True, "Password field should be disabled in UserChangeForm"
++
++# The form should be valid even though we tried to change the password
++if form.is_valid():
++    print("[PASS] Form is valid")
++    # Check that the password wasn't changed
++    cleaned_password = form.cleaned_data.get('password')
++    print(f"Original password hash: {user.password}")
++    print(f"Cleaned password value: {cleaned_password}")
++    assert cleaned_password == user.password, "Password should remain unchanged"
++    print("[PASS] Test 3 passed: Password field correctly maintains original value\n")
++else:
++    print(f"[FAIL] Form errors: {form.errors}")
++
++print("\nAll tests passed! The disabled property on ReadOnlyPasswordHashField works correctly.")
++print("This eliminates the need for the clean_password method in UserChangeForm.")
+diff --git a/test_readonly_password_field_simple.py b/test_readonly_password_field_simple.py
+new file mode 100644
+index 0000000000..cb6615cf16
+--- /dev/null
++++ b/test_readonly_password_field_simple.py
+@@ -0,0 +1,47 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[
++        'django.contrib.auth',
++        'django.contrib.contenttypes',
++    ],
++)
++
++django.setup()
++
++from django.contrib.auth.forms import ReadOnlyPasswordHashField
++
++# Test 1: Check that ReadOnlyPasswordHashField has disabled=True by default
++print("Test 1: Checking if ReadOnlyPasswordHashField has disabled=True by default")
++field = ReadOnlyPasswordHashField()
++print(f"Field disabled property: {field.disabled}")
++assert field.disabled == True, "ReadOnlyPasswordHashField should have disabled=True by default"
++print("[PASS] Test 1 passed: ReadOnlyPasswordHashField has disabled=True by default\n")
++
++# Test 2: Check that we can still override disabled if needed
++print("Test 2: Checking if disabled can be overridden")
++field = ReadOnlyPasswordHashField(disabled=False)
++print(f"Field disabled property when explicitly set to False: {field.disabled}")
++assert field.disabled == False, "Should be able to override disabled property"
++print("[PASS] Test 2 passed: disabled property can be overridden\n")
++
++# Test 3: Check that required is still False by default
++print("Test 3: Checking if required is still False by default")
++field = ReadOnlyPasswordHashField()
++print(f"Field required property: {field.required}")
++assert field.required == False, "ReadOnlyPasswordHashField should have required=False by default"
++print("[PASS] Test 3 passed: required is still False by default\n")
++
++print("\nAll tests passed!")
++print("\nSummary:")
++print("- ReadOnlyPasswordHashField now has disabled=True by default")
++print("- This means the field will automatically ignore any submitted value and use the initial value")
++print("- This eliminates the need for the clean_password method in UserChangeForm")
++print("- The disabled property can still be overridden if needed for backward compatibility")

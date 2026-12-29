@@ -1,0 +1,283 @@
+diff --git a/django/db/models/aggregates.py b/django/db/models/aggregates.py
+index ac0b62d0bf..ea88c54b0d 100644
+--- a/django/db/models/aggregates.py
++++ b/django/db/models/aggregates.py
+@@ -68,7 +68,7 @@ class Aggregate(Func):
+         return []
+ 
+     def as_sql(self, compiler, connection, **extra_context):
+-        extra_context['distinct'] = 'DISTINCT' if self.distinct else ''
++        extra_context['distinct'] = 'DISTINCT ' if self.distinct else ''
+         if self.filter:
+             if connection.features.supports_aggregate_filter_clause:
+                 filter_sql, filter_params = self.filter.as_sql(compiler, connection)
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..53464eb83e
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,65 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Count, Case, When, Q
++
++# Create a test model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    status = models.CharField(max_length=20)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Try to create a query with Count, distinct=True, and Case
++try:
++    query = TestModel.objects.annotate(
++        count_distinct_case=Count(
++            Case(
++                When(status='active', then='name'),
++                default=None
++            ),
++            distinct=True
++        )
++    )
++    
++    # Get the SQL
++    sql, params = query.query.get_compiler('default').as_sql()
++    print("Generated SQL:")
++    print(sql)
++    print("\nParameters:")
++    print(params)
++    
++    # Try to execute it
++    list(query)
++    print("\nQuery executed successfully!")
++    
++except Exception as e:
++    print(f"\nError occurred: {type(e).__name__}: {e}")
++    import traceback
++    traceback.print_exc()
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..1e02593e29
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,134 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Count, Case, When, Q, Sum, Avg
++
++# Create a test model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    status = models.CharField(max_length=20)
++    value = models.IntegerField(default=0)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.bulk_create([
++    TestModel(name='item1', status='active', value=10),
++    TestModel(name='item2', status='inactive', value=20),
++    TestModel(name='item1', status='active', value=30),
++    TestModel(name='item3', status='active', value=40),
++])
++
++print("Testing various aggregate scenarios with distinct and Case:\n")
++
++# Test 1: Count with distinct and Case (original issue)
++try:
++    query = TestModel.objects.annotate(
++        count_distinct_case=Count(
++            Case(
++                When(status='active', then='name'),
++                default=None
++            ),
++            distinct=True
++        )
++    )
++    result = list(query)
++    print("[PASS] Test 1: Count with distinct=True and Case")
++    sql = query.query.get_compiler('default').as_sql()[0]
++    print(f"  SQL snippet: ...{sql[50:150]}...")
++except Exception as e:
++    print(f"[FAIL] Test 1: {e}")
++
++# Test 2: Count without distinct but with Case
++try:
++    query = TestModel.objects.annotate(
++        count_case=Count(
++            Case(
++                When(status='active', then='name'),
++                default=None
++            )
++        )
++    )
++    result = list(query)
++    print("\n[PASS] Test 2: Count without distinct but with Case")
++    sql = query.query.get_compiler('default').as_sql()[0]
++    print(f"  SQL snippet: ...{sql[50:150]}...")
++except Exception as e:
++    print(f"\n[FAIL] Test 2: {e}")
++
++# Test 3: Count with distinct but without Case
++try:
++    query = TestModel.objects.annotate(
++        count_distinct=Count('name', distinct=True)
++    )
++    result = list(query)
++    print("\n[PASS] Test 3: Count with distinct=True but without Case")
++    sql = query.query.get_compiler('default').as_sql()[0]
++    print(f"  SQL snippet: ...{sql[50:150]}...")
++except Exception as e:
++    print(f"\n[FAIL] Test 3: {e}")
++
++# Test 4: Multiple aggregates with distinct
++try:
++    query = TestModel.objects.values('status').annotate(
++        count_names=Count('name', distinct=True),
++        count_case=Count(
++            Case(
++                When(value__gt=20, then='name'),
++                default=None
++            ),
++            distinct=True
++        )
++    )
++    result = list(query)
++    print("\n[PASS] Test 4: Multiple aggregates with distinct")
++    print(f"  Results: {result}")
++except Exception as e:
++    print(f"\n[FAIL] Test 4: {e}")
++
++# Test 5: Nested Case expressions with distinct
++try:
++    query = TestModel.objects.annotate(
++        complex_count=Count(
++            Case(
++                When(status='active', then=Case(
++                    When(value__gt=20, then='name'),
++                    default=None
++                )),
++                default=None
++            ),
++            distinct=True
++        )
++    )
++    result = list(query)
++    print("\n[PASS] Test 5: Nested Case expressions with distinct")
++except Exception as e:
++    print(f"\n[FAIL] Test 5: {e}")
++
++print("\nAll tests completed!")
+diff --git a/test_no_distinct.py b/test_no_distinct.py
+new file mode 100644
+index 0000000000..bddf004b88
+--- /dev/null
++++ b/test_no_distinct.py
+@@ -0,0 +1,53 @@
++import os
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Count, Case, When
++
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    status = models.CharField(max_length=20)
++    
++    class Meta:
++        app_label = 'test_app'
++
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Test with distinct=False (default)
++query = TestModel.objects.annotate(
++    count_case=Count(
++        Case(
++            When(status='active', then='name'),
++            default=None
++        )
++    )
++)
++
++sql, params = query.query.get_compiler('default').as_sql()
++print("SQL with distinct=False:")
++print(sql)
++
++# Check that there's no extra space when distinct is empty
++if 'COUNT( CASE' in sql or 'COUNT(  CASE' in sql:
++    print("\n[FAIL] Extra space found when distinct=False!")
++else:
++    print("\n[PASS] No extra space when distinct=False")

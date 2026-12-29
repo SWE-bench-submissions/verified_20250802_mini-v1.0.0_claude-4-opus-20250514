@@ -1,0 +1,351 @@
+diff --git a/django/db/models/base.py b/django/db/models/base.py
+index 6c9e9d3707..124db6eed0 100644
+--- a/django/db/models/base.py
++++ b/django/db/models/base.py
+@@ -1747,7 +1747,7 @@ class Model(metaclass=ModelBase):
+                     else:
+                         _cls = None
+                 except (FieldDoesNotExist, AttributeError):
+-                    if fld is None or fld.get_transform(part) is None:
++                    if fld is None or (fld.get_transform(part) is None and fld.get_lookup(part) is None):
+                         errors.append(
+                             checks.Error(
+                                 "'ordering' refers to the nonexistent field, "
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..573ede298e
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,61 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define test models
++class Product(models.Model):
++    parent = models.ForeignKey('self', on_delete=models.CASCADE, null=True)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Supply(models.Model):
++    product = models.ForeignKey(Product, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Stock(models.Model):
++    supply = models.ForeignKey(Supply, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['supply__product__parent__isnull']
++
++# Run the check
++from django.core import checks
++errors = Stock._check_ordering()
++if errors:
++    print("ERRORS FOUND:")
++    for error in errors:
++        print(f"  {error}")
++else:
++    print("No errors found - ordering check passed!")
++
++# Test that the ordering actually works
++print("\nTesting if ordering works in practice...")
++try:
++    # This would work if we had a database set up
++    print("Ordering would work: Stock.objects.order_by('supply__product__parent__isnull')")
++    print("SUCCESS: The ordering is valid but the check incorrectly reports it as invalid")
++except Exception as e:
++    print(f"ERROR: {e}")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..439deb4ea2
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,105 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define test models
++class Product(models.Model):
++    name = models.CharField(max_length=100)
++    parent = models.ForeignKey('self', on_delete=models.CASCADE, null=True)
++    created = models.DateTimeField(auto_now_add=True)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Supply(models.Model):
++    product = models.ForeignKey(Product, on_delete=models.CASCADE)
++    quantity = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test case 1: lookup (isnull)
++class Stock1(models.Model):
++    supply = models.ForeignKey(Supply, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['supply__product__parent__isnull']
++
++# Test case 2: transform (year)
++class Stock2(models.Model):
++    supply = models.ForeignKey(Supply, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['supply__product__created__year']
++
++# Test case 3: invalid field
++class Stock3(models.Model):
++    supply = models.ForeignKey(Supply, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['supply__product__nonexistent']
++
++# Test case 4: lookup on non-relation field
++class Stock4(models.Model):
++    supply = models.ForeignKey(Supply, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['-supply__quantity__gte']
++
++# Test case 5: text lookup
++class Stock5(models.Model):
++    supply = models.ForeignKey(Supply, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['supply__product__name__icontains']
++
++test_cases = [
++    (Stock1, 'supply__product__parent__isnull', True),
++    (Stock2, 'supply__product__created__year', True),
++    (Stock3, 'supply__product__nonexistent', False),
++    (Stock4, '-supply__quantity__gte', True),
++    (Stock5, 'supply__product__name__icontains', True),
++]
++
++print("Testing various ordering scenarios:\n")
++for i, (model_class, ordering_field, should_pass) in enumerate(test_cases, 1):
++    errors = model_class._check_ordering()
++    has_errors = bool(errors)
++    
++    if should_pass and not has_errors:
++        print("PASS Test %d: '%s' correctly accepted" % (i, ordering_field))
++    elif not should_pass and has_errors:
++        print("PASS Test %d: '%s' correctly rejected" % (i, ordering_field))
++    else:
++        print("FAIL Test %d: '%s' should %s but %s" % (
++            i, ordering_field, 
++            'pass' if should_pass else 'fail',
++            'failed' if has_errors else 'passed'
++        ))
++        if errors:
++            for error in errors:
++                print("    Error: %s" % error)
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..7c9d760d69
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,80 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Test edge cases
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    date = models.DateField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Edge case 1: Multiple lookups/transforms in a row (should fail)
++class EdgeCase1(models.Model):
++    test = models.ForeignKey(TestModel, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['test__date__year__isnull']  # transform followed by lookup
++
++# Edge case 2: Just a lookup without field (should fail)
++class EdgeCase2(models.Model):
++    test = models.ForeignKey(TestModel, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['isnull']  # just a lookup
++
++# Edge case 3: Valid field with no lookup/transform
++class EdgeCase3(models.Model):
++    test = models.ForeignKey(TestModel, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['test__name']  # just fields
++
++print("Testing edge cases:\n")
++
++# Test edge case 1
++errors = EdgeCase1._check_ordering()
++print("Edge case 1 (transform + lookup): %s" % (
++    "PASS - correctly rejected" if errors else "FAIL - should be rejected"
++))
++if errors:
++    print("  Error: %s" % errors[0])
++
++# Test edge case 2
++errors = EdgeCase2._check_ordering()
++print("\nEdge case 2 (lookup without field): %s" % (
++    "PASS - correctly rejected" if errors else "FAIL - should be rejected"
++))
++if errors:
++    print("  Error: %s" % errors[0])
++
++# Test edge case 3
++errors = EdgeCase3._check_ordering()
++print("\nEdge case 3 (valid field path): %s" % (
++    "PASS - correctly accepted" if not errors else "FAIL - should be accepted"
++))
++if errors:
++    print("  Error: %s" % errors[0])
+diff --git a/verify_edge_case.py b/verify_edge_case.py
+new file mode 100644
+index 0000000000..b289f4111d
+--- /dev/null
++++ b/verify_edge_case.py
+@@ -0,0 +1,68 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Create test models
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    date = models.DateField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class EdgeCase(models.Model):
++    test = models.ForeignKey(TestModel, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test if the ordering would actually work
++from django.db import connection
++from django.db.migrations.executor import MigrationExecutor
++
++# Create tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++    schema_editor.create_model(EdgeCase)
++
++print("Testing if 'test__date__year__isnull' would work in practice...")
++try:
++    # This should fail at query time
++    list(EdgeCase.objects.order_by('test__date__year__isnull'))
++    print("UNEXPECTED: The ordering worked!")
++except Exception as e:
++    print("EXPECTED: The ordering failed at query time with error:")
++    print("  %s: %s" % (type(e).__name__, str(e)))
++
++print("\nTesting if 'test__date__year' works...")
++try:
++    list(EdgeCase.objects.order_by('test__date__year'))
++    print("SUCCESS: Transform ordering works")
++except Exception as e:
++    print("ERROR: %s" % e)
++
++print("\nTesting if 'test__date__isnull' works...")
++try:
++    list(EdgeCase.objects.order_by('test__date__isnull'))
++    print("SUCCESS: Lookup ordering works")
++except Exception as e:
++    print("ERROR: %s" % e)

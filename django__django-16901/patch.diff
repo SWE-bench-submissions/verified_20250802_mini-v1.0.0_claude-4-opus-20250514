@@ -1,0 +1,326 @@
+diff --git a/django/db/models/sql/where.py b/django/db/models/sql/where.py
+index aaab1730b7..755023b44a 100644
+--- a/django/db/models/sql/where.py
++++ b/django/db/models/sql/where.py
+@@ -6,6 +6,7 @@ from functools import reduce
+ 
+ from django.core.exceptions import EmptyResultSet, FullResultSet
+ from django.db.models.expressions import Case, When
++from django.db.models.functions.math import Mod
+ from django.db.models.lookups import Exact
+ from django.utils import tree
+ from django.utils.functional import cached_property
+@@ -129,13 +130,13 @@ class WhereNode(tree.Node):
+             # Convert if the database doesn't support XOR:
+             #   a XOR b XOR c XOR ...
+             # to:
+-            #   (a OR b OR c OR ...) AND (a + b + c + ...) == 1
++            #   (a OR b OR c OR ...) AND (a + b + c + ...) % 2 == 1
+             lhs = self.__class__(self.children, OR)
+             rhs_sum = reduce(
+                 operator.add,
+                 (Case(When(c, then=1), default=0) for c in self.children),
+             )
+-            rhs = Exact(1, rhs_sum)
++            rhs = Exact(1, Mod(rhs_sum, 2))
+             return self.__class__([lhs, rhs], AND, self.negated).as_sql(
+                 compiler, connection
+             )
+diff --git a/test_pr_example.py b/test_pr_example.py
+new file mode 100644
+index 0000000000..ceab3e3892
+--- /dev/null
++++ b/test_pr_example.py
+@@ -0,0 +1,64 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',  # Doesn't support native XOR
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Q
++
++# Create a simple model for testing (simulating the Client model from PR)
++class Client(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'my_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Client)
++
++# Create a client with id=37 (well, it will be id=1 but we'll use that)
++client = Client.objects.create(name="Test Client")
++
++print("Reproducing the exact example from the PR description:")
++print(f"Database supports XOR: {connection.features.supports_logical_xor}")
++print()
++
++# Run the exact tests from the PR description (using our client's id instead of 37)
++result1 = Client.objects.filter(Q(id=client.id)).count()
++print(f"Client.objects.filter(Q(id={client.id})).count() = {result1}")
++
++result2 = Client.objects.filter(Q(id=client.id) ^ Q(id=client.id)).count()
++print(f"Client.objects.filter(Q(id={client.id}) ^ Q(id={client.id})).count() = {result2}")
++
++result3 = Client.objects.filter(Q(id=client.id) ^ Q(id=client.id) ^ Q(id=client.id)).count()
++print(f"Client.objects.filter(Q(id={client.id}) ^ Q(id={client.id}) ^ Q(id={client.id})).count() = {result3}")
++
++result4 = Client.objects.filter(Q(id=client.id) ^ Q(id=client.id) ^ Q(id=client.id) ^ Q(id=client.id)).count()
++print(f"Client.objects.filter(Q(id={client.id}) ^ Q(id={client.id}) ^ Q(id={client.id}) ^ Q(id={client.id})).count() = {result4}")
++
++result5 = Client.objects.filter(Q(id=client.id) ^ Q(id=client.id) ^ Q(id=client.id) ^ Q(id=client.id) ^ Q(id=client.id)).count()
++print(f"Client.objects.filter(Q(id={client.id}) ^ Q(id={client.id}) ^ Q(id={client.id}) ^ Q(id={client.id}) ^ Q(id={client.id})).count() = {result5}")
++
++print()
++print(f"Results: {result1}, {result2}, {result3}, {result4}, {result5}")
++print("Expected: 1, 0, 1, 0, 1")
++print(f"All correct: {[result1, result2, result3, result4, result5] == [1, 0, 1, 0, 1]}")
+diff --git a/test_xor_bug.py b/test_xor_bug.py
+new file mode 100644
+index 0000000000..95452e63dd
+--- /dev/null
++++ b/test_xor_bug.py
+@@ -0,0 +1,74 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Q
++
++# Create a simple model for testing
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Create a test record
++obj = TestModel.objects.create(name="test")
++
++# Test XOR behavior
++print("Testing XOR behavior on SQLite (doesn't support native XOR):")
++print(f"Database supports XOR: {connection.features.supports_logical_xor}")
++print()
++
++# Single condition (should be 1)
++count1 = TestModel.objects.filter(Q(id=obj.id)).count()
++print(f"Q(id={obj.id}): {count1} (expected: 1)")
++
++# Two conditions, both true (should be 0)
++count2 = TestModel.objects.filter(Q(id=obj.id) ^ Q(id=obj.id)).count()
++print(f"Q(id={obj.id}) ^ Q(id={obj.id}): {count2} (expected: 0)")
++
++# Three conditions, all true (should be 1)
++count3 = TestModel.objects.filter(Q(id=obj.id) ^ Q(id=obj.id) ^ Q(id=obj.id)).count()
++print(f"Q(id={obj.id}) ^ Q(id={obj.id}) ^ Q(id={obj.id}): {count3} (expected: 1)")
++
++# Four conditions, all true (should be 0)
++count4 = TestModel.objects.filter(Q(id=obj.id) ^ Q(id=obj.id) ^ Q(id=obj.id) ^ Q(id=obj.id)).count()
++print(f"Q(id={obj.id}) ^ Q(id={obj.id}) ^ Q(id={obj.id}) ^ Q(id={obj.id}): {count4} (expected: 0)")
++
++# Five conditions, all true (should be 1)
++count5 = TestModel.objects.filter(Q(id=obj.id) ^ Q(id=obj.id) ^ Q(id=obj.id) ^ Q(id=obj.id) ^ Q(id=obj.id)).count()
++print(f"Q(id={obj.id}) ^ Q(id={obj.id}) ^ Q(id={obj.id}) ^ Q(id={obj.id}) ^ Q(id={obj.id}): {count5} (expected: 1)")
++
++# Let's also test with mixed true/false conditions
++print("\nTesting with mixed conditions:")
++# One true, two false (odd number true, should be 1)
++count6 = TestModel.objects.filter(Q(id=obj.id) ^ Q(id=999) ^ Q(id=998)).count()
++print(f"Q(id={obj.id}) ^ Q(id=999) ^ Q(id=998): {count6} (expected: 1)")
++
++# Two true, one false (even number true, should be 0)
++count7 = TestModel.objects.filter(Q(id=obj.id) ^ Q(name="test") ^ Q(id=999)).count()
++print(f"Q(id={obj.id}) ^ Q(name='test') ^ Q(id=999): {count7} (expected: 0)")
+diff --git a/test_xor_comprehensive.py b/test_xor_comprehensive.py
+new file mode 100644
+index 0000000000..c38cff2848
+--- /dev/null
++++ b/test_xor_comprehensive.py
+@@ -0,0 +1,70 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Q
++
++# Create a simple model for testing
++class TestModel(models.Model):
++    value = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Create test records
++obj1 = TestModel.objects.create(value=1)
++obj2 = TestModel.objects.create(value=2)
++obj3 = TestModel.objects.create(value=3)
++
++print("Comprehensive XOR testing:")
++print(f"Database supports XOR: {connection.features.supports_logical_xor}")
++print()
++
++# Test various combinations
++test_cases = [
++    # (query, expected_count, description)
++    (Q(value=1), 1, "Single true condition"),
++    (Q(value=1) ^ Q(value=2), 2, "Two true conditions (even)"),
++    (Q(value=1) ^ Q(value=2) ^ Q(value=3), 3, "Three true conditions (odd)"),
++    (Q(value=1) ^ Q(value=99), 1, "One true, one false"),
++    (Q(value=1) ^ Q(value=99) ^ Q(value=98), 1, "One true, two false"),
++    (Q(value=1) ^ Q(value=2) ^ Q(value=99), 2, "Two true, one false"),
++    (Q(value=99) ^ Q(value=98) ^ Q(value=97), 0, "All false"),
++    (Q(value__gte=1) ^ Q(value__lte=3), 0, "All records match both conditions"),
++    (Q(value=1) ^ Q(value=1), 0, "Same condition twice"),
++    (Q(value=1) ^ Q(value=1) ^ Q(value=1), 1, "Same condition three times"),
++]
++
++for query, expected, description in test_cases:
++    count = TestModel.objects.filter(query).count()
++    status = "✓" if count == expected else "✗"
++    print(f"{status} {description}: {count} (expected: {expected})")
++
++# Test negation
++print("\nTesting with negation:")
++count = TestModel.objects.filter(~(Q(value=1) ^ Q(value=2))).count()
++print(f"~(Q(value=1) ^ Q(value=2)): {count} (expected: 1, the value=3 record)")
+diff --git a/test_xor_existing.py b/test_xor_existing.py
+new file mode 100644
+index 0000000000..44c44540ea
+--- /dev/null
++++ b/test_xor_existing.py
+@@ -0,0 +1,66 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Q
++
++# Create a simple model for testing
++class Number(models.Model):
++    num = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Number)
++
++# Create test data
++numbers = [Number.objects.create(num=i) for i in range(10)]
++
++print("Testing existing XOR functionality:")
++print(f"Database supports XOR: {connection.features.supports_logical_xor}")
++print()
++
++# Test from the original test suite
++result1 = list(Number.objects.filter(Q(num__lte=7) ^ Q(num__gte=3)).values_list('num', flat=True).order_by('num'))
++expected1 = [0, 1, 2, 8, 9]
++print(f"Q(num__lte=7) ^ Q(num__gte=3): {result1}")
++print(f"Expected: {expected1}")
++print(f"Match: {result1 == expected1}")
++print()
++
++# Test with negation
++result2 = list(Number.objects.filter(Q(num__lte=7) ^ ~Q(num__lt=3)).values_list('num', flat=True).order_by('num'))
++expected2 = [0, 1, 2, 8, 9]
++print(f"Q(num__lte=7) ^ ~Q(num__lt=3): {result2}")
++print(f"Expected: {expected2}")
++print(f"Match: {result2 == expected2}")
++print()
++
++# Test 3-way XOR with negation (from original tests)
++result3 = list(Number.objects.filter(Q(num__lte=7) ^ ~Q(num__lt=3) ^ Q(num__lte=1)).values_list('num', flat=True).order_by('num'))
++expected3 = [2, 8, 9]
++print(f"Q(num__lte=7) ^ ~Q(num__lt=3) ^ Q(num__lte=1): {result3}")
++print(f"Expected: {expected3}")
++print(f"Match: {result3 == expected3}")

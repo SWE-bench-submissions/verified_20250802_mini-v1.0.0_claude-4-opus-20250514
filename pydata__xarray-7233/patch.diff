@@ -1,0 +1,135 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 00000000..6ccb50e9
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,26 @@
++import xarray as xr
++import numpy as np
++
++# Create the test case from the PR description
++da = xr.DataArray(np.arange(24), dims=["time"])
++da = da.assign_coords(day=365 * da)
++ds = da.to_dataset(name="T")
++
++print("Original dataset:")
++print(ds)
++print("\nCoordinates:", list(ds.coords))
++print("Data variables:", list(ds.data_vars))
++
++# Apply coarsen.construct
++result = ds.coarsen(time=12).construct(time=("year", "month"))
++
++print("\n\nAfter coarsen.construct:")
++print(result)
++print("\nCoordinates:", list(result.coords))
++print("Data variables:", list(result.data_vars))
++
++# Check if 'day' is still a coordinate
++if 'day' in result.coords:
++    print("\n✓ SUCCESS: 'day' is still a coordinate")
++else:
++    print("\n✗ FAILURE: 'day' was demoted to a data variable")
+diff --git a/test_coordinate_preservation.py b/test_coordinate_preservation.py
+new file mode 100644
+index 00000000..c534a8a0
+--- /dev/null
++++ b/test_coordinate_preservation.py
+@@ -0,0 +1,33 @@
++import xarray as xr
++import numpy as np
++
++def test_coarsen_construct_preserves_non_dimensional_coords():
++    """Test that coarsen.construct preserves non-dimensional coordinates."""
++    # Create dataset with non-dimensional coordinate
++    da = xr.DataArray(np.arange(24), dims=["time"])
++    da = da.assign_coords(day=365 * da)
++    ds = da.to_dataset(name="T")
++    
++    # Apply coarsen.construct
++    result = ds.coarsen(time=12).construct(time=("year", "month"))
++    
++    # Check that 'day' is still a coordinate
++    assert "day" in result.coords, "'day' should remain a coordinate after coarsen.construct"
++    assert "day" not in result.data_vars, "'day' should not be in data_vars"
++    
++    # Test with multiple non-dimensional coordinates
++    da = xr.DataArray(np.arange(24), dims=["time"])
++    da = da.assign_coords(day=365 * da, hour=24 * da, metadata=xr.DataArray("test", dims=[]))
++    ds = da.to_dataset(name="T")
++    
++    result = ds.coarsen(time=12).construct(time=("year", "month"))
++    
++    # All coordinates should be preserved
++    for coord in ["day", "hour", "metadata"]:
++        assert coord in result.coords, f"'{coord}' should remain a coordinate"
++        assert coord not in result.data_vars, f"'{coord}' should not be in data_vars"
++    
++    print("All tests passed!")
++
++if __name__ == "__main__":
++    test_coarsen_construct_preserves_non_dimensional_coords()
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 00000000..3ddeb4f0
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,45 @@
++import xarray as xr
++import numpy as np
++
++print("Testing various edge cases for coordinate preservation in coarsen.construct\n")
++
++# Test 1: Multiple non-dimensional coordinates
++print("Test 1: Multiple non-dimensional coordinates")
++da = xr.DataArray(np.arange(24), dims=["time"])
++da = da.assign_coords(day=365 * da, hour=24 * da, metadata=xr.DataArray("test", dims=[]))
++ds = da.to_dataset(name="T")
++print(f"Original coords: {list(ds.coords)}")
++result = ds.coarsen(time=12).construct(time=("year", "month"))
++print(f"After coarsen coords: {list(result.coords)}")
++print(f"All coords preserved: {set(ds.coords) == set(result.coords)}")
++print()
++
++# Test 2: Coordinate that shares dimension with coarsened dimension
++print("Test 2: Coordinate sharing dimension with coarsened dimension")
++da = xr.DataArray(np.arange(24), dims=["time"])
++da = da.assign_coords(time=np.arange(24), day=365 * da)
++ds = da.to_dataset(name="T")
++print(f"Original coords: {list(ds.coords)}")
++result = ds.coarsen(time=12).construct(time=("year", "month"))
++print(f"After coarsen coords: {list(result.coords)}")
++# Note: 'time' coordinate should be reshaped but still be a coordinate
++print(f"'time' still a coordinate: {'time' in result.coords}")
++print(f"'day' still a coordinate: {'day' in result.coords}")
++print()
++
++# Test 3: Dataset with only dimensional coordinates
++print("Test 3: Dataset with only dimensional coordinates")
++ds = xr.Dataset({"T": (["x", "y"], np.arange(24).reshape(4, 6))})
++ds = ds.assign_coords(x=np.arange(4), y=np.arange(6))
++print(f"Original coords: {list(ds.coords)}")
++result = ds.coarsen(x=2).construct(x=("x_coarse", "x_fine"))
++print(f"After coarsen coords: {list(result.coords)}")
++print()
++
++# Test 4: Empty dataset (no variables, only coords)
++print("Test 4: Empty dataset with only coordinates")
++ds = xr.Dataset(coords={"time": np.arange(24), "metadata": "test"})
++print(f"Original coords: {list(ds.coords)}")
++result = ds.coarsen(time=12).construct(time=("year", "month"))
++print(f"After coarsen coords: {list(result.coords)}")
++print(f"All coords preserved: {set(ds.coords) == set(result.coords)}")
+diff --git a/xarray/core/rolling.py b/xarray/core/rolling.py
+index c194ec08..42d81388 100644
+--- a/xarray/core/rolling.py
++++ b/xarray/core/rolling.py
+@@ -973,7 +973,7 @@ class Coarsen(CoarsenArithmetic, Generic[T_Xarray]):
+             else:
+                 reshaped[key] = var
+ 
+-        should_be_coords = set(window_dim) & set(self.obj.coords)
++        should_be_coords = set(self.obj.coords)
+         result = reshaped.set_coords(should_be_coords)
+         if isinstance(self.obj, DataArray):
+             return self.obj._from_temp_dataset(result)

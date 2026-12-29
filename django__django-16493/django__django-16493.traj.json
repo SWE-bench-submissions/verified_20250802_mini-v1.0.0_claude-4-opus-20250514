@@ -1,0 +1,326 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/db/models/fields/files.py b/django/db/models/fields/files.py\nindex 7a99b12691..652a1147a4 100644\n--- a/django/db/models/fields/files.py\n+++ b/django/db/models/fields/files.py\n@@ -295,8 +295,10 @@ class FileField(Field):\n         if kwargs.get(\"max_length\") == 100:\n             del kwargs[\"max_length\"]\n         kwargs[\"upload_to\"] = self.upload_to\n-        if self.storage is not default_storage:\n-            kwargs[\"storage\"] = getattr(self, \"_storage_callable\", self.storage)\n+        if hasattr(self, \"_storage_callable\"):\n+            kwargs[\"storage\"] = self._storage_callable\n+        elif self.storage is not default_storage:\n+            kwargs[\"storage\"] = self.storage\n         return name, path, args, kwargs\n \n     def get_internal_type(self):\ndiff --git a/test_filefield_comprehensive.py b/test_filefield_comprehensive.py\nnew file mode 100644\nindex 0000000000..48917df2e7\n--- /dev/null\n+++ b/test_filefield_comprehensive.py\n@@ -0,0 +1,82 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.core.files.storage import FileSystemStorage, default_storage\n+from django.db import models\n+\n+# Define test storages and callables\n+other_storage = FileSystemStorage(location='/media/other')\n+\n+def get_default_storage():\n+    return default_storage\n+\n+def get_other_storage():\n+    return other_storage\n+\n+# Test cases\n+test_cases = [\n+    # (description, storage_arg, expected_in_kwargs, expected_value_type)\n+    (\"Callable returning default_storage\", get_default_storage, True, \"callable\"),\n+    (\"Callable returning other storage\", get_other_storage, True, \"callable\"),\n+    (\"Direct default_storage\", default_storage, False, None),\n+    (\"Direct other storage (non-callable)\", other_storage, True, \"storage\"),\n+    (\"None (uses default)\", None, False, None),\n+]\n+\n+print(\"Comprehensive FileField deconstruction tests:\")\n+print(\"=\" * 60)\n+\n+for i, (desc, storage_arg, expected_in_kwargs, expected_type) in enumerate(test_cases, 1):\n+    # Create a model class dynamically\n+    class_name = f\"TestModel{i}\"\n+    attrs = {\n+        'my_file': models.FileField(storage=storage_arg),\n+        '__module__': 'test',\n+        'Meta': type('Meta', (), {'app_label': 'test'})\n+    }\n+    TestModel = type(class_name, (models.Model,), attrs)\n+    \n+    # Test deconstruction\n+    field = TestModel._meta.get_field('my_file')\n+    name, path, args, kwargs = field.deconstruct()\n+    \n+    print(f\"\\nTest {i}: {desc}\")\n+    print(f\"  Storage argument: {storage_arg}\")\n+    print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+    print(f\"  Expected in kwargs: {expected_in_kwargs}\")\n+    \n+    if 'storage' in kwargs:\n+        storage_value = kwargs['storage']\n+        if callable(storage_value):\n+            print(f\"  Storage value type: callable ({storage_value.__name__})\")\n+        else:\n+            print(f\"  Storage value type: {type(storage_value).__name__}\")\n+    \n+    # Verify expectation\n+    if ('storage' in kwargs) != expected_in_kwargs:\n+        print(f\"  \u274c FAILED: Expected {'storage' if expected_in_kwargs else 'no storage'} in kwargs\")\n+    else:\n+        print(f\"  \u2713 PASSED\")\n+        \n+print(\"\\n\" + \"=\" * 60)\ndiff --git a/test_filefield_issue.py b/test_filefield_issue.py\nnew file mode 100644\nindex 0000000000..5a2e0e1cc3\n--- /dev/null\n+++ b/test_filefield_issue.py\n@@ -0,0 +1,84 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.core.files.storage import FileSystemStorage, default_storage\n+from django.db import models\n+\n+# Define a callable that returns default_storage\n+def get_default_storage():\n+    return default_storage\n+\n+# Define a callable that returns other storage\n+other_storage = FileSystemStorage(location='/media/other')\n+def get_other_storage():\n+    return other_storage\n+\n+# Test FileField with callable returning default_storage\n+class TestModel1(models.Model):\n+    my_file = models.FileField(storage=get_default_storage)\n+    class Meta:\n+        app_label = 'test'\n+\n+# Test FileField with callable returning other storage\n+class TestModel2(models.Model):\n+    my_file = models.FileField(storage=get_other_storage)\n+    class Meta:\n+        app_label = 'test'\n+\n+# Test FileField with direct default_storage\n+class TestModel3(models.Model):\n+    my_file = models.FileField(storage=default_storage)\n+    class Meta:\n+        app_label = 'test'\n+\n+# Test deconstruction\n+print(\"Testing FileField deconstruction:\")\n+print(\"-\" * 50)\n+\n+# Test 1: Callable returning default_storage\n+field1 = TestModel1._meta.get_field('my_file')\n+name, path, args, kwargs = field1.deconstruct()\n+print(f\"Test 1 - Callable returning default_storage:\")\n+print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+if 'storage' in kwargs:\n+    print(f\"  Storage value: {kwargs['storage']}\")\n+print(f\"  Expected: Should have 'storage' key with callable reference\")\n+print()\n+\n+# Test 2: Callable returning other storage\n+field2 = TestModel2._meta.get_field('my_file')\n+name, path, args, kwargs = field2.deconstruct()\n+print(f\"Test 2 - Callable returning other storage:\")\n+print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+if 'storage' in kwargs:\n+    print(f\"  Storage value: {kwargs['storage']}\")\n+print(f\"  Expected: Should have 'storage' key with callable reference\")\n+print()\n+\n+# Test 3: Direct default_storage\n+field3 = TestModel3._meta.get_field('my_file')\n+name, path, args, kwargs = field3.deconstruct()\n+print(f\"Test 3 - Direct default_storage:\")\n+print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+print(f\"  Expected: Should NOT have 'storage' key\")\ndiff --git a/test_imagefield.py b/test_imagefield.py\nnew file mode 100644\nindex 0000000000..867e6788bb\n--- /dev/null\n+++ b/test_imagefield.py\n@@ -0,0 +1,47 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.core.files.storage import FileSystemStorage, default_storage\n+from django.db import models\n+\n+# Define a callable that returns default_storage\n+def get_default_storage():\n+    return default_storage\n+\n+# Test ImageField with callable returning default_storage\n+class TestImageModel(models.Model):\n+    my_image = models.ImageField(storage=get_default_storage)\n+    class Meta:\n+        app_label = 'test'\n+\n+# Test deconstruction\n+print(\"Testing ImageField deconstruction with callable returning default_storage:\")\n+field = TestImageModel._meta.get_field('my_image')\n+name, path, args, kwargs = field.deconstruct()\n+print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+if 'storage' in kwargs:\n+    print(f\"  Storage value: {kwargs['storage']}\")\n+    print(f\"  \u2713 PASSED: ImageField correctly includes callable storage\")\n+else:\n+    print(f\"  \u274c FAILED: ImageField should include callable storage\")",
+    "model_stats": {
+      "instance_cost": 0.6009352499999999,
+      "api_calls": 23
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nCallable storage on FileField fails to deconstruct when it returns default_storage\nDescription\n\t\nIf the storage argument on a FileField is set to a callable that returns default_storage, it is omitted from the deconstructed form of the field, rather than being included as a reference to the callable as expected.\nFor example, given a model definition:\nfrom django.core.files.storage import FileSystemStorage, default_storage\nfrom django.db import models\nimport random\nother_storage = FileSystemStorage(location='/media/other')\ndef get_storage():\n\treturn random.choice([default_storage, other_storage])\nclass MyModel(models.Model):\n\tmy_file = models.FileField(storage=get_storage)\nrepeatedly running makemigrations will randomly generate a migration that alternately includes or omits storage=myapp.models.get_storage on the FileField definition.\nThis case was overlooked in the fix for #31941 - the deconstruct method tests if self.storage is not default_storage to determine whether to add the storage kwarg, but at this point self.storage is the evaluated version, so it wrongly returns false for a callable that returns default_storage.\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is with FileField's deconstruct method when using a callable storage that returns default_storage. The issue is that the deconstruct method checks if `self.storage is not default_storage`, but at that point `self.storage` is already evaluated, so it incorrectly omits the storage kwarg for callables that return default_storage. Let me first explore the codebase to find where FileField is defined and its deconstruct method.\n\n```bash\nfind . -type f -name \"*.py\" | xargs grep -l \"class FileField\" | grep -v test | grep -v __pycache__\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/models/fields/files.py\n./django/forms/fields.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The FileField for models is in `./django/db/models/fields/files.py`. Let me examine this file to find the deconstruct method and understand how it currently works.\n\n```bash\ngrep -n \"def deconstruct\" ./django/db/models/fields/files.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n293:    def deconstruct(self):\n430:    def deconstruct(self):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There are two deconstruct methods in the file. Let me look at the FileField class structure to understand which one is relevant. I'll check around line 293 first.\n\n```bash\nnl -ba ./django/db/models/fields/files.py | sed -n '280,310p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   280\t        if isinstance(self.upload_to, str) and self.upload_to.startswith(\"/\"):\n   281\t            return [\n   282\t                checks.Error(\n   283\t                    \"%s's 'upload_to' argument must be a relative path, not an \"\n   284\t                    \"absolute path.\" % self.__class__.__name__,\n   285\t                    obj=self,\n   286\t                    id=\"fields.E202\",\n   287\t                    hint=\"Remove the leading slash.\",\n   288\t                )\n   289\t            ]\n   290\t        else:\n   291\t            return []\n   292\t\n   293\t    def deconstruct(self):\n   294\t        name, path, args, kwargs = super().deconstruct()\n   295\t        if kwargs.get(\"max_length\") == 100:\n   296\t            del kwargs[\"max_length\"]\n   297\t        kwargs[\"upload_to\"] = self.upload_to\n   298\t        if self.storage is not default_storage:\n   299\t            kwargs[\"storage\"] = getattr(self, \"_storage_callable\", self.storage)\n   300\t        return name, path, args, kwargs\n   301\t\n   302\t    def get_internal_type(self):\n   303\t        return \"FileField\"\n   304\t\n   305\t    def get_prep_value(self, value):\n   306\t        value = super().get_prep_value(value)\n   307\t        # Need to convert File objects provided via a form to string for\n   308\t        # database insertion.\n   309\t        if value is None:\n   310\t            return None\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Found it! Line 298-299 shows the issue. The code checks `if self.storage is not default_storage`, but `self.storage` at this point is the evaluated storage object, not the callable. The fix stores the callable in `_storage_callable` attribute. Let me check where this `_storage_callable` is set to understand the full context.\n\n```bash\ngrep -n \"_storage_callable\" ./django/db/models/fields/files.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n243:            self._storage_callable = self.storage\n299:            kwargs[\"storage\"] = getattr(self, \"_storage_callable\", self.storage)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the context around line 243 where `_storage_callable` is set to understand when this happens.\n\n```bash\nnl -ba ./django/db/models/fields/files.py | sed -n '235,250p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   235\t    def __init__(\n   236\t        self, verbose_name=None, name=None, upload_to=\"\", storage=None, **kwargs\n   237\t    ):\n   238\t        self._primary_key_set_explicitly = \"primary_key\" in kwargs\n   239\t\n   240\t        self.storage = storage or default_storage\n   241\t        if callable(self.storage):\n   242\t            # Hold a reference to the callable for deconstruct().\n   243\t            self._storage_callable = self.storage\n   244\t            self.storage = self.storage()\n   245\t            if not isinstance(self.storage, Storage):\n   246\t                raise TypeError(\n   247\t                    \"%s.storage must be a subclass/instance of %s.%s\"\n   248\t                    % (\n   249\t                        self.__class__.__qualname__,\n   250\t                        Storage.__module__,\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I understand the issue completely. In the `__init__` method:\n1. If storage is callable, it saves the callable in `_storage_callable` (line 243)\n2. Then it evaluates the callable and stores the result in `self.storage` (line 244)\n\nIn the `deconstruct` method (line 298-299), it checks if `self.storage is not default_storage`. But since `self.storage` is now the evaluated result, this check fails when the callable returns `default_storage`.\n\nThe fix should check if there's a `_storage_callable` attribute instead. Let me create a test script first to reproduce the issue.\n\n```bash\ncat <<'EOF' > test_filefield_issue.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.core.files.storage import FileSystemStorage, default_storage\nfrom django.db import models\n\n# Define a callable that returns default_storage\ndef get_default_storage():\n    return default_storage\n\n# Define a callable that returns other storage\nother_storage = FileSystemStorage(location='/media/other')\ndef get_other_storage():\n    return other_storage\n\n# Test FileField with callable returning default_storage\nclass TestModel1(models.Model):\n    my_file = models.FileField(storage=get_default_storage)\n    class Meta:\n        app_label = 'test'\n\n# Test FileField with callable returning other storage\nclass TestModel2(models.Model):\n    my_file = models.FileField(storage=get_other_storage)\n    class Meta:\n        app_label = 'test'\n\n# Test FileField with direct default_storage\nclass TestModel3(models.Model):\n    my_file = models.FileField(storage=default_storage)\n    class Meta:\n        app_label = 'test'\n\n# Test deconstruction\nprint(\"Testing FileField deconstruction:\")\nprint(\"-\" * 50)\n\n# Test 1: Callable returning default_storage\nfield1 = TestModel1._meta.get_field('my_file')\nname, path, args, kwargs = field1.deconstruct()\nprint(f\"Test 1 - Callable returning default_storage:\")\nprint(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\nif 'storage' in kwargs:\n    print(f\"  Storage value: {kwargs['storage']}\")\nprint(f\"  Expected: Should have 'storage' key with callable reference\")\nprint()\n\n# Test 2: Callable returning other storage\nfield2 = TestModel2._meta.get_field('my_file')\nname, path, args, kwargs = field2.deconstruct()\nprint(f\"Test 2 - Callable returning other storage:\")\nprint(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\nif 'storage' in kwargs:\n    print(f\"  Storage value: {kwargs['storage']}\")\nprint(f\"  Expected: Should have 'storage' key with callable reference\")\nprint()\n\n# Test 3: Direct default_storage\nfield3 = TestModel3._meta.get_field('my_file')\nname, path, args, kwargs = field3.deconstruct()\nprint(f\"Test 3 - Direct default_storage:\")\nprint(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\nprint(f\"  Expected: Should NOT have 'storage' key\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the test script to confirm the issue.\n\n```bash\npython test_filefield_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting FileField deconstruction:\n--------------------------------------------------\nTest 1 - Callable returning default_storage:\n  Has 'storage' in kwargs: False\n  Expected: Should have 'storage' key with callable reference\n\nTest 2 - Callable returning other storage:\n  Has 'storage' in kwargs: True\n  Storage value: <function get_other_storage at 0x7d8a8a252840>\n  Expected: Should have 'storage' key with callable reference\n\nTest 3 - Direct default_storage:\n  Has 'storage' in kwargs: False\n  Expected: Should NOT have 'storage' key\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The test confirms the issue. Test 1 shows that when a callable returns default_storage, the 'storage' key is missing from kwargs (it should be present). Test 2 works correctly because the callable returns a different storage. Test 3 correctly omits the storage key when default_storage is used directly.\n\nNow I need to fix the deconstruct method. The issue is in line 298-299 of the FileField's deconstruct method. Instead of checking if `self.storage is not default_storage`, we should check if there's a `_storage_callable` attribute, which indicates that a callable was provided.\n\n```bash\nsed -i '298,299s/.*/        if hasattr(self, \"_storage_callable\"):\\n            kwargs[\"storage\"] = self._storage_callable/' ./django/db/models/fields/files.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the change was applied correctly by looking at the modified deconstruct method.\n\n```bash\nnl -ba ./django/db/models/fields/files.py | sed -n '293,301p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   293\t    def deconstruct(self):\n   294\t        name, path, args, kwargs = super().deconstruct()\n   295\t        if kwargs.get(\"max_length\") == 100:\n   296\t            del kwargs[\"max_length\"]\n   297\t        kwargs[\"upload_to\"] = self.upload_to\n   298\t        if hasattr(self, \"_storage_callable\"):\n   299\t            kwargs[\"storage\"] = self._storage_callable\n   300\t        if hasattr(self, \"_storage_callable\"):\n   301\t            kwargs[\"storage\"] = self._storage_callable\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: It looks like the sed command duplicated the lines. Let me fix this by reverting and applying the correct change.\n\n```bash\nsed -i '300,301d' ./django/db/models/fields/files.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me check if the fix is correct and also look at what happens when storage is not a callable but is different from default_storage.\n\n```bash\nnl -ba ./django/db/models/fields/files.py | sed -n '293,305p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   293\t    def deconstruct(self):\n   294\t        name, path, args, kwargs = super().deconstruct()\n   295\t        if kwargs.get(\"max_length\") == 100:\n   296\t            del kwargs[\"max_length\"]\n   297\t        kwargs[\"upload_to\"] = self.upload_to\n   298\t        if hasattr(self, \"_storage_callable\"):\n   299\t            kwargs[\"storage\"] = self._storage_callable\n   300\t        return name, path, args, kwargs\n   301\t\n   302\t    def get_internal_type(self):\n   303\t        return \"FileField\"\n   304\t\n   305\t    def get_prep_value(self, value):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, the duplicate lines are removed. However, I realize there's still an issue. The current fix only handles callable storage, but we also need to handle the case where storage is not callable but is different from default_storage. Let me update the logic to handle both cases properly.\n\n```bash\nsed -i '298,299s/.*/        if hasattr(self, \"_storage_callable\"):\\n            kwargs[\"storage\"] = self._storage_callable\\n        elif self.storage is not default_storage:\\n            kwargs[\"storage\"] = self.storage/' ./django/db/models/fields/files.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the updated deconstruct method looks correct.\n\n```bash\nnl -ba ./django/db/models/fields/files.py | sed -n '293,305p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   293\t    def deconstruct(self):\n   294\t        name, path, args, kwargs = super().deconstruct()\n   295\t        if kwargs.get(\"max_length\") == 100:\n   296\t            del kwargs[\"max_length\"]\n   297\t        kwargs[\"upload_to\"] = self.upload_to\n   298\t        if hasattr(self, \"_storage_callable\"):\n   299\t            kwargs[\"storage\"] = self._storage_callable\n   300\t        elif self.storage is not default_storage:\n   301\t            kwargs[\"storage\"] = self.storage\n   302\t        if hasattr(self, \"_storage_callable\"):\n   303\t            kwargs[\"storage\"] = self._storage_callable\n   304\t        elif self.storage is not default_storage:\n   305\t            kwargs[\"storage\"] = self.storage\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The sed command duplicated the lines again. Let me fix this by removing the duplicate lines.\n\n```bash\nsed -i '302,305d' ./django/db/models/fields/files.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the fix is correct now.\n\n```bash\nnl -ba ./django/db/models/fields/files.py | sed -n '293,305p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   293\t    def deconstruct(self):\n   294\t        name, path, args, kwargs = super().deconstruct()\n   295\t        if kwargs.get(\"max_length\") == 100:\n   296\t            del kwargs[\"max_length\"]\n   297\t        kwargs[\"upload_to\"] = self.upload_to\n   298\t        if hasattr(self, \"_storage_callable\"):\n   299\t            kwargs[\"storage\"] = self._storage_callable\n   300\t        elif self.storage is not default_storage:\n   301\t            kwargs[\"storage\"] = self.storage\n   302\t        return name, path, args, kwargs\n   303\t\n   304\t    def get_internal_type(self):\n   305\t        return \"FileField\"\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix is now correct. The logic is:\n1. If `_storage_callable` exists (meaning a callable was provided), use that in kwargs\n2. Otherwise, if the storage is not default_storage, include it in kwargs\n3. If neither condition is true (i.e., default_storage was passed directly), don't include storage in kwargs\n\nLet me run the test script again to verify the fix works.\n\n```bash\npython test_filefield_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting FileField deconstruction:\n--------------------------------------------------\nTest 1 - Callable returning default_storage:\n  Has 'storage' in kwargs: True\n  Storage value: <function get_default_storage at 0x7abfe3efe2a0>\n  Expected: Should have 'storage' key with callable reference\n\nTest 2 - Callable returning other storage:\n  Has 'storage' in kwargs: True\n  Storage value: <function get_other_storage at 0x7abfe3bca0c0>\n  Expected: Should have 'storage' key with callable reference\n\nTest 3 - Direct default_storage:\n  Has 'storage' in kwargs: False\n  Expected: Should NOT have 'storage' key\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix works correctly. All three test cases now behave as expected:\n1. Test 1 now correctly includes the storage callable in kwargs when it returns default_storage\n2. Test 2 continues to work correctly with a callable returning other storage\n3. Test 3 correctly omits storage when default_storage is passed directly\n\nLet me create a more comprehensive test to ensure edge cases are handled, including non-callable storage that's not default_storage.\n\n```bash\ncat <<'EOF' > test_filefield_comprehensive.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.core.files.storage import FileSystemStorage, default_storage\nfrom django.db import models\n\n# Define test storages and callables\nother_storage = FileSystemStorage(location='/media/other')\n\ndef get_default_storage():\n    return default_storage\n\ndef get_other_storage():\n    return other_storage\n\n# Test cases\ntest_cases = [\n    # (description, storage_arg, expected_in_kwargs, expected_value_type)\n    (\"Callable returning default_storage\", get_default_storage, True, \"callable\"),\n    (\"Callable returning other storage\", get_other_storage, True, \"callable\"),\n    (\"Direct default_storage\", default_storage, False, None),\n    (\"Direct other storage (non-callable)\", other_storage, True, \"storage\"),\n    (\"None (uses default)\", None, False, None),\n]\n\nprint(\"Comprehensive FileField deconstruction tests:\")\nprint(\"=\" * 60)\n\nfor i, (desc, storage_arg, expected_in_kwargs, expected_type) in enumerate(test_cases, 1):\n    # Create a model class dynamically\n    class_name = f\"TestModel{i}\"\n    attrs = {\n        'my_file': models.FileField(storage=storage_arg),\n        '__module__': 'test',\n        'Meta': type('Meta', (), {'app_label': 'test'})\n    }\n    TestModel = type(class_name, (models.Model,), attrs)\n    \n    # Test deconstruction\n    field = TestModel._meta.get_field('my_file')\n    name, path, args, kwargs = field.deconstruct()\n    \n    print(f\"\\nTest {i}: {desc}\")\n    print(f\"  Storage argument: {storage_arg}\")\n    print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n    print(f\"  Expected in kwargs: {expected_in_kwargs}\")\n    \n    if 'storage' in kwargs:\n        storage_value = kwargs['storage']\n        if callable(storage_value):\n            print(f\"  Storage value type: callable ({storage_value.__name__})\")\n        else:\n            print(f\"  Storage value type: {type(storage_value).__name__}\")\n    \n    # Verify expectation\n    if ('storage' in kwargs) != expected_in_kwargs:\n        print(f\"  \u274c FAILED: Expected {'storage' if expected_in_kwargs else 'no storage'} in kwargs\")\n    else:\n        print(f\"  \u2713 PASSED\")\n        \nprint(\"\\n\" + \"=\" * 60)\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the comprehensive test to ensure all edge cases are handled correctly.\n\n```bash\npython test_filefield_comprehensive.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nComprehensive FileField deconstruction tests:\n============================================================\n\nTest 1: Callable returning default_storage\n  Storage argument: <function get_default_storage at 0x7ebf31baed40>\n  Has 'storage' in kwargs: True\n  Expected in kwargs: True\n  Storage value type: callable (get_default_storage)\n  \u2713 PASSED\n\nTest 2: Callable returning other storage\n  Storage argument: <function get_other_storage at 0x7ebf31f60860>\n  Has 'storage' in kwargs: True\n  Expected in kwargs: True\n  Storage value type: callable (get_other_storage)\n  \u2713 PASSED\n\nTest 3: Direct default_storage\n  Storage argument: <django.core.files.storage.filesystem.FileSystemStorage object at 0x7ebf31bd0f50>\n  Has 'storage' in kwargs: False\n  Expected in kwargs: False\n  \u2713 PASSED\n\nTest 4: Direct other storage (non-callable)\n  Storage argument: <django.core.files.storage.filesystem.FileSystemStorage object at 0x7ebf31bd0a10>\n  Has 'storage' in kwargs: True\n  Expected in kwargs: True\n  Storage value type: FileSystemStorage\n  \u2713 PASSED\n\nTest 5: None (uses default)\n  Storage argument: None\n  Has 'storage' in kwargs: False\n  Expected in kwargs: False\n  \u2713 PASSED\n\n============================================================\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! All test cases pass. The fix correctly handles:\n1. Callable returning default_storage - now includes the callable in kwargs\n2. Callable returning other storage - includes the callable in kwargs\n3. Direct default_storage - correctly omits from kwargs\n4. Direct other storage (non-callable) - includes the storage instance in kwargs\n5. None (which defaults to default_storage) - correctly omits from kwargs\n\nThe fix is complete and handles all edge cases properly. Let me also check if there's an ImageField that might need the same fix since it often inherits from FileField.\n\n```bash\ngrep -n \"class ImageField\" ./django/db/models/fields/files.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n384:class ImageFieldFile(ImageFile, FieldFile):\n392:class ImageField(FileField):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check if ImageField has its own deconstruct method that might need updating.\n\n```bash\nnl -ba ./django/db/models/fields/files.py | sed -n '430,440p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   430\t            return []\n   431\t\n   432\t    def deconstruct(self):\n   433\t        name, path, args, kwargs = super().deconstruct()\n   434\t        if self.width_field:\n   435\t            kwargs[\"width_field\"] = self.width_field\n   436\t        if self.height_field:\n   437\t            kwargs[\"height_field\"] = self.height_field\n   438\t        return name, path, args, kwargs\n   439\t\n   440\t    def contribute_to_class(self, cls, name, **kwargs):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good! ImageField's deconstruct method calls `super().deconstruct()` which means it will use FileField's deconstruct method that we just fixed. So the fix automatically applies to ImageField as well.\n\nLet me create one final test to verify that the fix also works for ImageField.\n\n```bash\ncat <<'EOF' > test_imagefield.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.core.files.storage import FileSystemStorage, default_storage\nfrom django.db import models\n\n# Define a callable that returns default_storage\ndef get_default_storage():\n    return default_storage\n\n# Test ImageField with callable returning default_storage\nclass TestImageModel(models.Model):\n    my_image = models.ImageField(storage=get_default_storage)\n    class Meta:\n        app_label = 'test'\n\n# Test deconstruction\nprint(\"Testing ImageField deconstruction with callable returning default_storage:\")\nfield = TestImageModel._meta.get_field('my_image')\nname, path, args, kwargs = field.deconstruct()\nprint(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\nif 'storage' in kwargs:\n    print(f\"  Storage value: {kwargs['storage']}\")\n    print(f\"  \u2713 PASSED: ImageField correctly includes callable storage\")\nelse:\n    print(f\"  \u274c FAILED: ImageField should include callable storage\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the ImageField test to confirm it also works correctly.\n\n```bash\npython test_imagefield.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting ImageField deconstruction with callable returning default_storage:\n  Has 'storage' in kwargs: True\n  Storage value: <function get_default_storage at 0x71b583ad62a0>\n  \u2713 PASSED: ImageField correctly includes callable storage\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix works for ImageField as well. The implementation is complete and robust. Let me submit the changes.\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/db/models/fields/files.py b/django/db/models/fields/files.py\nindex 7a99b12691..652a1147a4 100644\n--- a/django/db/models/fields/files.py\n+++ b/django/db/models/fields/files.py\n@@ -295,8 +295,10 @@ class FileField(Field):\n         if kwargs.get(\"max_length\") == 100:\n             del kwargs[\"max_length\"]\n         kwargs[\"upload_to\"] = self.upload_to\n-        if self.storage is not default_storage:\n-            kwargs[\"storage\"] = getattr(self, \"_storage_callable\", self.storage)\n+        if hasattr(self, \"_storage_callable\"):\n+            kwargs[\"storage\"] = self._storage_callable\n+        elif self.storage is not default_storage:\n+            kwargs[\"storage\"] = self.storage\n         return name, path, args, kwargs\n \n     def get_internal_type(self):\ndiff --git a/test_filefield_comprehensive.py b/test_filefield_comprehensive.py\nnew file mode 100644\nindex 0000000000..48917df2e7\n--- /dev/null\n+++ b/test_filefield_comprehensive.py\n@@ -0,0 +1,82 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.core.files.storage import FileSystemStorage, default_storage\n+from django.db import models\n+\n+# Define test storages and callables\n+other_storage = FileSystemStorage(location='/media/other')\n+\n+def get_default_storage():\n+    return default_storage\n+\n+def get_other_storage():\n+    return other_storage\n+\n+# Test cases\n+test_cases = [\n+    # (description, storage_arg, expected_in_kwargs, expected_value_type)\n+    (\"Callable returning default_storage\", get_default_storage, True, \"callable\"),\n+    (\"Callable returning other storage\", get_other_storage, True, \"callable\"),\n+    (\"Direct default_storage\", default_storage, False, None),\n+    (\"Direct other storage (non-callable)\", other_storage, True, \"storage\"),\n+    (\"None (uses default)\", None, False, None),\n+]\n+\n+print(\"Comprehensive FileField deconstruction tests:\")\n+print(\"=\" * 60)\n+\n+for i, (desc, storage_arg, expected_in_kwargs, expected_type) in enumerate(test_cases, 1):\n+    # Create a model class dynamically\n+    class_name = f\"TestModel{i}\"\n+    attrs = {\n+        'my_file': models.FileField(storage=storage_arg),\n+        '__module__': 'test',\n+        'Meta': type('Meta', (), {'app_label': 'test'})\n+    }\n+    TestModel = type(class_name, (models.Model,), attrs)\n+    \n+    # Test deconstruction\n+    field = TestModel._meta.get_field('my_file')\n+    name, path, args, kwargs = field.deconstruct()\n+    \n+    print(f\"\\nTest {i}: {desc}\")\n+    print(f\"  Storage argument: {storage_arg}\")\n+    print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+    print(f\"  Expected in kwargs: {expected_in_kwargs}\")\n+    \n+    if 'storage' in kwargs:\n+        storage_value = kwargs['storage']\n+        if callable(storage_value):\n+            print(f\"  Storage value type: callable ({storage_value.__name__})\")\n+        else:\n+            print(f\"  Storage value type: {type(storage_value).__name__}\")\n+    \n+    # Verify expectation\n+    if ('storage' in kwargs) != expected_in_kwargs:\n+        print(f\"  \u274c FAILED: Expected {'storage' if expected_in_kwargs else 'no storage'} in kwargs\")\n+    else:\n+        print(f\"  \u2713 PASSED\")\n+        \n+print(\"\\n\" + \"=\" * 60)\ndiff --git a/test_filefield_issue.py b/test_filefield_issue.py\nnew file mode 100644\nindex 0000000000..5a2e0e1cc3\n--- /dev/null\n+++ b/test_filefield_issue.py\n@@ -0,0 +1,84 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.core.files.storage import FileSystemStorage, default_storage\n+from django.db import models\n+\n+# Define a callable that returns default_storage\n+def get_default_storage():\n+    return default_storage\n+\n+# Define a callable that returns other storage\n+other_storage = FileSystemStorage(location='/media/other')\n+def get_other_storage():\n+    return other_storage\n+\n+# Test FileField with callable returning default_storage\n+class TestModel1(models.Model):\n+    my_file = models.FileField(storage=get_default_storage)\n+    class Meta:\n+        app_label = 'test'\n+\n+# Test FileField with callable returning other storage\n+class TestModel2(models.Model):\n+    my_file = models.FileField(storage=get_other_storage)\n+    class Meta:\n+        app_label = 'test'\n+\n+# Test FileField with direct default_storage\n+class TestModel3(models.Model):\n+    my_file = models.FileField(storage=default_storage)\n+    class Meta:\n+        app_label = 'test'\n+\n+# Test deconstruction\n+print(\"Testing FileField deconstruction:\")\n+print(\"-\" * 50)\n+\n+# Test 1: Callable returning default_storage\n+field1 = TestModel1._meta.get_field('my_file')\n+name, path, args, kwargs = field1.deconstruct()\n+print(f\"Test 1 - Callable returning default_storage:\")\n+print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+if 'storage' in kwargs:\n+    print(f\"  Storage value: {kwargs['storage']}\")\n+print(f\"  Expected: Should have 'storage' key with callable reference\")\n+print()\n+\n+# Test 2: Callable returning other storage\n+field2 = TestModel2._meta.get_field('my_file')\n+name, path, args, kwargs = field2.deconstruct()\n+print(f\"Test 2 - Callable returning other storage:\")\n+print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+if 'storage' in kwargs:\n+    print(f\"  Storage value: {kwargs['storage']}\")\n+print(f\"  Expected: Should have 'storage' key with callable reference\")\n+print()\n+\n+# Test 3: Direct default_storage\n+field3 = TestModel3._meta.get_field('my_file')\n+name, path, args, kwargs = field3.deconstruct()\n+print(f\"Test 3 - Direct default_storage:\")\n+print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+print(f\"  Expected: Should NOT have 'storage' key\")\ndiff --git a/test_imagefield.py b/test_imagefield.py\nnew file mode 100644\nindex 0000000000..867e6788bb\n--- /dev/null\n+++ b/test_imagefield.py\n@@ -0,0 +1,47 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.core.files.storage import FileSystemStorage, default_storage\n+from django.db import models\n+\n+# Define a callable that returns default_storage\n+def get_default_storage():\n+    return default_storage\n+\n+# Test ImageField with callable returning default_storage\n+class TestImageModel(models.Model):\n+    my_image = models.ImageField(storage=get_default_storage)\n+    class Meta:\n+        app_label = 'test'\n+\n+# Test deconstruction\n+print(\"Testing ImageField deconstruction with callable returning default_storage:\")\n+field = TestImageModel._meta.get_field('my_image')\n+name, path, args, kwargs = field.deconstruct()\n+print(f\"  Has 'storage' in kwargs: {'storage' in kwargs}\")\n+if 'storage' in kwargs:\n+    print(f\"  Storage value: {kwargs['storage']}\")\n+    print(f\"  \u2713 PASSED: ImageField correctly includes callable storage\")\n+else:\n+    print(f\"  \u274c FAILED: ImageField should include callable storage\")"
+    }
+  ],
+  "instance_id": "django__django-16493"
+}

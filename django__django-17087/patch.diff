@@ -1,0 +1,523 @@
+diff --git a/django/db/migrations/serializer.py b/django/db/migrations/serializer.py
+index d88cda6e20..06657ebaab 100644
+--- a/django/db/migrations/serializer.py
++++ b/django/db/migrations/serializer.py
+@@ -168,7 +168,7 @@ class FunctionTypeSerializer(BaseSerializer):
+         ):
+             klass = self.value.__self__
+             module = klass.__module__
+-            return "%s.%s.%s" % (module, klass.__name__, self.value.__name__), {
++            return "%s.%s.%s" % (module, klass.__qualname__, self.value.__name__), {
+                 "import %s" % module
+             }
+         # Further error checking
+diff --git a/test_comprehensive_nested.py b/test_comprehensive_nested.py
+new file mode 100644
+index 0000000000..48038f6adb
+--- /dev/null
++++ b/test_comprehensive_nested.py
+@@ -0,0 +1,85 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.migrations.serializer import serializer_factory
++
++# Test case 1: Simple nested class with classmethod
++class Model1(models.Model):
++    class Meta:
++        app_label = 'testapp'
++    
++    class NestedClass:
++        @classmethod
++        def default_method(cls):
++            return "default"
++    
++    field = models.CharField(max_length=100, default=NestedClass.default_method)
++
++# Test case 2: Double nested class
++class Model2(models.Model):
++    class Meta:
++        app_label = 'testapp'
++    
++    class OuterNested:
++        class InnerNested:
++            @classmethod
++            def default_method(cls):
++                return "inner_default"
++    
++    field = models.CharField(max_length=100, default=OuterNested.InnerNested.default_method)
++
++# Test case 3: Nested TextChoices (original issue)
++class Model3(models.Model):
++    class Meta:
++        app_label = 'testapp'
++    
++    class Capability(models.TextChoices):
++        BASIC = ("BASIC", "Basic")
++        PROFESSIONAL = ("PROFESSIONAL", "Professional")
++        
++        @classmethod
++        def default(cls):
++            return cls.BASIC
++    
++    capability = models.CharField(
++        choices=Capability.choices, 
++        max_length=30,
++        default=Capability.default
++    )
++
++# Test all cases
++test_cases = [
++    ("Model1.NestedClass.default_method", Model1.NestedClass.default_method),
++    ("Model2.OuterNested.InnerNested.default_method", Model2.OuterNested.InnerNested.default_method),
++    ("Model3.Capability.default", Model3.Capability.default),
++]
++
++print("Testing nested class method serialization:\n")
++for expected_suffix, method in test_cases:
++    serialized, imports = serializer_factory(method).serialize()
++    print(f"Method: {method}")
++    print(f"Expected suffix: {expected_suffix}")
++    print(f"Serialized: {serialized}")
++    print(f"Correct: {serialized.endswith(expected_suffix)}")
++    print()
+diff --git a/test_final_verification.py b/test_final_verification.py
+new file mode 100644
+index 0000000000..2782e01138
+--- /dev/null
++++ b/test_final_verification.py
+@@ -0,0 +1,71 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'test_settings')
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=[],
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    }
++)
++django.setup()
++
++# Now test the serializer directly
++from django.db.migrations.serializer import FunctionTypeSerializer
++
++# Create a mock nested class structure
++class OuterClass:
++    class InnerClass:
++        @classmethod
++        def method(cls):
++            return "test"
++
++# Set up the attributes as they would be in a real Django model
++OuterClass.__module__ = 'myapp.models'
++OuterClass.__qualname__ = 'Profile'
++OuterClass.InnerClass.__module__ = 'myapp.models'
++OuterClass.InnerClass.__qualname__ = 'Profile.Capability'
++
++# Test the serialization
++method = OuterClass.InnerClass.method
++serializer = FunctionTypeSerializer(method)
++result, imports = serializer.serialize()
++
++print(f"Method being serialized: {method}")
++print(f"Method __self__: {method.__self__}")
++print(f"Method __self__.__qualname__: {method.__self__.__qualname__}")
++print(f"Serialized result: {result}")
++print(f"Expected: myapp.models.Profile.Capability.method")
++print(f"Correct: {result == 'myapp.models.Profile.Capability.method'}")
++
++# Also test with the original issue's structure
++from django.db import models
++
++class Profile:
++    class Capability(models.TextChoices):
++        BASIC = ("BASIC", "Basic")
++        PROFESSIONAL = ("PROFESSIONAL", "Professional")
++        
++        @classmethod  
++        def default(cls):
++            return cls.BASIC
++
++Profile.__module__ = 'appname.models'
++Profile.__qualname__ = 'Profile'
++Profile.Capability.__module__ = 'appname.models'
++
++method2 = Profile.Capability.default
++serializer2 = FunctionTypeSerializer(method2)
++result2, imports2 = serializer2.serialize()
++
++print(f"\nOriginal issue test:")
++print(f"Serialized result: {result2}")
++print(f"Expected: appname.models.Profile.Capability.default")
++print(f"Correct: {result2 == 'appname.models.Profile.Capability.default'}")
+diff --git a/test_migration_generation.py b/test_migration_generation.py
+new file mode 100644
+index 0000000000..eba365ca79
+--- /dev/null
++++ b/test_migration_generation.py
+@@ -0,0 +1,88 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'testapp',
++    ],
++    USE_TZ=True,
++)
++
++# Create a fake app module
++import types
++testapp = types.ModuleType('testapp')
++testapp.models = types.ModuleType('testapp.models')
++sys.modules['testapp'] = testapp
++sys.modules['testapp.models'] = testapp.models
++
++django.setup()
++
++from django.db import models
++from django.db.migrations.writer import MigrationWriter
++from django.db.migrations import Migration
++from django.db.migrations.operations import CreateModel, AddField
++
++# Define the model in the testapp.models module
++class Profile(models.Model):
++    class Meta:
++        app_label = 'testapp'
++    
++    class Capability(models.TextChoices):
++        BASIC = ("BASIC", "Basic")
++        PROFESSIONAL = ("PROFESSIONAL", "Professional")
++        
++        @classmethod
++        def default(cls):
++            return cls.BASIC
++
++# Add the model to the module
++testapp.models.Profile = Profile
++
++# Create a migration that adds a field with the nested class default
++migration = Migration('test_migration', 'testapp')
++migration.operations = [
++    AddField(
++        model_name='profile',
++        name='capability',
++        field=models.CharField(
++            choices=Profile.Capability.choices,
++            max_length=30,
++            default=Profile.Capability.default
++        ),
++    ),
++]
++
++# Write the migration
++writer = MigrationWriter(migration)
++migration_string = writer.as_string()
++
++print("Generated migration:")
++print("=" * 50)
++print(migration_string)
++print("=" * 50)
++
++# Check if the correct path is in the migration
++correct_path = "testapp.models.Profile.Capability.default"
++incorrect_path = "testapp.models.Capability.default"
++
++if correct_path in migration_string:
++    print(f"\n✓ SUCCESS: Found correct path: {correct_path}")
++elif incorrect_path in migration_string:
++    print(f"\n✗ FAILURE: Found incorrect path: {incorrect_path}")
++    print(f"  Should be: {correct_path}")
++else:
++    print("\n? WARNING: Neither path found in migration")
++    print("Looking for default references:")
++    for line in migration_string.split('\n'):
++        if 'default' in line and 'Capability' in line:
++            print(f"  {line.strip()}")
+diff --git a/test_migration_serialization.py b/test_migration_serialization.py
+new file mode 100644
+index 0000000000..186e649135
+--- /dev/null
++++ b/test_migration_serialization.py
+@@ -0,0 +1,59 @@
++# Test the serialization directly without full Django setup
++import sys
++import types
++
++# Create a fake module structure
++testapp = types.ModuleType('testapp')
++testapp.models = types.ModuleType('testapp.models')
++sys.modules['testapp'] = testapp
++sys.modules['testapp.models'] = testapp.models
++
++# Now import Django components
++from django.db import models
++from django.db.migrations.serializer import serializer_factory
++
++# Define the Profile class in the testapp.models module
++class Profile(models.Model):
++    class Meta:
++        app_label = 'testapp'
++    
++    class Capability(models.TextChoices):
++        BASIC = ("BASIC", "Basic")
++        PROFESSIONAL = ("PROFESSIONAL", "Professional")
++        
++        @classmethod
++        def default(cls):
++            return cls.BASIC
++    
++    capability = models.CharField(
++        choices=Capability.choices,
++        max_length=30,
++        default=Capability.default
++    )
++
++# Set the module correctly
++Profile.__module__ = 'testapp.models'
++Profile.Capability.__module__ = 'testapp.models'
++
++# Add to the module
++testapp.models.Profile = Profile
++
++# Test serialization
++default_method = Profile.Capability.default
++serialized, imports = serializer_factory(default_method).serialize()
++
++print(f"Serialized value: {serialized}")
++print(f"Imports: {imports}")
++
++# Check if it's correct
++expected = "testapp.models.Profile.Capability.default"
++if serialized == expected:
++    print(f"\n✓ SUCCESS: Correctly serialized as {expected}")
++else:
++    print(f"\n✗ FAILURE: Expected {expected}, got {serialized}")
++
++# Also test the field's default serialization
++field = Profile._meta.get_field('capability')
++field_default_serialized, field_imports = serializer_factory(field.default).serialize()
++print(f"\nField default serialized: {field_default_serialized}")
++print(f"Field imports: {field_imports}")
+diff --git a/test_nested_class_default.py b/test_nested_class_default.py
+new file mode 100644
+index 0000000000..794e25f5c0
+--- /dev/null
++++ b/test_nested_class_default.py
+@@ -0,0 +1,62 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.migrations.serializer import serializer_factory
++
++# Define the model with nested class
++class Profile(models.Model):
++    class Meta:
++        app_label = 'testapp'
++    
++    class Capability(models.TextChoices):
++        BASIC = ("BASIC", "Basic")
++        PROFESSIONAL = ("PROFESSIONAL", "Professional")
++        
++        @classmethod
++        def default(cls):
++            return cls.BASIC
++    
++    # Using a simple CharField to avoid postgres dependency
++    capability = models.CharField(
++        choices=Capability.choices, 
++        max_length=30,
++        default=Capability.default
++    )
++
++# Test serialization of the default method
++default_method = Profile.Capability.default
++serialized, imports = serializer_factory(default_method).serialize()
++print(f"Serialized value: {serialized}")
++print(f"Expected: test_nested_class_default.Profile.Capability.default")
++print(f"Got: {serialized}")
++print(f"Match: {serialized == 'test_nested_class_default.Profile.Capability.default'}")
++
++# Let's also check the attributes of the method
++print(f"\nMethod attributes:")
++print(f"__name__: {default_method.__name__}")
++print(f"__qualname__: {default_method.__qualname__}")
++print(f"__module__: {default_method.__module__}")
++print(f"__self__: {default_method.__self__}")
++print(f"__self__.__name__: {default_method.__self__.__name__}")
++print(f"__self__.__qualname__: {default_method.__self__.__qualname__}")
+diff --git a/test_no_regression.py b/test_no_regression.py
+new file mode 100644
+index 0000000000..f37012c5fd
+--- /dev/null
++++ b/test_no_regression.py
+@@ -0,0 +1,66 @@
++import os
++import django
++from django.conf import settings
++
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'test_settings')
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=[],
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    }
++)
++django.setup()
++
++from django.db.migrations.serializer import serializer_factory
++
++# Test 1: Regular class method (not nested)
++class RegularClass:
++    @classmethod
++    def method(cls):
++        return "test"
++
++RegularClass.__module__ = 'myapp.models'
++result1, _ = serializer_factory(RegularClass.method).serialize()
++print(f"Regular class method: {result1}")
++assert result1 == "myapp.models.RegularClass.method"
++
++# Test 2: Regular function
++def regular_function():
++    return "test"
++
++regular_function.__module__ = 'myapp.utils'
++result2, _ = serializer_factory(regular_function).serialize()
++print(f"Regular function: {result2}")
++assert result2 == "myapp.utils.regular_function"
++
++# Test 3: Static method
++class ClassWithStatic:
++    @staticmethod
++    def static_method():
++        return "test"
++
++ClassWithStatic.__module__ = 'myapp.models'
++ClassWithStatic.static_method.__module__ = 'myapp.models'
++result3, _ = serializer_factory(ClassWithStatic.static_method).serialize()
++print(f"Static method: {result3}")
++assert result3 == "myapp.models.static_method"
++
++# Test 4: Instance method (should fail as expected)
++class ClassWithInstance:
++    def instance_method(self):
++        return "test"
++
++ClassWithInstance.__module__ = 'myapp.models'
++try:
++    obj = ClassWithInstance()
++    serializer_factory(obj.instance_method).serialize()
++    print("ERROR: Instance method should not be serializable")
++except ValueError as e:
++    print(f"Instance method correctly raises error: {e}")
++
++print("\nAll regression tests passed!")
+diff --git a/test_static_method.py b/test_static_method.py
+new file mode 100644
+index 0000000000..347d4846e1
+--- /dev/null
++++ b/test_static_method.py
+@@ -0,0 +1,37 @@
++import os
++import django
++from django.conf import settings
++
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'test_settings')
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=[],
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    }
++)
++django.setup()
++
++from django.db.migrations.serializer import serializer_factory
++
++class ClassWithStatic:
++    @staticmethod
++    def static_method():
++        return "test"
++
++ClassWithStatic.__module__ = 'myapp.models'
++ClassWithStatic.static_method.__module__ = 'myapp.models'
++
++# Check attributes
++method = ClassWithStatic.static_method
++print(f"Method: {method}")
++print(f"Has __self__: {hasattr(method, '__self__')}")
++print(f"__self__ value: {getattr(method, '__self__', None)}")
++print(f"isinstance(__self__, type): {getattr(method, '__self__', None) and isinstance(method.__self__, type)}")
++
++result, _ = serializer_factory(method).serialize()
++print(f"\nSerialized: {result}")

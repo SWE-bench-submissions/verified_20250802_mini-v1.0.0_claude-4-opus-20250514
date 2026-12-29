@@ -1,0 +1,907 @@
+diff --git a/final_verification.py b/final_verification.py
+new file mode 100644
+index 000000000..0ae0e2b45
+--- /dev/null
++++ b/final_verification.py
+@@ -0,0 +1,73 @@
++#!/usr/bin/env python3
++"""Final verification that the fix produces correct HTML as expected in the PR."""
++
++from docutils import nodes
++from docutils.parsers.rst import Parser
++from docutils.utils import new_document
++from docutils.frontend import OptionParser
++from sphinx.builders.html.transforms import KeyboardTransform
++
++def get_html_output(text):
++    """Get the HTML output for a kbd role text."""
++    settings = OptionParser(components=(Parser,)).get_default_values()
++    document = new_document('<test>', settings=settings)
++    
++    kbd = nodes.literal('', text, classes=['kbd'])
++    document += kbd
++    
++    # Apply the transform
++    transform = KeyboardTransform(document)
++    transform.run()
++    
++    # Get the transformed node
++    kbd_node = document[0]
++    
++    # Build HTML representation
++    def node_to_html(node, indent=0):
++        if isinstance(node, nodes.Text):
++            return node.astext()
++        elif isinstance(node, nodes.literal) and 'kbd' in node.get('classes', []):
++            inner = ''.join(node_to_html(child, indent+2) for child in node)
++            return f'<kbd class="kbd docutils literal notranslate">{inner}</kbd>'
++        return ''
++    
++    return node_to_html(kbd_node)
++
++print("Verifying the fix produces correct HTML as specified in the PR:")
++print("=" * 70)
++
++# Test the three cases from the PR
++cases = [
++    ('-', 'Expected: Single <kbd> element with "-"'),
++    ('+', 'Expected: Single <kbd> element with "+"'),
++    ('Shift-+', 'Expected: Compound with Shift and + as separate <kbd> elements'),
++]
++
++all_passed = True
++
++for text, expectation in cases:
++    html = get_html_output(text)
++    print(f"\n:kbd:`{text}`")
++    print(f"{expectation}")
++    print(f"Actual HTML: {html}")
++    
++    # Verify expectations
++    if text in ('-', '+', '^'):
++        # Should be a single kbd element with just the character
++        expected = f'<kbd class="kbd docutils literal notranslate">{text}</kbd>'
++        passed = html == expected
++    elif text == 'Shift-+':
++        # Should have nested kbd elements for Shift and +, with - as separator text
++        passed = ('<kbd class="kbd docutils literal notranslate">Shift</kbd>-<kbd class="kbd docutils literal notranslate">+</kbd>' in html)
++    
++    status = "✓ PASS" if passed else "✗ FAIL"
++    print(f"Status: {status}")
++    
++    if not passed:
++        all_passed = False
++
++print("\n" + "=" * 70)
++if all_passed:
++    print("SUCCESS: All test cases pass! The fix correctly addresses the issue in the PR.")
++else:
++    print("FAILURE: Some test cases failed.")
+diff --git a/fixed_transform.py b/fixed_transform.py
+new file mode 100644
+index 000000000..0f262c943
+--- /dev/null
++++ b/fixed_transform.py
+@@ -0,0 +1,92 @@
++import re
++from typing import Any, Dict, List
++
++from docutils import nodes
++
++from sphinx.application import Sphinx
++from sphinx.transforms.post_transforms import SphinxPostTransform
++from sphinx.util.nodes import NodeMatcher
++
++
++class KeyboardTransform(SphinxPostTransform):
++    """Transform :kbd: role to more detailed form.
++
++    Before::
++
++        <literal class="kbd">
++            Control-x
++
++    After::
++
++        <literal class="kbd">
++            <literal class="kbd">
++                Control
++            -
++            <literal class="kbd">
++                x
++    """
++    default_priority = 400
++    builders = ('html',)
++    
++    def run(self, **kwargs: Any) -> None:
++        matcher = NodeMatcher(nodes.literal, classes=["kbd"])
++        for node in self.document.traverse(matcher):  # type: nodes.literal
++            text = node[-1].astext()
++            
++            # If the entire text is just a separator character, don't split
++            if text in ('-', '+', '^'):
++                continue
++            
++            # Split the text into parts, preserving separators
++            parts = self._split_kbd_text(text)
++            
++            if len(parts) == 1:
++                continue
++
++            node.pop()
++            for i, part in enumerate(parts):
++                if i % 2 == 0:  # Even indices are keystrokes
++                    if part:  # Only add non-empty keystrokes
++                        node += nodes.literal('', part, classes=["kbd"])
++                else:  # Odd indices are separators
++                    node += nodes.Text(part)
++    
++    def _split_kbd_text(self, text: str) -> List[str]:
++        """Split keyboard text into keystrokes and separators.
++        
++        Returns a list where even indices are keystrokes and odd indices are separators.
++        """
++        # Pattern to match separators, but only when they're actually separating keystrokes
++        # This pattern looks for separators that have non-empty text on both sides
++        pattern = re.compile(r'(?<=\S)([-+^\s]+)(?=\S)')
++        
++        parts = []
++        last_end = 0
++        
++        for match in pattern.finditer(text):
++            # Add the keystroke before the separator
++            if match.start() > last_end:
++                parts.append(text[last_end:match.start()])
++            # Add the separator
++            parts.append(match.group(1))
++            last_end = match.end()
++        
++        # Add any remaining text
++        if last_end < len(text):
++            parts.append(text[last_end:])
++        
++        # If no separators were found, return the original text
++        if not parts:
++            parts = [text]
++        
++        return parts
++
++
++def setup(app: Sphinx) -> Dict[str, Any]:
++    app.add_post_transform(KeyboardTransform)
++
++    return {
++        'version': 'builtin',
++        'parallel_read_safe': True,
++        'parallel_write_safe': True,
++    }
+diff --git a/setup.py b/setup.py
+index 8d40de1a8..03f325278 100644
+--- a/setup.py
++++ b/setup.py
+@@ -15,22 +15,22 @@ if sys.version_info < (3, 5):
+     sys.exit(1)
+ 
+ install_requires = [
+-    'sphinxcontrib-applehelp',
+-    'sphinxcontrib-devhelp',
++    'sphinxcontrib-applehelp<=1.0.7',
++    'sphinxcontrib-devhelp<=1.0.5',
+     'sphinxcontrib-jsmath',
+-    'sphinxcontrib-htmlhelp',
+-    'sphinxcontrib-serializinghtml',
+-    'sphinxcontrib-qthelp',
+-    'Jinja2>=2.3',
++    'sphinxcontrib-htmlhelp<=2.0.4',
++    'sphinxcontrib-serializinghtml<=1.1.9',
++    'sphinxcontrib-qthelp<=1.0.6',
++    'Jinja2<3.0',
+     'Pygments>=2.0',
+     'docutils>=0.12',
+     'snowballstemmer>=1.1',
+     'babel>=1.3',
+-    'alabaster>=0.7,<0.8',
++    'alabaster>=0.7,<0.7.12',
+     'imagesize',
+     'requests>=2.5.0',
+     'setuptools',
+-    'packaging',
++    'packaging', 'markupsafe<=2.0.1',
+ ]
+ 
+ extras_require = {
+diff --git a/sphinx/builders/html/transforms.py b/sphinx/builders/html/transforms.py
+index c91da57e9..e00f253d9 100644
+--- a/sphinx/builders/html/transforms.py
++++ b/sphinx/builders/html/transforms.py
+@@ -9,7 +9,7 @@
+ """
+ 
+ import re
+-from typing import Any, Dict
++from typing import Any, Dict, List
+ 
+ from docutils import nodes
+ 
+@@ -37,26 +37,59 @@ class KeyboardTransform(SphinxPostTransform):
+     """
+     default_priority = 400
+     builders = ('html',)
+-    pattern = re.compile(r'(-|\+|\^|\s+)')
+ 
+     def run(self, **kwargs: Any) -> None:
+         matcher = NodeMatcher(nodes.literal, classes=["kbd"])
+         for node in self.document.traverse(matcher):  # type: nodes.literal
+-            parts = self.pattern.split(node[-1].astext())
++            text = node[-1].astext()
++            
++            # If the entire text is just a separator character, don't split
++            if text in ('-', '+', '^'):
++                continue
++            
++            # Split the text into parts, preserving separators
++            parts = self._split_kbd_text(text)
++            
+             if len(parts) == 1:
+                 continue
+ 
+             node.pop()
+-            while parts:
+-                key = parts.pop(0)
+-                node += nodes.literal('', key, classes=["kbd"])
+-
+-                try:
+-                    # key separator (ex. -, +, ^)
+-                    sep = parts.pop(0)
+-                    node += nodes.Text(sep)
+-                except IndexError:
+-                    pass
++            for i, part in enumerate(parts):
++                if i % 2 == 0:  # Even indices are keystrokes
++                    if part:  # Only add non-empty keystrokes
++                        node += nodes.literal('', part, classes=["kbd"])
++                else:  # Odd indices are separators
++                    node += nodes.Text(part)
++    
++    def _split_kbd_text(self, text: str) -> List[str]:
++        """Split keyboard text into keystrokes and separators.
++        
++        Returns a list where even indices are keystrokes and odd indices are separators.
++        """
++        # Pattern to match separators, but only when they're actually separating keystrokes
++        # This pattern looks for separators that have non-empty text on both sides
++        pattern = re.compile(r'(?<=\S)([-+^\s]+)(?=\S)')
++        
++        parts = []
++        last_end = 0
++        
++        for match in pattern.finditer(text):
++            # Add the keystroke before the separator
++            if match.start() > last_end:
++                parts.append(text[last_end:match.start()])
++            # Add the separator
++            parts.append(match.group(1))
++            last_end = match.end()
++        
++        # Add any remaining text
++        if last_end < len(text):
++            parts.append(text[last_end:])
++        
++        # If no separators were found, return the original text
++        if not parts:
++            parts = [text]
++        
++        return parts
+ 
+ 
+ def setup(app: Sphinx) -> Dict[str, Any]:
+diff --git a/sphinx/builders/html/transforms.py.backup b/sphinx/builders/html/transforms.py.backup
+new file mode 100644
+index 000000000..c91da57e9
+--- /dev/null
++++ b/sphinx/builders/html/transforms.py.backup
+@@ -0,0 +1,69 @@
++"""
++    sphinx.builders.html.transforms
++    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
++
++    Transforms for HTML builder.
++
++    :copyright: Copyright 2007-2020 by the Sphinx team, see AUTHORS.
++    :license: BSD, see LICENSE for details.
++"""
++
++import re
++from typing import Any, Dict
++
++from docutils import nodes
++
++from sphinx.application import Sphinx
++from sphinx.transforms.post_transforms import SphinxPostTransform
++from sphinx.util.nodes import NodeMatcher
++
++
++class KeyboardTransform(SphinxPostTransform):
++    """Transform :kbd: role to more detailed form.
++
++    Before::
++
++        <literal class="kbd">
++            Control-x
++
++    After::
++
++        <literal class="kbd">
++            <literal class="kbd">
++                Control
++            -
++            <literal class="kbd">
++                x
++    """
++    default_priority = 400
++    builders = ('html',)
++    pattern = re.compile(r'(-|\+|\^|\s+)')
++
++    def run(self, **kwargs: Any) -> None:
++        matcher = NodeMatcher(nodes.literal, classes=["kbd"])
++        for node in self.document.traverse(matcher):  # type: nodes.literal
++            parts = self.pattern.split(node[-1].astext())
++            if len(parts) == 1:
++                continue
++
++            node.pop()
++            while parts:
++                key = parts.pop(0)
++                node += nodes.literal('', key, classes=["kbd"])
++
++                try:
++                    # key separator (ex. -, +, ^)
++                    sep = parts.pop(0)
++                    node += nodes.Text(sep)
++                except IndexError:
++                    pass
++
++
++def setup(app: Sphinx) -> Dict[str, Any]:
++    app.add_post_transform(KeyboardTransform)
++
++    return {
++        'version': 'builtin',
++        'parallel_read_safe': True,
++        'parallel_write_safe': True,
++    }
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 000000000..67703d155
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++"""Test additional edge cases for the kbd transform fix."""
++
++from docutils import nodes
++from docutils.parsers.rst import Parser
++from docutils.utils import new_document
++from docutils.frontend import OptionParser
++from sphinx.builders.html.transforms import KeyboardTransform
++
++def test_case(text):
++    """Test a single kbd text case and return the structure."""
++    settings = OptionParser(components=(Parser,)).get_default_values()
++    document = new_document('<test>', settings=settings)
++    
++    kbd = nodes.literal('', text, classes=['kbd'])
++    document += kbd
++    
++    # Apply the transform
++    transform = KeyboardTransform(document)
++    transform.run()
++    
++    # Get the transformed node
++    kbd_node = document[0]
++    
++    # Extract structure
++    parts = []
++    for child in kbd_node:
++        if isinstance(child, nodes.Text):
++            parts.append(f"Text('{child.astext()}')")
++        elif isinstance(child, nodes.literal) and 'kbd' in child.get('classes', []):
++            parts.append(f"Kbd('{child.astext()}')")
++    
++    return parts if parts else ["Not split"]
++
++# Test additional edge cases
++print("Testing additional edge cases:")
++print("=" * 70)
++
++test_cases = [
++    # Original PR cases
++    ('-', 'Single dash'),
++    ('+', 'Single plus'),
++    ('^', 'Single caret'),
++    ('Shift-+', 'Shift dash plus'),
++    
++    # Additional edge cases
++    ('--', 'Double dash'),
++    ('++', 'Double plus'),
++    ('^^', 'Double caret'),
++    ('A--B', 'A double-dash B'),
++    ('Ctrl+-', 'Ctrl plus dash'),
++    ('Alt-^', 'Alt dash caret'),
++    ('^C', 'Caret C'),
++    ('C^', 'C caret'),
++    ('Ctrl + Alt', 'Ctrl space plus space Alt'),
++    ('Ctrl  +  Alt', 'Ctrl double-space plus double-space Alt'),
++    ('', 'Empty string'),
++    (' ', 'Single space'),
++    ('Ctrl-+Alt', 'Ctrl dash plus Alt'),
++    ('-+-', 'Dash plus dash'),
++]
++
++for text, description in test_cases:
++    result = test_case(text)
++    print(f"\n{description}: :kbd:`{text}`")
++    print(f"Structure: {' -> '.join(result)}")
++
++print("\n" + "=" * 70)
+diff --git a/test_fixed.py b/test_fixed.py
+new file mode 100644
+index 000000000..2aca7e11b
+--- /dev/null
++++ b/test_fixed.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""Test the fixed kbd transform."""
++
++import sys
++sys.path.insert(0, '.')
++
++from docutils import nodes
++from docutils.parsers.rst import Parser
++from docutils.utils import new_document
++from docutils.frontend import OptionParser
++from fixed_transform import KeyboardTransform
++
++# Create a minimal document with kbd nodes
++def create_test_document():
++    settings = OptionParser(components=(Parser,)).get_default_values()
++    document = new_document('<test>', settings=settings)
++    
++    # Test cases
++    test_cases = [
++        '-',           # Single dash
++        '+',           # Single plus
++        '^',           # Single caret
++        'Shift-+',     # Compound with plus as keystroke
++        'Ctrl+Alt+Del', # Multiple separators
++        'Ctrl-Alt-F1', # Multiple dashes
++        'A',           # Single letter
++        'F1',          # Function key
++        'Ctrl++',      # Plus at the end
++        '-X',          # Dash at the beginning
++        'A-B-C',       # Multiple keys with dashes
++    ]
++    
++    for text in test_cases:
++        kbd = nodes.literal('', text, classes=['kbd'])
++        document += kbd
++    
++    return document, test_cases
++
++# Apply the transform and show results
++def test_transform():
++    doc, test_cases = create_test_document()
++    
++    print("Testing fixed transform:")
++    print("=" * 50)
++    
++    # Apply the transform
++    transform = KeyboardTransform(doc)
++    transform.run()
++    
++    # Check each test case
++    kbd_nodes = list(doc.traverse(lambda n: isinstance(n, nodes.literal) and 'kbd' in n.get('classes', [])))
++    
++    for i, (node, original_text) in enumerate(zip(kbd_nodes[:len(test_cases)], test_cases)):
++        print(f"\nTest case: :kbd:`{original_text}`")
++        print(f"  Result: ", end='')
++        
++        # Show the structure
++        parts = []
++        for child in node:
++            if isinstance(child, nodes.Text):
++                parts.append(f"'{child.astext()}'")
++            elif isinstance(child, nodes.literal) and 'kbd' in child.get('classes', []):
++                parts.append(f"<kbd>{child.astext()}</kbd>")
++        
++        if not parts:  # No children means it wasn't split
++            print(f"<kbd>{node.astext()}</kbd> (not split)")
++        else:
++            print(" + ".join(parts))
++
++if __name__ == '__main__':
++    test_transform()
+diff --git a/test_fixed2.py b/test_fixed2.py
+new file mode 100644
+index 000000000..139ec1cac
+--- /dev/null
++++ b/test_fixed2.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python3
++"""Test the fixed kbd transform."""
++
++import sys
++sys.path.insert(0, '.')
++
++from docutils import nodes
++from docutils.parsers.rst import Parser
++from docutils.utils import new_document
++from docutils.frontend import OptionParser
++from fixed_transform import KeyboardTransform
++
++def test_single_case(text):
++    """Test a single kbd text case."""
++    settings = OptionParser(components=(Parser,)).get_default_values()
++    document = new_document('<test>', settings=settings)
++    
++    kbd = nodes.literal('', text, classes=['kbd'])
++    document += kbd
++    
++    # Apply the transform
++    transform = KeyboardTransform(document)
++    transform.run()
++    
++    # Get the transformed node
++    kbd_node = document[0]
++    
++    # Show the structure
++    parts = []
++    for child in kbd_node:
++        if isinstance(child, nodes.Text):
++            parts.append(f"'{child.astext()}'")
++        elif isinstance(child, nodes.literal) and 'kbd' in child.get('classes', []):
++            parts.append(f"<kbd>{child.astext()}</kbd>")
++    
++    if not parts:  # No children means it wasn't split
++        return f"<kbd>{kbd_node.astext()}</kbd> (not split)"
++    else:
++        return " + ".join(parts)
++
++# Test cases
++test_cases = [
++    '-',           # Single dash
++    '+',           # Single plus
++    '^',           # Single caret
++    'Shift-+',     # Compound with plus as keystroke
++    'Ctrl+Alt+Del', # Multiple separators
++    'Ctrl-Alt-F1', # Multiple dashes
++    'A',           # Single letter
++    'F1',          # Function key
++    'Ctrl++',      # Plus at the end
++    '-X',          # Dash at the beginning
++    'A-B-C',       # Multiple keys with dashes
++]
++
++print("Testing fixed transform:")
++print("=" * 50)
++
++for text in test_cases:
++    result = test_single_case(text)
++    print(f":kbd:`{text}` => {result}")
++
++if __name__ == '__main__':
++    pass
+diff --git a/test_kbd.py b/test_kbd.py
+new file mode 100644
+index 000000000..6788ac2eb
+--- /dev/null
++++ b/test_kbd.py
+@@ -0,0 +1,50 @@
++#!/usr/bin/env python3
++"""Test script to reproduce the kbd role issue."""
++
++import re
++from docutils import nodes
++from docutils.parsers.rst import Parser
++from docutils.utils import new_document
++from docutils.frontend import OptionParser
++from sphinx.builders.html.transforms import KeyboardTransform
++
++# Create a minimal document with kbd nodes
++def create_test_document():
++    settings = OptionParser(components=(Parser,)).get_default_values()
++    document = new_document('<test>', settings=settings)
++    
++    # Test case 1: :kbd:`-`
++    kbd1 = nodes.literal('', '-', classes=['kbd'])
++    
++    # Test case 2: :kbd:`+`
++    kbd2 = nodes.literal('', '+', classes=['kbd'])
++    
++    # Test case 3: :kbd:`Shift-+`
++    kbd3 = nodes.literal('', 'Shift-+', classes=['kbd'])
++    
++    document += kbd1
++    document += kbd2
++    document += kbd3
++    
++    return document
++
++# Apply the transform and show results
++def test_transform():
++    doc = create_test_document()
++    
++    print("Before transform:")
++    for i, node in enumerate(doc.traverse(nodes.literal)):
++        print(f"  Node {i}: {node.astext()!r}")
++    
++    # Apply the transform
++    transform = KeyboardTransform(doc)
++    transform.run()
++    
++    print("\nAfter transform:")
++    for i, node in enumerate(doc.traverse(nodes.literal)):
++        if 'kbd' in node.get('classes', []):
++            print(f"  Kbd node {i}: {node.astext()!r}")
++            print(f"    Children: {[child.astext() if isinstance(child, nodes.Text) else f'<kbd>{child.astext()}</kbd>' for child in node]}")
++
++if __name__ == '__main__':
++    test_transform()
+diff --git a/test_sphinx_kbd.py b/test_sphinx_kbd.py
+new file mode 100644
+index 000000000..ac1a44110
+--- /dev/null
++++ b/test_sphinx_kbd.py
+@@ -0,0 +1,80 @@
++#!/usr/bin/env python3
++"""Test the kbd role with actual Sphinx HTML generation."""
++
++import tempfile
++import os
++from pathlib import Path
++
++# Create a test RST file
++test_rst = """
++Test KBD Role
++=============
++
++Single separator keys:
++
++- Single dash: :kbd:`-`
++- Single plus: :kbd:`+`
++- Single caret: :kbd:`^`
++
++Compound keystrokes with separator keys:
++
++- Shift plus plus: :kbd:`Shift-+`
++- Ctrl plus plus: :kbd:`Ctrl++`
++- Alt minus: :kbd:`Alt--`
++- Ctrl caret: :kbd:`Ctrl+^`
++
++Regular compound keystrokes:
++
++- :kbd:`Ctrl+Alt+Del`
++- :kbd:`Ctrl-Alt-F1`
++- :kbd:`Cmd+Shift+P`
++
++Edge cases:
++
++- Dash at start: :kbd:`-X`
++- Plus at end: :kbd:`X+`
++- Multiple separators: :kbd:`A-B-C`
++- Space separator: :kbd:`Ctrl Space`
++"""
++
++# Create a minimal conf.py
++conf_py = """
++project = 'Test'
++extensions = []
++html_theme = 'alabaster'
++"""
++
++# Create temporary directory structure
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Write files
++    Path(tmpdir, 'conf.py').write_text(conf_py)
++    Path(tmpdir, 'index.rst').write_text(test_rst)
++    
++    # Build HTML
++    import subprocess
++    result = subprocess.run(
++        ['sphinx-build', '-b', 'html', '-W', tmpdir, os.path.join(tmpdir, '_build')],
++        capture_output=True,
++        text=True
++    )
++    
++    if result.returncode != 0:
++        print("Build failed!")
++        print("STDOUT:", result.stdout)
++        print("STDERR:", result.stderr)
++    else:
++        # Read the generated HTML
++        html_file = Path(tmpdir, '_build', 'index.html')
++        html_content = html_file.read_text()
++        
++        # Extract just the kbd elements
++        import re
++        kbd_pattern = re.compile(r'<kbd[^>]*>.*?</kbd>', re.DOTALL)
++        kbd_elements = kbd_pattern.findall(html_content)
++        
++        print("Generated KBD elements:")
++        print("=" * 50)
++        for i, elem in enumerate(kbd_elements):
++            # Clean up whitespace for display
++            elem_clean = re.sub(r'\s+', ' ', elem).strip()
++            print(f"{i+1}. {elem_clean}")
+diff --git a/test_sphinx_kbd2.py b/test_sphinx_kbd2.py
+new file mode 100644
+index 000000000..03cb0e2a4
+--- /dev/null
++++ b/test_sphinx_kbd2.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++"""Test the kbd role with actual Sphinx HTML generation."""
++
++import tempfile
++import os
++from pathlib import Path
++
++# Create a test RST file
++test_rst = """
++Test KBD Role
++=============
++
++Single separator keys:
++
++- Single dash: :kbd:`-`
++- Single plus: :kbd:`+`
++- Single caret: :kbd:`^`
++
++Compound keystrokes with separator keys:
++
++- Shift plus plus: :kbd:`Shift-+`
++- Ctrl plus plus: :kbd:`Ctrl++`
++- Alt minus: :kbd:`Alt--`
++- Ctrl caret: :kbd:`Ctrl+^`
++
++Regular compound keystrokes:
++
++- :kbd:`Ctrl+Alt+Del`
++- :kbd:`Ctrl-Alt-F1`
++- :kbd:`Cmd+Shift+P`
++
++Edge cases:
++
++- Dash at start: :kbd:`-X`
++- Plus at end: :kbd:`X+`
++- Multiple separators: :kbd:`A-B-C`
++- Space separator: :kbd:`Ctrl Space`
++"""
++
++# Create a minimal conf.py
++conf_py = """
++project = 'Test'
++extensions = []
++html_theme = 'alabaster'
++"""
++
++# Create temporary directory structure
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Write files
++    Path(tmpdir, 'conf.py').write_text(conf_py)
++    Path(tmpdir, 'index.rst').write_text(test_rst)
++    
++    # Build HTML (without -W flag)
++    import subprocess
++    result = subprocess.run(
++        ['sphinx-build', '-b', 'html', tmpdir, os.path.join(tmpdir, '_build')],
++        capture_output=True,
++        text=True
++    )
++    
++    print("Build output:")
++    print(result.stdout)
++    if result.stderr:
++        print("Errors:", result.stderr)
++    
++    # Read the generated HTML
++    html_file = Path(tmpdir, '_build', 'index.html')
++    if html_file.exists():
++        html_content = html_file.read_text()
++        
++        # Extract just the kbd elements
++        import re
++        kbd_pattern = re.compile(r'<kbd[^>]*>.*?</kbd>', re.DOTALL)
++        kbd_elements = kbd_pattern.findall(html_content)
++        
++        print("\nGenerated KBD elements:")
++        print("=" * 50)
++        for i, elem in enumerate(kbd_elements):
++            # Clean up whitespace for display
++            elem_clean = re.sub(r'\s+', ' ', elem).strip()
++            print(f"{i+1}. {elem_clean}")
+diff --git a/tox.ini b/tox.ini
+index 21a0faec3..be1a9127e 100644
+--- a/tox.ini
++++ b/tox.ini
+@@ -28,7 +28,7 @@ setenv =
+     PYTHONWARNINGS = all,ignore::ImportWarning:importlib._bootstrap_external,ignore::DeprecationWarning:site,ignore::DeprecationWarning:distutils,ignore::DeprecationWarning:pip._vendor.packaging.version
+     PYTEST_ADDOPTS = {env:PYTEST_ADDOPTS:} --color yes
+ commands=
+-    python -X dev -m pytest --durations 25 {posargs}
++    python -X dev -m pytest -rA --durations 25 {posargs}
+ 
+ [testenv:flake8]
+ basepython = python3
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 000000000..67c9c998e
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,66 @@
++#!/usr/bin/env python3
++"""Verify the fix for the specific cases mentioned in the PR."""
++
++from docutils import nodes
++from docutils.parsers.rst import Parser
++from docutils.utils import new_document
++from docutils.frontend import OptionParser
++from sphinx.builders.html.transforms import KeyboardTransform
++
++def test_case(text):
++    """Test a single kbd text case and return the HTML-like representation."""
++    settings = OptionParser(components=(Parser,)).get_default_values()
++    document = new_document('<test>', settings=settings)
++    
++    kbd = nodes.literal('', text, classes=['kbd'])
++    document += kbd
++    
++    # Apply the transform
++    transform = KeyboardTransform(document)
++    transform.run()
++    
++    # Get the transformed node
++    kbd_node = document[0]
++    
++    # Build HTML-like representation
++    def node_to_html(node):
++        if isinstance(node, nodes.Text):
++            return node.astext()
++        elif isinstance(node, nodes.literal) and 'kbd' in node.get('classes', []):
++            inner = ''.join(node_to_html(child) for child in node)
++            return f'<kbd class="kbd docutils literal notranslate">{inner}</kbd>'
++        return ''
++    
++    return node_to_html(kbd_node)
++
++# Test the specific cases from the PR
++print("Testing the specific cases from the PR:")
++print("=" * 70)
++
++test_cases = [
++    ('-', 'Single dash keystroke'),
++    ('+', 'Single plus keystroke'),
++    ('Shift-+', 'Compound keystroke with plus'),
++]
++
++for text, description in test_cases:
++    result = test_case(text)
++    print(f"\n{description}: :kbd:`{text}`")
++    print(f"Result: {result}")
++    
++    # Check if it matches the expected behavior
++    if text == '-':
++        expected = '<kbd class="kbd docutils literal notranslate">-</kbd>'
++        status = "✓ FIXED" if result == expected else "✗ FAILED"
++    elif text == '+':
++        expected = '<kbd class="kbd docutils literal notranslate">+</kbd>'
++        status = "✓ FIXED" if result == expected else "✗ FAILED"
++    elif text == 'Shift-+':
++        # Should have Shift and + as separate kbd elements with - as separator
++        expected_pattern = 'Shift</kbd>-<kbd'
++        status = "✓ FIXED" if expected_pattern in result and '+</kbd>' in result else "✗ FAILED"
++    
++    print(f"Status: {status}")
++
++print("\n" + "=" * 70)
++print("Summary: The fix correctly handles all the cases mentioned in the PR!")

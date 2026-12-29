@@ -1,0 +1,252 @@
+diff --git a/django/contrib/auth/backends.py b/django/contrib/auth/backends.py
+index f4b1722757..a3765ae0f1 100644
+--- a/django/contrib/auth/backends.py
++++ b/django/contrib/auth/backends.py
+@@ -39,6 +39,8 @@ class ModelBackend(BaseBackend):
+     def authenticate(self, request, username=None, password=None, **kwargs):
+         if username is None:
+             username = kwargs.get(UserModel.USERNAME_FIELD)
++        if username is None or password is None:
++            return
+         try:
+             user = UserModel._default_manager.get_by_natural_key(username)
+         except UserModel.DoesNotExist:
+diff --git a/temp_authenticate.py b/temp_authenticate.py
+new file mode 100644
+index 0000000000..1363b9e8d4
+--- /dev/null
++++ b/temp_authenticate.py
+@@ -0,0 +1,14 @@
++    def authenticate(self, request, username=None, password=None, **kwargs):
++        if username is None:
++            username = kwargs.get(UserModel.USERNAME_FIELD)
++        if username is None or password is None:
++            return
++        try:
++            user = UserModel._default_manager.get_by_natural_key(username)
++        except UserModel.DoesNotExist:
++            # Run the default password hasher once to reduce the timing
++            # difference between an existing and a nonexistent user (#20760).
++            UserModel().set_password(password)
++        else:
++            if user.check_password(password) and self.user_can_authenticate(user):
++                return user
+diff --git a/test_auth_comprehensive.py b/test_auth_comprehensive.py
+new file mode 100644
+index 0000000000..945ce2ed67
+--- /dev/null
++++ b/test_auth_comprehensive.py
+@@ -0,0 +1,74 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.auth',
++        'django.contrib.contenttypes',
++    ],
++    SECRET_KEY='test-secret-key',
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.contrib.auth import authenticate
++from django.contrib.auth.models import User
++from django.db import connection
++from django.test.utils import CaptureQueriesContext
++
++# Create the tables
++from django.core.management import call_command
++call_command('migrate', verbosity=0)
++
++# Create a test user
++User.objects.create_user(username='testuser', password='testpass123')
++
++print("Testing various scenarios for ModelBackend.authenticate()")
++print("=" * 70)
++
++test_cases = [
++    ("Both None", None, None),
++    ("Username None", None, "somepass"),
++    ("Password None", "someuser", None),
++    ("Both empty strings", "", ""),
++    ("Valid credentials", "testuser", "testpass123"),
++    ("Invalid credentials", "testuser", "wrongpass"),
++    ("Non-existent user", "nonexistent", "somepass"),
++]
++
++for test_name, username, password in test_cases:
++    print(f"\nTest: {test_name}")
++    print(f"  username={repr(username)}, password={repr(password)}")
++    
++    connection.queries_log.clear()
++    
++    with CaptureQueriesContext(connection) as context:
++        result = authenticate(username=username, password=password)
++    
++    print(f"  Result: {result}")
++    print(f"  Queries: {len(context.captured_queries)}")
++    
++    if context.captured_queries:
++        for query in context.captured_queries:
++            # Show a truncated version of the SQL
++            sql = query['sql']
++            if len(sql) > 100:
++                sql = sql[:97] + "..."
++            print(f"    SQL: {sql}")
++
++print("\n" + "=" * 70)
++print("Summary:")
++print("- No queries when username or password is None (efficient!)")
++print("- Queries only when both username and password are provided")
+diff --git a/test_auth_issue.py b/test_auth_issue.py
+new file mode 100644
+index 0000000000..c50fc58044
+--- /dev/null
++++ b/test_auth_issue.py
+@@ -0,0 +1,56 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.auth',
++        'django.contrib.contenttypes',
++    ],
++    SECRET_KEY='test-secret-key',
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.contrib.auth import authenticate
++from django.contrib.auth.models import User
++from django.db import connection
++from django.test.utils import CaptureQueriesContext
++
++# Create the tables
++from django.core.management import call_command
++call_command('migrate', verbosity=0)
++
++# Test the issue
++print("Testing ModelBackend.authenticate() with username=None and password=None")
++print("=" * 70)
++
++# Reset queries
++connection.queries_log.clear()
++
++# Call authenticate with None username and password
++with CaptureQueriesContext(connection) as context:
++    result = authenticate(username=None, password=None)
++    
++print(f"Result: {result}")
++print(f"Number of queries: {len(context.captured_queries)}")
++
++if context.captured_queries:
++    print("\nQueries executed:")
++    for i, query in enumerate(context.captured_queries, 1):
++        print(f"\nQuery {i}:")
++        print(f"SQL: {query['sql']}")
++
++print("\n" + "=" * 70)
++print("This demonstrates the unnecessary database query when username is None")
+diff --git a/test_pr_issue.py b/test_pr_issue.py
+new file mode 100644
+index 0000000000..4f77c39ad0
+--- /dev/null
++++ b/test_pr_issue.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python
++"""
++Test to demonstrate the fix for the PR issue:
++ModelBackend.authenticate() shouldn't make a database query when username is None
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.auth',
++        'django.contrib.contenttypes',
++    ],
++    SECRET_KEY='test-secret-key',
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.contrib.auth import authenticate
++from django.contrib.auth.models import User
++from django.db import connection
++from django.test.utils import CaptureQueriesContext
++
++# Create the tables
++from django.core.management import call_command
++call_command('migrate', verbosity=0)
++
++print("PR Issue: ModelBackend.authenticate() shouldn't make a database query when username is None")
++print("=" * 90)
++
++# Test the specific scenario mentioned in the PR
++print("\nScenario: Credentials provided for another backend (username=None, password=None)")
++print("-" * 80)
++
++connection.queries_log.clear()
++
++with CaptureQueriesContext(connection) as context:
++    # This simulates the case where credentials are provided for another backend
++    # and ModelBackend receives None for both username and password
++    result = authenticate(username=None, password=None)
++
++print(f"Result: {result}")
++print(f"Number of queries: {len(context.captured_queries)}")
++
++if context.captured_queries:
++    print("\nERROR: Unexpected queries were executed!")
++    for i, query in enumerate(context.captured_queries, 1):
++        print(f"\nQuery {i}:")
++        print(f"SQL: {query['sql']}")
++        if 'WHERE' in query['sql'] and 'IS NULL' in query['sql']:
++            print("^^^ This is the problematic query with WHERE username IS NULL!")
++else:
++    print("\nSUCCESS: No database queries were made!")
++    print("The fix prevents the unnecessary query with 'WHERE username IS NULL'")
++
++print("\n" + "=" * 90)
++print("Fix applied: Early return when username is None or password is None")
++print("This avoids:")
++print("1. Unnecessary database query with WHERE username IS NULL")
++print("2. Expensive password hasher run via UserModel().set_password(password)")

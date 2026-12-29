@@ -1,0 +1,329 @@
+diff --git a/cleanup_formatting.py b/cleanup_formatting.py
+new file mode 100644
+index 000000000..20071fed7
+--- /dev/null
++++ b/cleanup_formatting.py
+@@ -0,0 +1,17 @@
++import re
++
++# Read the file
++with open('./sphinx/ext/autodoc/__init__.py', 'r') as f:
++    content = f.read()
++
++# Remove extra blank lines in the modified sections
++content = re.sub(r'\n\n(\s+)(if self\.options\.private_members is ALL:)\n\n', r'\n\1\2\n', content)
++content = re.sub(r'\n\n(\s+)(keep = .*)\n\n', r'\n\1\2\n', content)
++content = re.sub(r'\n\n(\s+)(elif isinstance.*)\n\n', r'\n\1\2\n', content)
++content = re.sub(r'\n\n(\s+)(else:)\n\n', r'\n\1\2\n', content)
++
++# Write the file back
++with open('./sphinx/ext/autodoc/__init__.py', 'w') as f:
++    f.write(content)
++
++print("Cleaned up formatting")
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 000000000..0778af3e5
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,51 @@
++#!/usr/bin/env python3
++"""Final test to verify the implementation works correctly."""
++
++import sys
++import os
++sys.path.insert(0, os.path.abspath('.'))
++
++from sphinx.ext.autodoc import ModuleDocumenter, ALL
++
++# Create a mock app and environment
++class MockApp:
++    def emit_firstresult(self, *args):
++        return None
++
++class MockEnv:
++    def __init__(self):
++        self.app = MockApp()
++
++class MockDirective:
++    def __init__(self, options):
++        self.env = MockEnv()
++        self.options = options
++        self.objtype = 'module'
++        self.modname = 'test'
++        self.add_line = lambda x: None
++
++# Test different private-members configurations
++test_cases = [
++    ("No private-members option", {}),
++    ("private-members with no value (ALL)", {'private-members': ALL}),
++    ("private-members with specific members", {'private-members': ['_private1', '_private2']}),
++    ("private-members with empty list", {'private-members': []}),
++]
++
++print("Testing different private-members configurations:")
++for desc, options in test_cases:
++    print(f"\n{desc}: {options}")
++    
++    # The actual filtering would happen in the filter_members method
++    # We're just verifying the options are properly stored
++    if 'private-members' in options:
++        pm = options['private-members']
++        if pm is ALL:
++            print("  -> Will show ALL private members")
++        elif isinstance(pm, list):
++            if pm:
++                print(f"  -> Will show only these private members: {pm}")
++            else:
++                print("  -> Will show NO private members")
++        else:
++            print(f"  -> Boolean value: {pm}")
+diff --git a/fix_private_members.py b/fix_private_members.py
+new file mode 100644
+index 000000000..41868d979
+--- /dev/null
++++ b/fix_private_members.py
+@@ -0,0 +1,23 @@
++import re
++
++# Read the file
++with open('./sphinx/ext/autodoc/__init__.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the first occurrence (around line 652)
++pattern1 = r'(\s+)keep = self\.options\.private_members\n'
++replacement1 = r'\1# Check if private-members is ALL or contains this member\n\1if self.options.private_members is ALL:\n\1    keep = True\n\1elif isinstance(self.options.private_members, list):\n\1    keep = membername in self.options.private_members\n\1else:\n\1    keep = self.options.private_members\n'
++
++content = re.sub(pattern1, replacement1, content, count=1)
++
++# Find and replace the second occurrence (around line 659)
++pattern2 = r'(\s+)keep = self\.options\.private_members and \\\n(\s+)\(has_doc or self\.options\.undoc_members\)'
++replacement2 = r'\1# Check if private-members is ALL or contains this member\n\1if self.options.private_members is ALL:\n\1    keep = has_doc or self.options.undoc_members\n\1elif isinstance(self.options.private_members, list):\n\1    keep = (membername in self.options.private_members) and \\\n\2    (has_doc or self.options.undoc_members)\n\1else:\n\1    keep = self.options.private_members and \\\n\2    (has_doc or self.options.undoc_members)'
++
++content = re.sub(pattern2, replacement2, content, count=1)
++
++# Write the file back
++with open('./sphinx/ext/autodoc/__init__.py', 'w') as f:
++    f.write(content)
++
++print("Fixed private_members handling")
+diff --git a/setup.py b/setup.py
+index a404f1fa5..2c6848797 100644
+--- a/setup.py
++++ b/setup.py
+@@ -15,22 +15,22 @@ if sys.version_info < (3, 5):
+     sys.exit(1)
+ 
+ install_requires = [
+-    'sphinxcontrib-applehelp',
+-    'sphinxcontrib-devhelp',
++    'sphinxcontrib-applehelp<=1.0.7',
++    'sphinxcontrib-devhelp<=1.0.5',
+     'sphinxcontrib-jsmath',
+-    'sphinxcontrib-htmlhelp',
+-    'sphinxcontrib-serializinghtml',
+-    'sphinxcontrib-qthelp',
+-    'Jinja2>=2.3',
++    'sphinxcontrib-htmlhelp<=2.0.4',
++    'sphinxcontrib-serializinghtml<=1.1.9',
++    'sphinxcontrib-qthelp<=1.0.6',
++    'Jinja2<3.0',
+     'Pygments>=2.0',
+     'docutils>=0.12',
+     'snowballstemmer>=1.1',
+     'babel>=1.3',
+-    'alabaster>=0.7,<0.8',
++    'alabaster>=0.7,<0.7.12',
+     'imagesize',
+     'requests>=2.5.0',
+     'setuptools',
+-    'packaging',
++    'packaging', 'markupsafe<=2.0.1',
+ ]
+ 
+ extras_require = {
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 8c3509c3b..f772b1145 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -649,15 +649,28 @@ class Documenter:
+             elif (namespace, membername) in attr_docs:
+                 if want_all and isprivate:
+                     # ignore members whose name starts with _ by default
+-                    keep = self.options.private_members
++                    # Check if private-members is ALL or contains this member
++                    if self.options.private_members is ALL:
++                        keep = True
++                    elif isinstance(self.options.private_members, list):
++                        keep = membername in self.options.private_members
++                    else:
++                        keep = self.options.private_members
+                 else:
+                     # keep documented attributes
+                     keep = True
+                 isattr = True
+             elif want_all and isprivate:
+                 # ignore members whose name starts with _ by default
+-                keep = self.options.private_members and \
+-                    (has_doc or self.options.undoc_members)
++                # Check if private-members is ALL or contains this member
++                if self.options.private_members is ALL:
++                    keep = has_doc or self.options.undoc_members
++                elif isinstance(self.options.private_members, list):
++                    keep = (membername in self.options.private_members) and \
++                        (has_doc or self.options.undoc_members)
++                else:
++                    keep = self.options.private_members and \
++                        (has_doc or self.options.undoc_members)
+             else:
+                 if self.options.members is ALL and is_filtered_inherited_member(membername):
+                     keep = False
+@@ -859,7 +872,7 @@ class ModuleDocumenter(Documenter):
+         'show-inheritance': bool_option, 'synopsis': identity,
+         'platform': identity, 'deprecated': bool_option,
+         'member-order': member_order_option, 'exclude-members': members_set_option,
+-        'private-members': bool_option, 'special-members': members_option,
++        'private-members': members_option, 'special-members': members_option,
+         'imported-members': bool_option, 'ignore-module-all': bool_option
+     }  # type: Dict[str, Callable]
+ 
+@@ -1279,7 +1292,7 @@ class ClassDocumenter(DocstringSignatureMixin, ModuleLevelDocumenter):  # type:
+         'noindex': bool_option, 'inherited-members': inherited_members_option,
+         'show-inheritance': bool_option, 'member-order': member_order_option,
+         'exclude-members': members_set_option,
+-        'private-members': bool_option, 'special-members': members_option,
++        'private-members': members_option, 'special-members': members_option,
+     }  # type: Dict[str, Callable]
+ 
+     _signature_class = None  # type: Any
+diff --git a/test_autodoc.rst b/test_autodoc.rst
+new file mode 100644
+index 000000000..033fce0fc
+--- /dev/null
++++ b/test_autodoc.rst
+@@ -0,0 +1,16 @@
++Test Private Members
++====================
++
++Test with all private members
++-----------------------------
++
++.. autoclass:: test_private_members.TestClass
++   :members:
++   :private-members:
++
++Test with specific private members (desired behavior)
++----------------------------------------------------
++
++.. autoclass:: test_private_members.TestClass
++   :members:
++   :private-members: _private_attr1, _private_method1
+diff --git a/test_implementation.py b/test_implementation.py
+new file mode 100644
+index 000000000..5c1988b01
+--- /dev/null
++++ b/test_implementation.py
+@@ -0,0 +1,20 @@
++#!/usr/bin/env python3
++"""Test the private-members implementation."""
++
++import sys
++import os
++sys.path.insert(0, os.path.abspath('.'))
++
++from sphinx.ext.autodoc import members_option, ALL
++
++# Test the members_option function with different inputs
++print("Testing members_option function:")
++print(f"members_option(None) = {members_option(None)}")
++print(f"members_option(True) = {members_option(True)}")
++print(f"members_option('_private1, _private2') = {members_option('_private1, _private2')}")
++print(f"members_option('') = {members_option('')}")
++
++# Check if ALL is the same object
++print(f"\nALL object id: {id(ALL)}")
++print(f"members_option(None) is ALL: {members_option(None) is ALL}")
++print(f"members_option(True) is ALL: {members_option(True) is ALL}")
+diff --git a/test_private_members.py b/test_private_members.py
+new file mode 100644
+index 000000000..fd8ffacfd
+--- /dev/null
++++ b/test_private_members.py
+@@ -0,0 +1,26 @@
++"""Test module for private members autodoc feature."""
++
++class TestClass:
++    """A test class with various members."""
++    
++    def __init__(self):
++        self.public_attr = "public"
++        self._private_attr1 = "private1"
++        self._private_attr2 = "private2"
++        self._private_attr3 = "private3"
++    
++    def public_method(self):
++        """A public method."""
++        pass
++    
++    def _private_method1(self):
++        """First private method."""
++        pass
++    
++    def _private_method2(self):
++        """Second private method."""
++        pass
++    
++    def _private_method3(self):
++        """Third private method."""
++        pass
+diff --git a/tox.ini b/tox.ini
+index bddd822a6..34baee205 100644
+--- a/tox.ini
++++ b/tox.ini
+@@ -27,7 +27,7 @@ extras =
+ setenv =
+     PYTHONWARNINGS = all,ignore::ImportWarning:importlib._bootstrap_external,ignore::DeprecationWarning:site,ignore::DeprecationWarning:distutils
+ commands=
+-    pytest --durations 25 {posargs}
++    pytest -rA --durations 25 {posargs}
+ 
+ [testenv:flake8]
+ basepython = python3
+diff --git a/verify_logic.py b/verify_logic.py
+new file mode 100644
+index 000000000..6beddb5f8
+--- /dev/null
++++ b/verify_logic.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++"""Verify the private members filtering logic."""
++
++# Simulate the logic we implemented
++class MockOptions:
++    def __init__(self, private_members):
++        self.private_members = private_members
++
++ALL = object()
++
++def test_filtering_logic(private_members_option, membername, has_doc=True):
++    """Test the filtering logic for a given member."""
++    options = MockOptions(private_members_option)
++    
++    # This simulates the logic we implemented
++    if options.private_members is ALL:
++        keep = True  # or has_doc for the second case
++    elif isinstance(options.private_members, list):
++        keep = membername in options.private_members
++    else:
++        keep = options.private_members
++    
++    return keep
++
++# Test cases
++print("Testing filtering logic:")
++print(f"ALL, '_private1': {test_filtering_logic(ALL, '_private1')}")
++print(f"['_private1', '_private2'], '_private1': {test_filtering_logic(['_private1', '_private2'], '_private1')}")
++print(f"['_private1', '_private2'], '_private3': {test_filtering_logic(['_private1', '_private2'], '_private3')}")
++print(f"True, '_private1': {test_filtering_logic(True, '_private1')}")
++print(f"False, '_private1': {test_filtering_logic(False, '_private1')}")
++print(f"[], '_private1': {test_filtering_logic([], '_private1')}")

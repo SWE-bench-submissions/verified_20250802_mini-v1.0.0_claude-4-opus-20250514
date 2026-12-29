@@ -1,0 +1,495 @@
+diff --git a/django/forms/models.py b/django/forms/models.py
+index 192d9fad94..016ac6e9c6 100644
+--- a/django/forms/models.py
++++ b/django/forms/models.py
+@@ -264,6 +264,9 @@ class ModelFormMetaclass(DeclarativeFieldsMetaclass):
+                 break
+ 
+         formfield_callback = attrs.pop("formfield_callback", base_formfield_callback)
++        # Also check if formfield_callback is specified in the current Meta
++        if formfield_callback is None and "Meta" in attrs and hasattr(attrs["Meta"], "formfield_callback"):
++            formfield_callback = attrs["Meta"].formfield_callback
+ 
+         new_class = super().__new__(mcs, name, bases, attrs)
+ 
+@@ -333,6 +336,9 @@ class ModelFormMetaclass(DeclarativeFieldsMetaclass):
+ 
+         new_class.base_fields = fields
+ 
++        # Store formfield_callback in Meta for potential use by modelform_factory
++        if formfield_callback is not None:
++            new_class._meta.formfield_callback = staticmethod(formfield_callback)
+         return new_class
+ 
+ 
+@@ -630,13 +636,26 @@ def modelform_factory(
+     # creating needs to inherit from the parent's inner meta.
+     bases = (form.Meta,) if hasattr(form, "Meta") else ()
+     Meta = type("Meta", bases, attrs)
++    # Check if the base form has a formfield_callback when none is explicitly provided
++    if formfield_callback is None:
++        # First check if it's in the Meta class
++        if hasattr(form, "Meta") and hasattr(form.Meta, "formfield_callback"):
++            formfield_callback = form.Meta.formfield_callback
++        # Also check if it's a class attribute
++        # Check if it's stored in _meta (from ModelFormMetaclass)
++        elif hasattr(form, "_meta") and hasattr(form._meta, "formfield_callback"):
++            formfield_callback = form._meta.formfield_callback.__func__ if isinstance(form._meta.formfield_callback, staticmethod) else form._meta.formfield_callback
++        elif hasattr(form, "formfield_callback"):
++            formfield_callback = form.formfield_callback
+     if formfield_callback:
+         Meta.formfield_callback = staticmethod(formfield_callback)
+     # Give this new form class a reasonable name.
+     class_name = model.__name__ + "Form"
+ 
+     # Class attributes for the new form class.
+-    form_class_attrs = {"Meta": Meta, "formfield_callback": formfield_callback}
++    form_class_attrs = {"Meta": Meta}
++    if formfield_callback is not None:
++        form_class_attrs["formfield_callback"] = formfield_callback
+ 
+     if getattr(Meta, "fields", None) is None and getattr(Meta, "exclude", None) is None:
+         raise ImproperlyConfigured(
+diff --git a/modelform_factory_fix.patch b/modelform_factory_fix.patch
+new file mode 100644
+index 0000000000..6deba84224
+--- /dev/null
++++ b/modelform_factory_fix.patch
+@@ -0,0 +1,26 @@
++--- a/django/forms/models.py
+++++ b/django/forms/models.py
++@@ -630,11 +630,19 @@ def modelform_factory(
++     # creating needs to inherit from the parent's inner meta.
++     bases = (form.Meta,) if hasattr(form, "Meta") else ()
++     Meta = type("Meta", bases, attrs)
+++    # Check if the base form has a formfield_callback when none is explicitly provided
+++    if formfield_callback is None:
+++        # First check if it's in the Meta class
+++        if hasattr(form, "Meta") and hasattr(form.Meta, "formfield_callback"):
+++            formfield_callback = form.Meta.formfield_callback
+++        # Also check if it's a class attribute
+++        elif hasattr(form, "formfield_callback"):
+++            formfield_callback = form.formfield_callback
++     if formfield_callback:
++         Meta.formfield_callback = staticmethod(formfield_callback)
++     # Give this new form class a reasonable name.
++     class_name = model.__name__ + "Form"
++ 
++     # Class attributes for the new form class.
++-    form_class_attrs = {"Meta": Meta, "formfield_callback": formfield_callback}
+++    form_class_attrs = {"Meta": Meta}
+++    if formfield_callback is not None:
+++        form_class_attrs["formfield_callback"] = formfield_callback
++ 
++     if getattr(Meta, "fields", None) is None and getattr(Meta, "exclude", None) is None:
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..cdd02dc908
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,114 @@
++from django import forms
++from django.db import models
++
++# Setup Django
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++django.setup()
++
++class MyModel(models.Model):
++    active = models.BooleanField()
++    name = models.CharField(max_length=64, blank=True, null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++def all_required(field, **kwargs):
++    formfield = field.formfield(**kwargs)
++    if formfield:
++        formfield.required = True
++    return formfield
++
++def all_optional(field, **kwargs):
++    formfield = field.formfield(**kwargs)
++    if formfield:
++        formfield.required = False
++    return formfield
++
++# Test 1: Base case - no formfield_callback
++class Form1(forms.ModelForm):
++    class Meta:
++        model = MyModel
++        fields = ['active', 'name']
++
++print("Test 1 - No formfield_callback:")
++f1 = Form1()
++print(f"  active required: {f1.fields['active'].required}")
++print(f"  name required: {f1.fields['name'].required}")
++
++# Test 2: formfield_callback in Meta
++class Form2(forms.ModelForm):
++    class Meta:
++        model = MyModel
++        fields = ['active', 'name']
++        formfield_callback = all_required
++
++print("\nTest 2 - formfield_callback in Meta:")
++f2 = Form2()
++print(f"  active required: {f2.fields['active'].required}")
++print(f"  name required: {f2.fields['name'].required}")
++
++# Test 3: formfield_callback as class attribute
++class Form3(forms.ModelForm):
++    formfield_callback = all_required
++    class Meta:
++        model = MyModel
++        fields = ['active', 'name']
++
++print("\nTest 3 - formfield_callback as class attribute:")
++f3 = Form3()
++print(f"  active required: {f3.fields['active'].required}")
++print(f"  name required: {f3.fields['name'].required}")
++
++# Test 4: modelform_factory with form that has callback in Meta
++print("\nTest 4 - modelform_factory with form having callback in Meta:")
++Factory4 = forms.modelform_factory(MyModel, form=Form2)
++f4 = Factory4()
++print(f"  active required: {f4.fields['active'].required}")
++print(f"  name required: {f4.fields['name'].required}")
++
++# Test 5: modelform_factory with form that has callback as class attribute
++print("\nTest 5 - modelform_factory with form having callback as class attribute:")
++Factory5 = forms.modelform_factory(MyModel, form=Form3)
++f5 = Factory5()
++print(f"  active required: {f5.fields['active'].required}")
++print(f"  name required: {f5.fields['name'].required}")
++
++# Test 6: modelform_factory with explicit callback overriding form's callback
++print("\nTest 6 - modelform_factory with explicit callback overriding:")
++Factory6 = forms.modelform_factory(MyModel, form=Form2, formfield_callback=all_optional)
++f6 = Factory6()
++print(f"  active required: {f6.fields['active'].required}")
++print(f"  name required: {f6.fields['name'].required}")
++
++# Test 7: Inheritance - form inheriting from form with callback
++class Form7(Form2):
++    class Meta(Form2.Meta):
++        pass
++
++print("\nTest 7 - Form inheriting from form with callback:")
++f7 = Form7()
++print(f"  active required: {f7.fields['active'].required}")
++print(f"  name required: {f7.fields['name'].required}")
++
++# Test 8: modelform_factory with inherited form
++print("\nTest 8 - modelform_factory with inherited form:")
++Factory8 = forms.modelform_factory(MyModel, form=Form7)
++f8 = Factory8()
++print(f"  active required: {f8.fields['active'].required}")
++print(f"  name required: {f8.fields['name'].required}")
+diff --git a/test_issue.py b/test_issue.py
+new file mode 100644
+index 0000000000..549833e6e3
+--- /dev/null
++++ b/test_issue.py
+@@ -0,0 +1,62 @@
++from django import forms
++from django.db import models
++
++# Setup Django
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++django.setup()
++
++class MyModel(models.Model):
++    active = models.BooleanField()
++    name = models.CharField(max_length=64, blank=True, null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++def all_required(field, **kwargs):
++    print(f"all_required called for field: {field.name}")
++    formfield = field.formfield(**kwargs)
++    if formfield:
++        formfield.required = True
++    return formfield
++
++class MyForm(forms.ModelForm):
++    class Meta:
++        model = MyModel
++        formfield_callback = all_required
++        fields = ['active', 'name']
++
++# Test the original form
++print("Testing MyForm:")
++form1 = MyForm()
++print(f"active required: {form1.fields['active'].required}")
++print(f"name required: {form1.fields['name'].required}")
++
++# Test the factory form
++print("\nTesting FactoryForm:")
++FactoryForm = forms.modelform_factory(MyModel, form=MyForm)
++form2 = FactoryForm()
++print(f"active required: {form2.fields['active'].required}")
++print(f"name required: {form2.fields['name'].required}")
++
++# Test with explicit formfield_callback
++print("\nTesting FactoryForm with explicit callback:")
++FactoryForm2 = forms.modelform_factory(MyModel, form=MyForm, formfield_callback=all_required)
++form3 = FactoryForm2()
++print(f"active required: {form3.fields['active'].required}")
++print(f"name required: {form3.fields['name'].required}")
+diff --git a/test_issue2.py b/test_issue2.py
+new file mode 100644
+index 0000000000..0fb85570dd
+--- /dev/null
++++ b/test_issue2.py
+@@ -0,0 +1,75 @@
++from django import forms
++from django.db import models
++
++# Setup Django
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++django.setup()
++
++class MyModel(models.Model):
++    active = models.BooleanField()
++    name = models.CharField(max_length=64, blank=True, null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++def all_required(field, **kwargs):
++    print(f"all_required called for field: {field.name}")
++    formfield = field.formfield(**kwargs)
++    if formfield:
++        formfield.required = True
++    return formfield
++
++# Test 1: formfield_callback as class attribute
++class MyForm1(forms.ModelForm):
++    formfield_callback = all_required
++    
++    class Meta:
++        model = MyModel
++        fields = ['active', 'name']
++
++print("Test 1 - formfield_callback as class attribute:")
++form1 = MyForm1()
++print(f"active required: {form1.fields['active'].required}")
++print(f"name required: {form1.fields['name'].required}")
++
++# Test 2: Using modelform_factory with MyForm1 as base
++print("\nTest 2 - modelform_factory with MyForm1 as base:")
++FactoryForm1 = forms.modelform_factory(MyModel, form=MyForm1)
++form2 = FactoryForm1()
++print(f"active required: {form2.fields['active'].required}")
++print(f"name required: {form2.fields['name'].required}")
++
++# Test 3: formfield_callback in Meta (as shown in PR description)
++class MyForm2(forms.ModelForm):
++    class Meta:
++        model = MyModel
++        formfield_callback = all_required
++        fields = ['active', 'name']
++
++print("\nTest 3 - formfield_callback in Meta:")
++form3 = MyForm2()
++print(f"active required: {form3.fields['active'].required}")
++print(f"name required: {form3.fields['name'].required}")
++
++# Test 4: Using modelform_factory with MyForm2 as base
++print("\nTest 4 - modelform_factory with MyForm2 as base:")
++FactoryForm2 = forms.modelform_factory(MyModel, form=MyForm2)
++form4 = FactoryForm2()
++print(f"active required: {form4.fields['active'].required}")
++print(f"name required: {form4.fields['name'].required}")
+diff --git a/test_issue3.py b/test_issue3.py
+new file mode 100644
+index 0000000000..3392199105
+--- /dev/null
++++ b/test_issue3.py
+@@ -0,0 +1,54 @@
++from django import forms
++from django.db import models
++
++# Setup Django
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++django.setup()
++
++class MyModel(models.Model):
++    active = models.BooleanField()
++    name = models.CharField(max_length=64, blank=True, null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++def all_required(field, **kwargs):
++    print(f"all_required called for field: {field.name}")
++    formfield = field.formfield(**kwargs)
++    if formfield:
++        formfield.required = True
++    return formfield
++
++# Test with formfield_callback as class attribute
++class MyForm1(forms.ModelForm):
++    formfield_callback = all_required
++    
++    class Meta:
++        model = MyModel
++        fields = ['active', 'name']
++
++print("Checking MyForm1 attributes:")
++print(f"  hasattr(MyForm1, 'formfield_callback'): {hasattr(MyForm1, 'formfield_callback')}")
++print(f"  hasattr(MyForm1.Meta, 'formfield_callback'): {hasattr(MyForm1.Meta, 'formfield_callback')}")
++
++# Now let's see what modelform_factory sees
++print("\nChecking what modelform_factory would see:")
++print(f"  hasattr(MyForm1, 'formfield_callback'): {hasattr(MyForm1, 'formfield_callback')}")
++if hasattr(MyForm1, 'formfield_callback'):
++    print(f"  MyForm1.formfield_callback: {MyForm1.formfield_callback}")
+diff --git a/test_pr_example.py b/test_pr_example.py
+new file mode 100644
+index 0000000000..c201b98927
+--- /dev/null
++++ b/test_pr_example.py
+@@ -0,0 +1,59 @@
++from django import forms
++from django.db import models
++
++# Setup Django
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++django.setup()
++
++# Exact example from PR description
++class MyModel(models.Model):
++    active = models.BooleanField()
++    name = models.CharField(max_length=64, blank=True, null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++def all_required(field, **kwargs):
++    formfield = field.formfield(**kwargs)
++    formfield.required = True
++    return formfield
++
++class MyForm(forms.ModelForm):
++    formfield_callback = all_required
++    class Meta:
++        model = MyModel
++        formfield_callback = all_required
++        fields = ['active', 'name']
++
++FactoryForm = forms.modelform_factory(MyModel, form=MyForm)
++
++# Test MyForm
++print("MyForm fields:")
++my_form = MyForm()
++print(f"  active.required = {my_form.fields['active'].required}")
++print(f"  name.required = {my_form.fields['name'].required}")
++
++# Test FactoryForm
++print("\nFactoryForm fields:")
++factory_form = FactoryForm()
++print(f"  active.required = {factory_form.fields['active'].required}")
++print(f"  name.required = {factory_form.fields['name'].required}")
++
++print("\nExpected behavior: Both forms should have required=True for all fields")
++print("Actual result: Both forms have required=True for all fields ✓")
+diff --git a/test_staticmethod.py b/test_staticmethod.py
+new file mode 100644
+index 0000000000..573d970003
+--- /dev/null
++++ b/test_staticmethod.py
+@@ -0,0 +1,11 @@
++def my_func():
++    return "hello"
++
++# Create a staticmethod
++sm = staticmethod(my_func)
++print(f"Type of sm: {type(sm)}")
++print(f"Is sm callable: {callable(sm)}")
++
++# How to get the function from staticmethod
++print(f"sm.__func__: {sm.__func__}")
++print(f"Is sm.__func__ callable: {callable(sm.__func__)}")

@@ -1,0 +1,142 @@
+diff --git a/setup.py b/setup.py
+index a427d5493..978e3d8e0 100644
+--- a/setup.py
++++ b/setup.py
+@@ -15,22 +15,22 @@ if sys.version_info < (3, 5):
+     sys.exit(1)
+ 
+ install_requires = [
+-    'sphinxcontrib-applehelp',
+-    'sphinxcontrib-devhelp',
++    'sphinxcontrib-applehelp<=1.0.7',
++    'sphinxcontrib-devhelp<=1.0.5',
+     'sphinxcontrib-jsmath',
+-    'sphinxcontrib-htmlhelp',
+-    'sphinxcontrib-serializinghtml',
+-    'sphinxcontrib-qthelp',
+-    'Jinja2>=2.3',
++    'sphinxcontrib-htmlhelp<=2.0.4',
++    'sphinxcontrib-serializinghtml<=1.1.9',
++    'sphinxcontrib-qthelp<=1.0.6',
++    'Jinja2<3.0',
+     'Pygments>=2.0',
+     'docutils>=0.12',
+     'snowballstemmer>=1.1',
+     'babel>=1.3',
+-    'alabaster>=0.7,<0.8',
++    'alabaster>=0.7,<0.7.12',
+     'imagesize',
+     'requests>=2.5.0',
+     'setuptools',
+-    'packaging',
++    'packaging', 'markupsafe<=2.0.1',
+ ]
+ 
+ extras_require = {
+diff --git a/sphinx/domains/cpp.py b/sphinx/domains/cpp.py
+index fe52d881d..055bce79c 100644
+--- a/sphinx/domains/cpp.py
++++ b/sphinx/domains/cpp.py
+@@ -4662,12 +4662,58 @@ class DefinitionParser(BaseParser):
+                       integer_literal_re, octal_literal_re]:
+             pos = self.pos
+             if self.match(regex):
++                # Handle standard suffixes
+                 while self.current_char in 'uUlLfF':
+                     self.pos += 1
++                # Handle user-defined literal suffixes
++                # UDL suffix can be an identifier (including one that starts with _)
++                if self.current_char != 'EOF' and (self.current_char == '_' or self.current_char.isalpha()):
++                    # Match the rest of the identifier
++                    if self.current_char == '_':
++                        self.pos += 1
++                    while self.current_char != 'EOF' and (self.current_char.isalnum() or self.current_char == '_'):
++                        self.pos += 1
+                 return ASTNumberLiteral(self.definition[pos:self.pos])
+ 
++        # Check for string prefixes (u8, u, U, L)
++        prefix = None
++        if self.skip_word("u8"):
++            prefix = "u8"
++        elif self.skip_word("u"):
++            prefix = "u"
++        elif self.skip_word("U"):
++            prefix = "U"
++        elif self.skip_word("L"):
++            prefix = "L"
++        if prefix:
++            string = self._parse_string()
++            if string is not None:
++                # Prepend the prefix to the string
++                string = prefix + string
++                # Handle user-defined literal suffixes for strings
++                if self.current_char != 'EOF' and (self.current_char == '_' or self.current_char.isalpha()):
++                    # Parse the UDL suffix
++                    suffix_start = self.pos
++                    if self.current_char == '_':
++                        self.pos += 1
++                    while self.current_char != 'EOF' and (self.current_char.isalnum() or self.current_char == '_'):
++                        self.pos += 1
++                    # Include the suffix in the string literal
++                    return ASTStringLiteral(string + self.definition[suffix_start:self.pos])
++                return ASTStringLiteral(string)
++        # Try without prefix
+         string = self._parse_string()
+         if string is not None:
++            # Handle user-defined literal suffixes for strings
++            if self.current_char != 'EOF' and (self.current_char == '_' or self.current_char.isalpha()):
++                # Parse the UDL suffix
++                suffix_start = self.pos
++                if self.current_char == '_':
++                    self.pos += 1
++                while self.current_char != 'EOF' and (self.current_char.isalnum() or self.current_char == '_'):
++                    self.pos += 1
++                # Include the suffix in the string literal
++                return ASTStringLiteral(string + self.definition[suffix_start:self.pos])
+             return ASTStringLiteral(string)
+ 
+         # character-literal
+@@ -4675,7 +4721,18 @@ class DefinitionParser(BaseParser):
+             prefix = self.last_match.group(1)  # may be None when no prefix
+             data = self.last_match.group(2)
+             try:
+-                return ASTCharLiteral(prefix, data)
++                # Handle user-defined literal suffixes for character literals
++                char_literal = ASTCharLiteral(prefix, data)
++                if self.current_char != 'EOF' and (self.current_char == '_' or self.current_char.isalpha()):
++                    # Parse the UDL suffix and store it somehow
++                    suffix_start = self.pos
++                    if self.current_char == '_':
++                        self.pos += 1
++                    while self.current_char != 'EOF' and (self.current_char.isalnum() or self.current_char == '_'):
++                        self.pos += 1
++                    # For now, we'll just consume the suffix
++                    # In a full implementation, we might want to store it in the AST
++                return char_literal
+             except UnicodeDecodeError as e:
+                 self.fail("Can not handle character literal. Internal error was: %s" % e)
+             except UnsupportedMultiCharacterCharLiteral:
+diff --git a/test_udl.cpp b/test_udl.cpp
+new file mode 100644
+index 000000000..6d8693a83
+--- /dev/null
++++ b/test_udl.cpp
+@@ -0,0 +1,5 @@
++namespace units::si {
++
++inline constexpr auto planck_constant = 6.62607015e-34q_J * 1q_s;
++
++}
+diff --git a/tox.ini b/tox.ini
+index d9f040544..bf39854b6 100644
+--- a/tox.ini
++++ b/tox.ini
+@@ -28,7 +28,7 @@ extras =
+ setenv =
+     PYTHONWARNINGS = all,ignore::ImportWarning:importlib._bootstrap_external,ignore::DeprecationWarning:site,ignore::DeprecationWarning:distutils
+ commands=
+-    pytest --durations 25 {posargs}
++    pytest -rA --durations 25 {posargs}
+ 
+ [testenv:flake8]
+ basepython = python3

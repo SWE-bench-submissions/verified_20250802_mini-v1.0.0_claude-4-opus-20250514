@@ -1,0 +1,185 @@
+diff --git a/fix_codegen.py b/fix_codegen.py
+new file mode 100644
+index 0000000000..1834bb46b6
+--- /dev/null
++++ b/fix_codegen.py
+@@ -0,0 +1,40 @@
++import re
++
++# Read the file
++with open('./sympy/utilities/codegen.py', 'r') as f:
++    content = f.read()
++
++# Find the problematic line and its context
++# We need to modify the code around line 742 where InputArgument is created without dimensions
++# The fix is to check if the symbol is a MatrixSymbol and add dimensions if it is
++
++# First, let's find the exact location
++lines = content.split('\n')
++for i, line in enumerate(lines):
++    if 'new_args.append(InputArgument(symbol))' in line and i > 700:
++        print(f"Found problematic line at line {i+1}: {line}")
++        
++        # Now let's create the fix
++        # We need to replace the simple InputArgument creation with one that checks for MatrixSymbol
++        indent = len(line) - len(line.lstrip())
++        
++        # Create the replacement code
++        replacement = f"""{' ' * indent}# Check if symbol is a MatrixSymbol to preserve dimensions
++{' ' * indent}from sympy.matrices import MatrixSymbol
++{' ' * indent}if isinstance(symbol, MatrixSymbol):
++{' ' * (indent + 4)}dims = tuple([(S.Zero, dim - 1) for dim in symbol.shape])
++{' ' * (indent + 4)}new_args.append(InputArgument(symbol, dimensions=dims))
++{' ' * indent}else:
++{' ' * (indent + 4)}new_args.append(InputArgument(symbol))"""
++        
++        # Replace the line
++        lines[i] = replacement
++        
++        # Write back the file
++        with open('./sympy/utilities/codegen.py', 'w') as f:
++            f.write('\n'.join(lines))
++        
++        print("Fix applied successfully!")
++        break
++else:
++    print("Could not find the problematic line!")
+diff --git a/fix_codegen2.py b/fix_codegen2.py
+new file mode 100644
+index 0000000000..881e8fd011
+--- /dev/null
++++ b/fix_codegen2.py
+@@ -0,0 +1,14 @@
++import re
++
++# Read the file
++with open('./sympy/utilities/codegen.py', 'r') as f:
++    content = f.read()
++
++# Remove the incorrect import line inside the function
++content = content.replace('                    from sympy.matrices import MatrixSymbol\n', '')
++
++# Write back the file
++with open('./sympy/utilities/codegen.py', 'w') as f:
++    f.write(content)
++
++print("Fixed the import issue!")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..84363d2458
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,25 @@
++from sympy.utilities.autowrap import autowrap
++from sympy import MatrixSymbol
++import numpy as np
++
++print("Testing the issue...")
++
++# Test case 1: Array argument not appearing in expression (should fail)
++try:
++    x = MatrixSymbol('x', 2, 1)
++    expr = 1.0
++    f = autowrap(expr, args=(x,), backend='cython')
++    result = f(np.array([[1.0, 2.0]]))
++    print(f"Test 1 passed: f returned {result}")
++except Exception as e:
++    print(f"Test 1 failed with error: {type(e).__name__}: {e}")
++
++# Test case 2: Array argument appearing in expression (should work)
++try:
++    x = MatrixSymbol('x', 2, 1)
++    expr = x[0,0]
++    f = autowrap(expr, args=(x,), backend='cython')
++    result = f(np.array([[1.0, 2.0]]))
++    print(f"Test 2 passed: f returned {result}")
++except Exception as e:
++    print(f"Test 2 failed with error: {type(e).__name__}: {e}")
+diff --git a/sympy/utilities/codegen.py b/sympy/utilities/codegen.py
+index f0befb2bd7..c71ab29aa9 100644
+--- a/sympy/utilities/codegen.py
++++ b/sympy/utilities/codegen.py
+@@ -739,7 +739,12 @@ def routine(self, name, expr, argument_sequence=None, global_vars=None):
+                 try:
+                     new_args.append(name_arg_dict[symbol])
+                 except KeyError:
+-                    new_args.append(InputArgument(symbol))
++                    # Check if symbol is a MatrixSymbol to preserve dimensions
++                    if isinstance(symbol, MatrixSymbol):
++                        dims = tuple([(S.Zero, dim - 1) for dim in symbol.shape])
++                        new_args.append(InputArgument(symbol, dimensions=dims))
++                    else:
++                        new_args.append(InputArgument(symbol))
+             arg_list = new_args
+ 
+         return Routine(name, arg_list, return_val, local_vars, global_vars)
+diff --git a/test_fix_comprehensive.py b/test_fix_comprehensive.py
+new file mode 100644
+index 0000000000..0dac9a1d7a
+--- /dev/null
++++ b/test_fix_comprehensive.py
+@@ -0,0 +1,64 @@
++from sympy.utilities.autowrap import autowrap
++from sympy import MatrixSymbol, Symbol
++import numpy as np
++
++print("Running comprehensive tests for the fix...")
++
++# Test 1: Original issue - MatrixSymbol not in expression
++print("\nTest 1: MatrixSymbol argument not in expression")
++try:
++    x = MatrixSymbol('x', 2, 1)
++    expr = 1.0
++    f = autowrap(expr, args=(x,), backend='cython')
++    result = f(np.array([[1.0], [2.0]]))
++    print(f"✓ Test 1 passed: f returned {result}")
++except Exception as e:
++    print(f"✗ Test 1 failed: {type(e).__name__}: {e}")
++
++# Test 2: MatrixSymbol in expression
++print("\nTest 2: MatrixSymbol argument in expression")
++try:
++    x = MatrixSymbol('x', 2, 1)
++    expr = x[0,0] + x[1,0]
++    f = autowrap(expr, args=(x,), backend='cython')
++    result = f(np.array([[1.0], [2.0]]))
++    print(f"✓ Test 2 passed: f returned {result} (expected 3.0)")
++except Exception as e:
++    print(f"✗ Test 2 failed: {type(e).__name__}: {e}")
++
++# Test 3: Multiple MatrixSymbol arguments, some not in expression
++print("\nTest 3: Multiple MatrixSymbol arguments, some not in expression")
++try:
++    x = MatrixSymbol('x', 2, 1)
++    y = MatrixSymbol('y', 3, 1)
++    expr = x[0,0] + 5.0  # y is not used
++    f = autowrap(expr, args=(x, y), backend='cython')
++    result = f(np.array([[1.0], [2.0]]), np.array([[3.0], [4.0], [5.0]]))
++    print(f"✓ Test 3 passed: f returned {result} (expected 6.0)")
++except Exception as e:
++    print(f"✗ Test 3 failed: {type(e).__name__}: {e}")
++
++# Test 4: Mix of Symbol and MatrixSymbol arguments
++print("\nTest 4: Mix of Symbol and MatrixSymbol arguments")
++try:
++    a = Symbol('a')
++    x = MatrixSymbol('x', 2, 1)
++    expr = a + 10.0  # x is not used
++    f = autowrap(expr, args=(a, x), backend='cython')
++    result = f(5.0, np.array([[1.0], [2.0]]))
++    print(f"✓ Test 4 passed: f returned {result} (expected 15.0)")
++except Exception as e:
++    print(f"✗ Test 4 failed: {type(e).__name__}: {e}")
++
++# Test 5: Larger matrix
++print("\nTest 5: Larger matrix argument not in expression")
++try:
++    x = MatrixSymbol('x', 5, 3)
++    expr = 42.0
++    f = autowrap(expr, args=(x,), backend='cython')
++    result = f(np.random.rand(5, 3))
++    print(f"✓ Test 5 passed: f returned {result} (expected 42.0)")
++except Exception as e:
++    print(f"✗ Test 5 failed: {type(e).__name__}: {e}")
++
++print("\nAll tests completed!")

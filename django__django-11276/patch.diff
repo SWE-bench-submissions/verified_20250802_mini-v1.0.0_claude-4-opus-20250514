@@ -1,0 +1,251 @@
+diff --git a/django/utils/html.py b/django/utils/html.py
+index 9c519978f5..01343ce5ab 100644
+--- a/django/utils/html.py
++++ b/django/utils/html.py
+@@ -3,6 +3,7 @@
+ import json
+ import re
+ from html.parser import HTMLParser
++import html
+ from urllib.parse import (
+     parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit,
+ )
+@@ -24,14 +25,6 @@ word_split_re = re.compile(r'''([\s<>"']+)''')
+ simple_url_re = re.compile(r'^https?://\[?\w', re.IGNORECASE)
+ simple_url_2_re = re.compile(r'^www\.|^(?!http)\w[^@]+\.(com|edu|gov|int|mil|net|org)($|/.*)$', re.IGNORECASE)
+ 
+-_html_escapes = {
+-    ord('&'): '&amp;',
+-    ord('<'): '&lt;',
+-    ord('>'): '&gt;',
+-    ord('"'): '&quot;',
+-    ord("'"): '&#39;',
+-}
+-
+ 
+ @keep_lazy(str, SafeString)
+ def escape(text):
+@@ -42,9 +35,8 @@ def escape(text):
+     Always escape input, even if it's already escaped and marked as such.
+     This may result in double-escaping. If this is a concern, use
+     conditional_escape() instead.
+-    """
+-    return mark_safe(str(text).translate(_html_escapes))
+-
++        """
++    return mark_safe(html.escape(str(text)))
+ 
+ _js_escapes = {
+     ord('\\'): '\\u005C',
+@@ -266,7 +258,7 @@ def urlize(text, trim_url_limit=None, nofollow=False, autoescape=False):
+         http://example.com?x=1&amp;y=&lt;2&gt; => http://example.com?x=1&y=<2>
+         """
+         return text.replace('&amp;', '&').replace('&lt;', '<').replace(
+-            '&gt;', '>').replace('&quot;', '"').replace('&#39;', "'")
++            '&gt;', '>').replace('&quot;', '"').replace('&#39;', "'").replace('&#x27;', "'")
+ 
+     def trim_punctuation(lead, middle, trail):
+         """
+diff --git a/test_complete.py b/test_complete.py
+new file mode 100644
+index 0000000000..cbf5ea2ea2
+--- /dev/null
++++ b/test_complete.py
+@@ -0,0 +1,44 @@
++#!/usr/bin/env python
++import sys
++import os
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from django.utils.html import escape, urlize
++
++# Test escape function
++print("=== Testing escape function ===")
++test_cases = [
++    ('<', '&lt;'),
++    ('>', '&gt;'),
++    ('&', '&amp;'),
++    ('"', '&quot;'),
++    ("'", '&#x27;'),  # Changed from &#39;
++    ('<a href="test">link</a>', '&lt;a href=&quot;test&quot;&gt;link&lt;/a&gt;'),
++]
++
++all_pass = True
++for input_val, expected in test_cases:
++    result = str(escape(input_val))
++    if result == expected:
++        print("PASS:", repr(input_val), "->", repr(result))
++    else:
++        print("FAIL:", repr(input_val), "->", repr(result), "(expected:", repr(expected), ")")
++        all_pass = False
++
++# Test urlize with escaped URLs (to ensure unescape handles both formats)
++print("\n=== Testing urlize with escaped content ===")
++# Test with old-style apostrophe escape
++url1 = "http://example.com?name=O&#39;Brien"
++result1 = urlize(url1)
++print("Old style (&#39;):", url1)
++print("Result contains link:", '<a href=' in result1)
++
++# Test with new-style apostrophe escape  
++url2 = "http://example.com?name=O&#x27;Brien"
++result2 = urlize(url2)
++print("\nNew style (&#x27;):", url2)
++print("Result contains link:", '<a href=' in result2)
++
++print("\n=== Summary ===")
++print("All escape tests passed:", all_pass)
++print("Apostrophe is now escaped as &#x27;")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..45411e90f7
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python
++import sys
++import os
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from django.utils.html import escape
++from django.utils.safestring import SafeString
++
++# Test various edge cases
++test_cases = [
++    # Basic HTML entities
++    ('<', '&lt;'),
++    ('>', '&gt;'),
++    ('&', '&amp;'),
++    ('"', '&quot;'),
++    ("'", '&#x27;'),
++    
++    # Combined
++    ('<script>alert("test")</script>', '&lt;script&gt;alert(&quot;test&quot;)&lt;/script&gt;'),
++    
++    # Empty and None
++    ('', ''),
++    
++    # Unicode
++    ('Hello 世界', 'Hello 世界'),
++    
++    # Already escaped (should double-escape)
++    ('&lt;', '&amp;lt;'),
++    
++    # Numbers
++    (123, '123'),
++    
++    # Special characters that shouldn't be escaped
++    ('/', '/'),
++    ('\\', '\\'),
++    ('\n', '\n'),
++    ('\t', '\t'),
++]
++
++print("Testing edge cases:")
++for input_val, expected in test_cases:
++    try:
++        result = escape(input_val)
++        status = "PASS" if str(result) == expected else "FAIL"
++        print("%s Input: %r -> %r" % (status, input_val, str(result)))
++        if str(result) != expected:
++            print("  Expected: %r" % expected)
++    except Exception as e:
++        print("ERROR Input: %r -> ERROR: %s" % (input_val, e))
++
++# Test that it returns SafeString
++result = escape("test")
++print("\nReturns SafeString: %s" % isinstance(result, SafeString))
++
++# Test with Promise objects (lazy strings)
++from django.utils.functional import Promise, lazy
++
++@lazy
++def lazy_string():
++    return "Hello <world>"
++
++lazy_val = lazy_string()
++print("\nTesting with lazy string (Promise):")
++print("Input type: %s" % type(lazy_val))
++print("Is Promise: %s" % isinstance(lazy_val, Promise))
++result = escape(lazy_val)
++print("Result: %s" % result)
++print("Result type: %s" % type(result))
+diff --git a/test_escape.py b/test_escape.py
+new file mode 100644
+index 0000000000..fd4f38c387
+--- /dev/null
++++ b/test_escape.py
+@@ -0,0 +1,30 @@
++#!/usr/bin/env python
++import sys
++import os
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from django.utils.html import escape
++import html
++
++# Test string with all special characters
++test_string = '<script>alert("Hello & \'World\'");</script>'
++
++print("Test string:", test_string)
++print("\nCurrent Django escape:")
++django_result = escape(test_string)
++print(django_result)
++
++print("\nPython stdlib html.escape:")
++stdlib_result = html.escape(test_string)
++print(stdlib_result)
++
++print("\nComparing apostrophe escaping:")
++print("Django escapes ' to:", escape("'"))
++print("stdlib escapes ' to:", html.escape("'"))
++
++# Performance test
++import timeit
++
++print("\nPerformance test:")
++print("Django escape:", timeit.timeit(lambda: escape(test_string), number=100000))
++print("stdlib escape:", timeit.timeit(lambda: html.escape(test_string), number=100000))
+diff --git a/test_final.py b/test_final.py
+new file mode 100644
+index 0000000000..1e41d4a004
+--- /dev/null
++++ b/test_final.py
+@@ -0,0 +1,37 @@
++#!/usr/bin/env python
++# -*- coding: utf-8 -*-
++import sys
++import os
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from django.utils.html import escape
++from django.utils.safestring import SafeString
++
++# Test basic functionality
++print("Basic escape tests:")
++print("< ->", escape('<'))
++print("> ->", escape('>'))
++print("& ->", escape('&'))
++print('" ->', escape('"'))
++print("' ->", escape("'"))
++
++# Test that apostrophe now uses &#x27;
++apostrophe_result = escape("'")
++print("\nApostrophe escaping:")
++print("Result:", apostrophe_result)
++print("Uses &#x27;:", "&#x27;" in str(apostrophe_result))
++
++# Test SafeString return
++result = escape("test")
++print("\nReturns SafeString:", isinstance(result, SafeString))
++
++# Test performance
++import timeit
++test_string = '<script>alert("Hello & \'World\'");</script>'
++time = timeit.timeit(lambda: escape(test_string), number=10000)
++print("\nPerformance (10000 iterations):", time, "seconds")
++
++# Test double escaping
++print("\nDouble escaping test:")
++print("Input: &lt;")
++print("Output:", escape("&lt;"))

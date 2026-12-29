@@ -1,0 +1,189 @@
+diff --git a/django/db/models/query.py b/django/db/models/query.py
+index f8d848e926..6b5b738935 100644
+--- a/django/db/models/query.py
++++ b/django/db/models/query.py
+@@ -670,7 +670,7 @@ class QuerySet:
+                 when_statements = []
+                 for obj in batch_objs:
+                     attr = getattr(obj, field.attname)
+-                    if not isinstance(attr, Expression):
++                    if not hasattr(attr, "resolve_expression"):
+                         attr = Value(attr, output_field=field)
+                     when_statements.append(When(pk=obj.pk, then=attr))
+                 case_statement = Case(*when_statements, output_field=field)
+diff --git a/test_bulk_update_comprehensive.py b/test_bulk_update_comprehensive.py
+new file mode 100644
+index 0000000000..da9ff74f19
+--- /dev/null
++++ b/test_bulk_update_comprehensive.py
+@@ -0,0 +1,100 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import F, Value, Q, Case, When
++from django.db.models.expressions import Expression
++
++# Create a test model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    other_name = models.CharField(max_length=100)
++    number = models.IntegerField(default=0)
++    other_number = models.IntegerField(default=0)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++print("Testing bulk_update with various expression types...")
++print("=" * 60)
++
++# Test 1: Plain F expression (the original bug)
++print("\nTest 1: Plain F expression")
++obj1 = TestModel.objects.create(name='test1', other_name='initial1', number=10, other_number=20)
++obj1.other_name = F('name')
++TestModel.objects.bulk_update([obj1], ['other_name'])
++obj1.refresh_from_db()
++print(f"Result: other_name = '{obj1.other_name}' (expected: 'test1')")
++assert obj1.other_name == 'test1', f"Failed: got '{obj1.other_name}'"
++
++# Test 2: F expression with arithmetic
++print("\nTest 2: F expression with arithmetic")
++obj2 = TestModel.objects.create(name='test2', other_name='initial2', number=10, other_number=20)
++obj2.other_number = F('number') + 5
++TestModel.objects.bulk_update([obj2], ['other_number'])
++obj2.refresh_from_db()
++print(f"Result: other_number = {obj2.other_number} (expected: 15)")
++assert obj2.other_number == 15, f"Failed: got {obj2.other_number}"
++
++# Test 3: Regular value (should still work)
++print("\nTest 3: Regular value")
++obj3 = TestModel.objects.create(name='test3', other_name='initial3', number=10, other_number=20)
++obj3.other_name = 'regular_value'
++TestModel.objects.bulk_update([obj3], ['other_name'])
++obj3.refresh_from_db()
++print(f"Result: other_name = '{obj3.other_name}' (expected: 'regular_value')")
++assert obj3.other_name == 'regular_value', f"Failed: got '{obj3.other_name}'"
++
++# Test 4: Value expression (should still work)
++print("\nTest 4: Value expression")
++obj4 = TestModel.objects.create(name='test4', other_name='initial4', number=10, other_number=20)
++obj4.other_name = Value('value_expr')
++TestModel.objects.bulk_update([obj4], ['other_name'])
++obj4.refresh_from_db()
++print(f"Result: other_name = '{obj4.other_name}' (expected: 'value_expr')")
++assert obj4.other_name == 'value_expr', f"Failed: got '{obj4.other_name}'"
++
++# Test 5: Multiple objects with F expressions
++print("\nTest 5: Multiple objects with F expressions")
++obj5a = TestModel.objects.create(name='test5a', other_name='initial5a', number=100, other_number=0)
++obj5b = TestModel.objects.create(name='test5b', other_name='initial5b', number=200, other_number=0)
++obj5a.other_name = F('name')
++obj5b.other_name = F('name')
++obj5a.other_number = F('number')
++obj5b.other_number = F('number')
++TestModel.objects.bulk_update([obj5a, obj5b], ['other_name', 'other_number'])
++obj5a.refresh_from_db()
++obj5b.refresh_from_db()
++print(f"Result obj5a: other_name = '{obj5a.other_name}', other_number = {obj5a.other_number}")
++print(f"Result obj5b: other_name = '{obj5b.other_name}', other_number = {obj5b.other_number}")
++assert obj5a.other_name == 'test5a' and obj5a.other_number == 100
++assert obj5b.other_name == 'test5b' and obj5b.other_number == 200
++
++print("\n" + "=" * 60)
++print("All tests passed! The fix works correctly.")
+diff --git a/test_bulk_update_f.py b/test_bulk_update_f.py
+new file mode 100644
+index 0000000000..e031bffaee
+--- /dev/null
++++ b/test_bulk_update_f.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import F
++
++# Create a test model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    c8 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Create a test object
++obj = TestModel.objects.create(name='test_name', c8='initial_value')
++print(f"Initial state - name: {obj.name}, c8: {obj.c8}")
++
++# Test bulk_update with F expression
++obj.c8 = F('name')
++TestModel.objects.bulk_update([obj], ['c8'])
++
++# Refresh and check
++obj.refresh_from_db()
++print(f"After bulk_update - name: {obj.name}, c8: {obj.c8}")
++
++# Check the SQL query
++if connection.queries:
++    print(f"SQL Query: {connection.queries[-2]['sql']}")
++
++# Expected: c8 should be 'test_name' (value from name field)
++# Actual bug: c8 will be 'F(name)' (string representation)
++if obj.c8 == 'F(name)':
++    print("BUG CONFIRMED: F expression was not resolved, stored as string 'F(name)'")
++elif obj.c8 == 'test_name':
++    print("SUCCESS: F expression was properly resolved")
++else:
++    print(f"UNEXPECTED: c8 has value '{obj.c8}'")

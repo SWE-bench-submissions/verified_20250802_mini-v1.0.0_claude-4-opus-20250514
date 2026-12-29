@@ -1,0 +1,197 @@
+diff --git a/django/db/models/aggregates.py b/django/db/models/aggregates.py
+index da4ff928aa..3effaa7533 100644
+--- a/django/db/models/aggregates.py
++++ b/django/db/models/aggregates.py
+@@ -99,6 +99,7 @@ class Aggregate(Func):
+ class Avg(FixDurationInputMixin, NumericOutputFieldMixin, Aggregate):
+     function = 'AVG'
+     name = 'Avg'
++    allow_distinct = True
+ 
+ 
+ class Count(Aggregate):
+@@ -121,11 +122,13 @@ class Count(Aggregate):
+ class Max(Aggregate):
+     function = 'MAX'
+     name = 'Max'
++    allow_distinct = True
+ 
+ 
+ class Min(Aggregate):
+     function = 'MIN'
+     name = 'Min'
++    allow_distinct = True
+ 
+ 
+ class StdDev(NumericOutputFieldMixin, Aggregate):
+@@ -142,6 +145,7 @@ class StdDev(NumericOutputFieldMixin, Aggregate):
+ class Sum(FixDurationInputMixin, Aggregate):
+     function = 'SUM'
+     name = 'Sum'
++    allow_distinct = True
+ 
+ 
+ class Variance(NumericOutputFieldMixin, Aggregate):
+diff --git a/test_distinct_aggregates.py b/test_distinct_aggregates.py
+new file mode 100644
+index 0000000000..1cbcb0865b
+--- /dev/null
++++ b/test_distinct_aggregates.py
+@@ -0,0 +1,55 @@
++#!/usr/bin/env python
++"""Test script to verify DISTINCT support for aggregates"""
++
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Avg, Sum, Min, Max, Count
++
++# Define a simple model for testing
++class TestModel(models.Model):
++    value = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Test DISTINCT support
++print("Testing DISTINCT support for aggregates:")
++print("-" * 50)
++
++aggregates = [
++    ('Count', Count),
++    ('Avg', Avg),
++    ('Sum', Sum),
++    ('Min', Min),
++    ('Max', Max),
++]
++
++for name, aggregate_class in aggregates:
++    try:
++        # Try to create an aggregate with distinct=True
++        agg = aggregate_class('value', distinct=True)
++        print(f"{name}: DISTINCT supported - OK")
++    except TypeError as e:
++        print(f"{name}: DISTINCT not supported - ERROR: {e}")
+diff --git a/test_distinct_functionality.py b/test_distinct_functionality.py
+new file mode 100644
+index 0000000000..22a05b5770
+--- /dev/null
++++ b/test_distinct_functionality.py
+@@ -0,0 +1,96 @@
++#!/usr/bin/env python
++"""Test script to verify DISTINCT functionality works correctly"""
++
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'test_app',
++    ],
++    USE_TZ=True,
++)
++
++# Create a test app
++import tempfile
++import shutil
++test_app_dir = tempfile.mkdtemp()
++sys.path.insert(0, os.path.dirname(test_app_dir))
++
++# Create __init__.py for the test app
++with open(os.path.join(test_app_dir, '__init__.py'), 'w') as f:
++    f.write('')
++
++# Create models.py
++with open(os.path.join(test_app_dir, 'models.py'), 'w') as f:
++    f.write('''
++from django.db import models
++
++class TestModel(models.Model):
++    category = models.CharField(max_length=10)
++    value = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++''')
++
++# Rename the directory to test_app
++final_dir = os.path.join(os.path.dirname(test_app_dir), 'test_app')
++shutil.move(test_app_dir, final_dir)
++
++django.setup()
++
++from django.db import connection
++from test_app.models import TestModel
++from django.db.models import Avg, Sum, Min, Max, Count
++
++# Create tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert test data with duplicates
++TestModel.objects.create(category='A', value=10)
++TestModel.objects.create(category='A', value=10)  # duplicate
++TestModel.objects.create(category='A', value=20)
++TestModel.objects.create(category='B', value=30)
++TestModel.objects.create(category='B', value=30)  # duplicate
++TestModel.objects.create(category='B', value=40)
++
++print("Test data created:")
++print("-" * 50)
++for obj in TestModel.objects.all():
++    print(f"Category: {obj.category}, Value: {obj.value}")
++
++print("\nTesting DISTINCT aggregations:")
++print("-" * 50)
++
++# Test without DISTINCT
++print("\nWithout DISTINCT:")
++print(f"Count of values: {TestModel.objects.aggregate(Count('value'))}")
++print(f"Avg of values: {TestModel.objects.aggregate(Avg('value'))}")
++print(f"Sum of values: {TestModel.objects.aggregate(Sum('value'))}")
++print(f"Min of values: {TestModel.objects.aggregate(Min('value'))}")
++print(f"Max of values: {TestModel.objects.aggregate(Max('value'))}")
++
++# Test with DISTINCT
++print("\nWith DISTINCT:")
++print(f"Count of distinct values: {TestModel.objects.aggregate(Count('value', distinct=True))}")
++print(f"Avg of distinct values: {TestModel.objects.aggregate(Avg('value', distinct=True))}")
++print(f"Sum of distinct values: {TestModel.objects.aggregate(Sum('value', distinct=True))}")
++print(f"Min of distinct values: {TestModel.objects.aggregate(Min('value', distinct=True))}")
++print(f"Max of distinct values: {TestModel.objects.aggregate(Max('value', distinct=True))}")
++
++# Clean up
++shutil.rmtree(final_dir)

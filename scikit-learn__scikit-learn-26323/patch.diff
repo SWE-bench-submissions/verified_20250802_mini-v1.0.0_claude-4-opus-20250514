@@ -1,0 +1,131 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..be22adf25
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,22 @@
++import pandas as pd
++from sklearn.compose import make_column_selector, make_column_transformer
++from sklearn.feature_selection import VarianceThreshold
++
++df = pd.DataFrame({"a": [True, False, True], "b": [1, 2, 3]})
++
++print("Test case 1 - with remainder=VarianceThreshold():")
++out1 = make_column_transformer(
++    (VarianceThreshold(), make_column_selector(dtype_include=bool)),
++    remainder=VarianceThreshold(),
++    verbose_feature_names_out=False,
++).set_output(transform="pandas").fit_transform(df)
++print(out1)
++print()
++
++print("Test case 2 - without remainder, explicit transformers:")
++out2 = make_column_transformer(
++    (VarianceThreshold(), make_column_selector(dtype_include=bool)),
++    (VarianceThreshold(), make_column_selector(dtype_exclude=bool)),
++    verbose_feature_names_out=False,
++).set_output(transform="pandas").fit_transform(df)
++print(out2)
+diff --git a/sklearn/compose/_column_transformer.py b/sklearn/compose/_column_transformer.py
+index 4eddd12b1..04d0f343e 100644
+--- a/sklearn/compose/_column_transformer.py
++++ b/sklearn/compose/_column_transformer.py
+@@ -276,7 +276,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
+         """Set the output container when `"transform"` and `"fit_transform"` are called.
+ 
+         Calling `set_output` will set the output of all estimators in `transformers`
+-        and `transformers_`.
++        and `transformers_`, as well as the `remainder` if it is an estimator.
+ 
+         Parameters
+         ----------
+@@ -303,6 +303,12 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
+         for trans in transformers:
+             _safe_set_output(trans, transform=transform)
+ 
++        # Also set output for remainder if it is an estimator
++        if hasattr(self, "remainder") and self.remainder not in {"passthrough", "drop"}:
++            _safe_set_output(self.remainder, transform=transform)
++        if hasattr(self, "_remainder") and self._remainder[1] not in {"passthrough", "drop"}:
++            _safe_set_output(self._remainder[1], transform=transform)
++
+         return self
+ 
+     def get_params(self, deep=True):
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 000000000..c96f904b5
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,71 @@
++import pandas as pd
++import numpy as np
++from sklearn.compose import make_column_selector, make_column_transformer
++from sklearn.feature_selection import VarianceThreshold
++from sklearn.preprocessing import StandardScaler
++from sklearn.impute import SimpleImputer
++
++print("Test 1: remainder='passthrough' (should work as before)")
++df1 = pd.DataFrame({"a": [True, False, True], "b": [1, 2, 3], "c": [4, 5, 6]})
++ct1 = make_column_transformer(
++    (VarianceThreshold(), make_column_selector(dtype_include=bool)),
++    remainder='passthrough',
++    verbose_feature_names_out=False,
++).set_output(transform="pandas")
++out1 = ct1.fit_transform(df1)
++print(out1)
++print()
++
++print("Test 2: remainder='drop' (should work as before)")
++df2 = pd.DataFrame({"a": [True, False, True], "b": [1, 2, 3], "c": [4, 5, 6]})
++ct2 = make_column_transformer(
++    (VarianceThreshold(), make_column_selector(dtype_include=bool)),
++    remainder='drop',
++    verbose_feature_names_out=False,
++).set_output(transform="pandas")
++out2 = ct2.fit_transform(df2)
++print(out2)
++print()
++
++print("Test 3: remainder=StandardScaler() (different transformer)")
++df3 = pd.DataFrame({"a": [True, False, True], "b": [1.0, 2.0, 3.0], "c": [4.0, 5.0, 6.0]})
++ct3 = make_column_transformer(
++    (VarianceThreshold(), make_column_selector(dtype_include=bool)),
++    remainder=StandardScaler(),
++    verbose_feature_names_out=False,
++).set_output(transform="pandas")
++out3 = ct3.fit_transform(df3)
++print(out3)
++print("Types:", out3.dtypes.to_dict())
++print()
++
++print("Test 4: Multiple transformers with remainder")
++df4 = pd.DataFrame({
++    "bool_col": [True, False, True],
++    "int_col": [1, 2, 3],
++    "float_col": [1.1, 2.2, 3.3],
++    "other_col": [10, 20, 30]
++})
++ct4 = make_column_transformer(
++    (VarianceThreshold(), ["bool_col"]),
++    (StandardScaler(), ["float_col"]),
++    remainder=SimpleImputer(strategy='constant', fill_value=0),
++    verbose_feature_names_out=False,
++).set_output(transform="pandas")
++out4 = ct4.fit_transform(df4)
++print(out4)
++print()
++
++print("Test 5: Check that set_output can be changed back to default")
++ct5 = make_column_transformer(
++    (VarianceThreshold(), make_column_selector(dtype_include=bool)),
++    remainder=VarianceThreshold(),
++    verbose_feature_names_out=False,
++).set_output(transform="pandas")
++# First with pandas output
++out5_pandas = ct5.fit_transform(df1[["a", "b"]])
++print("With pandas output:", type(out5_pandas))
++# Then change back to default
++ct5.set_output(transform="default")
++out5_default = ct5.transform(df1[["a", "b"]])
++print("With default output:", type(out5_default))

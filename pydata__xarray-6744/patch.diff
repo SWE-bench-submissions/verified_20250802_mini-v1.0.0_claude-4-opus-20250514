@@ -1,0 +1,255 @@
+diff --git a/debug_slicing.py b/debug_slicing.py
+new file mode 100644
+index 00000000..9ee609b5
+--- /dev/null
++++ b/debug_slicing.py
+@@ -0,0 +1,18 @@
++import xarray as xr
++import numpy as np
++
++# Create test data with explicit coordinates
++my_data = xr.DataArray(np.arange(1, 10), dims="x", coords={"x": np.arange(9)})
++print("Data:", my_data.values)
++print("Coordinates:", my_data.x.values)
++
++# Test slicing
++print("\nTest slicing:")
++print("slice(1, 4):", my_data.isel(x=slice(1, 4)).values)
++print("slice(-1, 2):", my_data.isel(x=slice(-1, 2)).values)  # This should fail or give unexpected results
++
++# Check what happens with out of bounds
++try:
++    print("slice(10, 13):", my_data.isel(x=slice(10, 13)).values)
++except Exception as e:
++    print("slice(10, 13) error:", e)
+diff --git a/fix_rolling.py b/fix_rolling.py
+new file mode 100644
+index 00000000..e4ec7dc8
+--- /dev/null
++++ b/fix_rolling.py
+@@ -0,0 +1,58 @@
++# Read the current implementation
++with open('./xarray/core/rolling.py', 'r') as f:
++    lines = f.readlines()
++
++# Find the __iter__ method and replace it
++new_iter_method = '''    def __iter__(self) -> Iterator[tuple[RollingKey, DataArray]]:
++        if self.ndim > 1:
++            raise ValueError("__iter__ is only supported for 1d-rolling")
++        
++        window_size = int(self.window[0])
++        
++        for i, label in enumerate(self.window_labels):
++            if self.center[0]:
++                # For centered windows, calculate the offset
++                offset = window_size // 2
++                start = i - offset
++                stop = i + window_size - offset
++            else:
++                # For non-centered windows (original behavior)
++                start = i - window_size + 1
++                stop = i + 1
++            
++            # Ensure start is not negative
++            start = max(0, start)
++            
++            # Get the window
++            window = self.obj.isel({self.dim[0]: slice(start, stop)})
++            
++            # Apply min_periods check
++            counts = window.count(dim=self.dim[0])
++            window = window.where(counts >= self.min_periods)
++            
++            yield (label, window)
++'''
++
++# Find where __iter__ starts
++start_idx = None
++for i, line in enumerate(lines):
++    if 'def __iter__(self) -> Iterator[tuple[RollingKey, DataArray]]:' in line:
++        start_idx = i
++        break
++
++# Find where the next method starts (to know where __iter__ ends)
++end_idx = None
++for i in range(start_idx + 1, len(lines)):
++    if lines[i].strip() and not lines[i].startswith(' ') or (lines[i].startswith('    def ') and i > start_idx):
++        end_idx = i
++        break
++
++# Replace the method
++if start_idx is not None and end_idx is not None:
++    lines[start_idx:end_idx] = [new_iter_method + '\n']
++    
++    with open('./xarray/core/rolling.py', 'w') as f:
++        f.writelines(lines)
++    print("Successfully updated __iter__ method")
++else:
++    print("Failed to find method boundaries")
+diff --git a/test_center_false.py b/test_center_false.py
+new file mode 100644
+index 00000000..217289dd
+--- /dev/null
++++ b/test_center_false.py
+@@ -0,0 +1,15 @@
++import xarray as xr
++import numpy as np
++
++# Test that center=False still works correctly
++my_data = xr.DataArray(np.arange(1, 10), dims="x")
++
++# Test with center=False
++rolling = my_data.rolling(x=3, center=False)
++auto_result = rolling.mean().values
++manual_result = [window.mean().values.item() for label, window in rolling]
++
++print("Data:", my_data.values)
++print("Auto result (center=False):  ", auto_result)
++print("Manual result (center=False):", manual_result)
++print("Results match:", np.allclose(auto_result, manual_result, equal_nan=True))
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 00000000..3051dc1d
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,46 @@
++import xarray as xr
++import numpy as np
++
++def test_rolling_center(data_size, window_size):
++    print(f"\n=== Testing data_size={data_size}, window_size={window_size} ===")
++    
++    # Create test data
++    my_data = xr.DataArray(np.arange(1, data_size + 1), dims="x")
++    
++    # Test with center=True
++    rolling = my_data.rolling(x=window_size, center=True)
++    
++    # Compare automatic and manual
++    auto_result = rolling.mean().values
++    manual_result = [window.mean().values.item() for label, window in rolling]
++    
++    print(f"Data: {my_data.values}")
++    print(f"Auto result:   {auto_result}")
++    print(f"Manual result: {manual_result}")
++    
++    # Check if they match
++    match = np.allclose(auto_result, manual_result, equal_nan=True)
++    print(f"Results match: {match}")
++    
++    return match
++
++# Test various cases
++all_pass = True
++
++# Original test case
++all_pass &= test_rolling_center(9, 3)
++
++# Even window size
++all_pass &= test_rolling_center(10, 4)
++
++# Odd window size
++all_pass &= test_rolling_center(10, 5)
++
++# Small data
++all_pass &= test_rolling_center(5, 3)
++
++# Window size = data size
++all_pass &= test_rolling_center(5, 5)
++
++print(f"\n{'='*50}")
++print(f"All tests passed: {all_pass}")
+diff --git a/test_rolling_center.py b/test_rolling_center.py
+new file mode 100644
+index 00000000..6fb5185b
+--- /dev/null
++++ b/test_rolling_center.py
+@@ -0,0 +1,20 @@
++import xarray as xr
++import numpy as np
++
++# Create test data
++my_data = xr.DataArray(np.arange(1, 10), dims="x")
++print("Original data:", my_data.values)
++
++# Option 1: take a center-justified rolling average
++result1 = my_data.rolling(x=3, center=True).mean().values
++print("\nOption 1 (automatic .mean() with center=True):", result1)
++
++# Option 2: try to manually iterate, but the result is not centered
++my_data_rolling = my_data.rolling(x=3, center=True)
++result2 = [window.mean().values.item() for label, window in my_data_rolling]
++print("\nOption 2 (manual iteration with center=True):", result2)
++
++# Let's also check what windows are being generated
++print("\nWindows from manual iteration:")
++for i, (label, window) in enumerate(my_data_rolling):
++    print(f"  Window {i}: label={label.item()}, values={window.values}")
+diff --git a/test_rolling_detailed.py b/test_rolling_detailed.py
+new file mode 100644
+index 00000000..b0ce965a
+--- /dev/null
++++ b/test_rolling_detailed.py
+@@ -0,0 +1,21 @@
++import xarray as xr
++import numpy as np
++
++# Create test data
++my_data = xr.DataArray(np.arange(1, 10), dims="x")
++
++# Test with center=False first
++print("=== CENTER=FALSE ===")
++rolling_false = my_data.rolling(x=3, center=False)
++print("Automatic mean:", rolling_false.mean().values)
++print("\nManual iteration windows:")
++for i, (label, window) in enumerate(rolling_false):
++    print(f"  Position {i}: window indices = {window.x.values}, values = {window.values}")
++
++# Test with center=True
++print("\n=== CENTER=TRUE ===")
++rolling_true = my_data.rolling(x=3, center=True)
++print("Automatic mean:", rolling_true.mean().values)
++print("\nManual iteration windows:")
++for i, (label, window) in enumerate(rolling_true):
++    print(f"  Position {i}: window indices = {window.x.values}, values = {window.values}")
+diff --git a/xarray/core/rolling.py b/xarray/core/rolling.py
+index aef290f6..6e01e984 100644
+--- a/xarray/core/rolling.py
++++ b/xarray/core/rolling.py
+@@ -270,15 +270,30 @@ class DataArrayRolling(Rolling["DataArray"]):
+     def __iter__(self) -> Iterator[tuple[RollingKey, DataArray]]:
+         if self.ndim > 1:
+             raise ValueError("__iter__ is only supported for 1d-rolling")
+-        stops = np.arange(1, len(self.window_labels) + 1)
+-        starts = stops - int(self.window[0])
+-        starts[: int(self.window[0])] = 0
+-        for (label, start, stop) in zip(self.window_labels, starts, stops):
++        
++        window_size = int(self.window[0])
++        
++        for i, label in enumerate(self.window_labels):
++            if self.center[0]:
++                # For centered windows, calculate the offset
++                offset = window_size // 2
++                start = i - offset
++                stop = i + window_size - offset
++            else:
++                # For non-centered windows (original behavior)
++                start = i - window_size + 1
++                stop = i + 1
++            
++            # Ensure start is not negative
++            start = max(0, start)
++            
++            # Get the window
+             window = self.obj.isel({self.dim[0]: slice(start, stop)})
+-
++            
++            # Apply min_periods check
+             counts = window.count(dim=self.dim[0])
+             window = window.where(counts >= self.min_periods)
+-
++            
+             yield (label, window)
+ 
+     def construct(

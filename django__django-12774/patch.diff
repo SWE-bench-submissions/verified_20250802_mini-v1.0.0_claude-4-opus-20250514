@@ -1,0 +1,284 @@
+diff --git a/django/db/models/query.py b/django/db/models/query.py
+index d9c9b0db04..ce6e19c881 100644
+--- a/django/db/models/query.py
++++ b/django/db/models/query.py
+@@ -689,8 +689,17 @@ class QuerySet:
+         """
+         assert not self.query.is_sliced, \
+             "Cannot use 'limit' or 'offset' with in_bulk"
+-        if field_name != 'pk' and not self.model._meta.get_field(field_name).unique:
+-            raise ValueError("in_bulk()'s field_name must be a unique field but %r isn't." % field_name)
++        if field_name != 'pk':
++            field = self.model._meta.get_field(field_name)
++            if not field.unique:
++                # Check if field is part of a single-field UniqueConstraint
++                is_unique_by_constraint = False
++                for constraint in self.model._meta.total_unique_constraints:
++                    if constraint.fields == (field_name,):
++                        is_unique_by_constraint = True
++                        break
++                if not is_unique_by_constraint:
++                    raise ValueError("in_bulk()'s field_name must be a unique field but %r isn't." % field_name)
+         if id_list is not None:
+             if not id_list:
+                 return {}
+diff --git a/fix_in_bulk.py b/fix_in_bulk.py
+new file mode 100644
+index 0000000000..351689f672
+--- /dev/null
++++ b/fix_in_bulk.py
+@@ -0,0 +1,30 @@
++import re
++
++# Read the file
++with open('./django/db/models/query.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the validation logic
++old_code = """        if field_name != 'pk' and not self.model._meta.get_field(field_name).unique:
++            raise ValueError("in_bulk()'s field_name must be a unique field but %r isn't." % field_name)"""
++
++new_code = """        if field_name != 'pk':
++            field = self.model._meta.get_field(field_name)
++            if not field.unique:
++                # Check if field is part of a single-field UniqueConstraint
++                is_unique_by_constraint = False
++                for constraint in self.model._meta.total_unique_constraints:
++                    if constraint.fields == (field_name,):
++                        is_unique_by_constraint = True
++                        break
++                if not is_unique_by_constraint:
++                    raise ValueError("in_bulk()'s field_name must be a unique field but %r isn't." % field_name)"""
++
++# Replace the code
++content = content.replace(old_code, new_code)
++
++# Write back
++with open('./django/db/models/query.py', 'w') as f:
++    f.write(content)
++
++print("File updated successfully")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..b4296ebafd
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,46 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++# Define the model
++class Article(models.Model):
++    slug = models.CharField(max_length=255)
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            models.UniqueConstraint(fields=["slug"], name="%(app_label)s_%(class)s_slug_unq")
++        ]
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Article)
++
++# Test the issue
++try:
++    result = Article.objects.in_bulk(field_name="slug")
++    print("SUCCESS: in_bulk() worked with UniqueConstraint field")
++except ValueError as e:
++    print(f"ERROR: {e}")
++    print("This confirms the issue exists")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..bd5331d06a
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,99 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++# Define test models
++class TestModel1(models.Model):
++    # Field with unique=True
++    unique_field = models.CharField(max_length=255, unique=True)
++    # Field with single-field UniqueConstraint
++    slug = models.CharField(max_length=255)
++    # Fields for multi-field constraint
++    field1 = models.CharField(max_length=255)
++    field2 = models.CharField(max_length=255)
++    # Field with conditional constraint
++    conditional_field = models.CharField(max_length=255)
++    # Regular field
++    regular_field = models.CharField(max_length=255)
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            models.UniqueConstraint(fields=["slug"], name="slug_unique"),
++            models.UniqueConstraint(fields=["field1", "field2"], name="multi_unique"),
++            models.UniqueConstraint(
++                fields=["conditional_field"], 
++                condition=models.Q(field1="test"),
++                name="conditional_unique"
++            ),
++        ]
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel1)
++
++print("Testing various scenarios:")
++print("-" * 50)
++
++# Test 1: unique=True field (should work)
++try:
++    TestModel1.objects.in_bulk(field_name="unique_field")
++    print("[PASS] Test 1: unique=True field works")
++except ValueError as e:
++    print(f"[FAIL] Test 1: {e}")
++
++# Test 2: Single-field UniqueConstraint (should work with our fix)
++try:
++    TestModel1.objects.in_bulk(field_name="slug")
++    print("[PASS] Test 2: Single-field UniqueConstraint works")
++except ValueError as e:
++    print(f"[FAIL] Test 2: {e}")
++
++# Test 3: Field from multi-field constraint (should fail)
++try:
++    TestModel1.objects.in_bulk(field_name="field1")
++    print("[FAIL] Test 3: Multi-field constraint field should not work")
++except ValueError as e:
++    print(f"[PASS] Test 3: Multi-field constraint correctly rejected - {e}")
++
++# Test 4: Field with conditional constraint (should fail)
++try:
++    TestModel1.objects.in_bulk(field_name="conditional_field")
++    print("[FAIL] Test 4: Conditional constraint field should not work")
++except ValueError as e:
++    print(f"[PASS] Test 4: Conditional constraint correctly rejected - {e}")
++
++# Test 5: Regular field (should fail)
++try:
++    TestModel1.objects.in_bulk(field_name="regular_field")
++    print("[FAIL] Test 5: Regular field should not work")
++except ValueError as e:
++    print(f"[PASS] Test 5: Regular field correctly rejected - {e}")
++
++# Test 6: pk field (should always work)
++try:
++    TestModel1.objects.in_bulk(field_name="pk")
++    print("[PASS] Test 6: pk field works")
++except ValueError as e:
++    print(f"[FAIL] Test 6: {e}")
+diff --git a/test_with_data.py b/test_with_data.py
+new file mode 100644
+index 0000000000..4f82910424
+--- /dev/null
++++ b/test_with_data.py
+@@ -0,0 +1,61 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++# Define the model
++class Article(models.Model):
++    slug = models.CharField(max_length=255)
++    title = models.CharField(max_length=255)
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            models.UniqueConstraint(fields=["slug"], name="unique_slug")
++        ]
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Article)
++
++# Create some test data
++Article.objects.create(slug="first-article", title="First Article")
++Article.objects.create(slug="second-article", title="Second Article")
++Article.objects.create(slug="third-article", title="Third Article")
++
++print("Testing in_bulk with actual data:")
++print("-" * 50)
++
++# Test 1: Get all articles by slug
++result = Article.objects.in_bulk(field_name="slug")
++print(f"All articles by slug: {list(result.keys())}")
++
++# Test 2: Get specific articles by slug
++result = Article.objects.in_bulk(["first-article", "third-article"], field_name="slug")
++print(f"Specific articles: {list(result.keys())}")
++
++# Test 3: Verify the objects are correctly mapped
++for slug, article in result.items():
++    print(f"  {slug} -> {article.title}")
++
++print("\nAll tests completed successfully!")

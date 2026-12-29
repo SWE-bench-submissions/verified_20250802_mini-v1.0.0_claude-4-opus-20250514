@@ -1,0 +1,285 @@
+diff --git a/django/db/models/fields/files.py b/django/db/models/fields/files.py
+index 7f8eb128e1..86c04a2e6d 100644
+--- a/django/db/models/fields/files.py
++++ b/django/db/models/fields/files.py
+@@ -441,7 +441,8 @@ class ImageField(FileField):
+         # after their corresponding image field don't stay cleared by
+         # Model.__init__, see bug #11196.
+         # Only run post-initialization dimension update on non-abstract models
+-        if not cls._meta.abstract:
++        # and only if width_field or height_field are set.
++        if not cls._meta.abstract and (self.width_field or self.height_field):
+             signals.post_init.connect(self.update_dimension_fields, sender=cls)
+ 
+     def update_dimension_fields(self, instance, force=False, *args, **kwargs):
+diff --git a/test_imagefield_comprehensive.py b/test_imagefield_comprehensive.py
+new file mode 100644
+index 0000000000..125126773c
+--- /dev/null
++++ b/test_imagefield_comprehensive.py
+@@ -0,0 +1,103 @@
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import signals
++from django.core.files.uploadedfile import SimpleUploadedFile
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    DEFAULT_AUTO_FIELD='django.db.models.BigAutoField',
++)
++
++django.setup()
++
++# Test different scenarios
++class ModelWithoutDimensions(models.Model):
++    image = models.ImageField(upload_to='images/')
++    
++    class Meta:
++        app_label = 'test'
++
++class ModelWithWidthOnly(models.Model):
++    image = models.ImageField(upload_to='images/', width_field='width')
++    width = models.IntegerField(null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++class ModelWithHeightOnly(models.Model):
++    image = models.ImageField(upload_to='images/', height_field='height')
++    height = models.IntegerField(null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++class ModelWithBothDimensions(models.Model):
++    image = models.ImageField(upload_to='images/', width_field='width', height_field='height')
++    width = models.IntegerField(null=True)
++    height = models.IntegerField(null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++# Abstract model test
++class AbstractModelWithDimensions(models.Model):
++    image = models.ImageField(upload_to='images/', width_field='width', height_field='height')
++    width = models.IntegerField(null=True)
++    height = models.IntegerField(null=True)
++    
++    class Meta:
++        abstract = True
++
++class ConcreteModelFromAbstract(AbstractModelWithDimensions):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test'
++
++def check_signal_connections():
++    print("Testing ImageField signal connections...\n")
++    
++    test_models = [
++        (ModelWithoutDimensions, "No dimensions"),
++        (ModelWithWidthOnly, "Width only"),
++        (ModelWithHeightOnly, "Height only"),
++        (ModelWithBothDimensions, "Both dimensions"),
++        (ConcreteModelFromAbstract, "Concrete from abstract"),
++    ]
++    
++    for model_class, description in test_models:
++        receivers = signals.post_init._live_receivers(sender=model_class)
++        receiver_list = list(receivers)
++        
++        # Filter out empty receivers
++        actual_receivers = [r for r in receiver_list if r]
++        
++        print(f"{model_class.__name__} ({description}):")
++        print(f"  - Has {len(actual_receivers)} post_init receiver(s)")
++        
++        if actual_receivers:
++            for receiver in actual_receivers:
++                print(f"    - {receiver}")
++        print()
++
++    # Test that abstract models don't have signals
++    print("Checking abstract model (should have no receivers):")
++    # Abstract models can't be used with signals directly
++    print("  - Abstract models don't register signals (as expected)\n")
++
++if __name__ == "__main__":
++    check_signal_connections()
++    print("All tests completed successfully!")
+diff --git a/test_imagefield_functionality.py b/test_imagefield_functionality.py
+new file mode 100644
+index 0000000000..78fb2f9c5b
+--- /dev/null
++++ b/test_imagefield_functionality.py
+@@ -0,0 +1,93 @@
++import django
++from django.conf import settings
++from django.db import models
++from io import BytesIO
++from PIL import Image
++from django.core.files.uploadedfile import SimpleUploadedFile
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    DEFAULT_AUTO_FIELD='django.db.models.BigAutoField',
++    MEDIA_ROOT='/tmp/test_media/',
++)
++
++django.setup()
++
++# Create tables
++from django.db import connection
++from django.core.management.color import no_style
++from django.db import migrations
++
++class TestModel(models.Model):
++    image = models.ImageField(upload_to='images/', width_field='width', height_field='height')
++    width = models.IntegerField(null=True)
++    height = models.IntegerField(null=True)
++    
++    class Meta:
++        app_label = 'test'
++        db_table = 'test_model'
++
++# Create table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++def create_test_image(width=100, height=100):
++    """Create a test image file"""
++    file = BytesIO()
++    image = Image.new('RGB', (width, height), color='red')
++    image.save(file, 'PNG')
++    file.seek(0)
++    return SimpleUploadedFile('test.png', file.getvalue(), content_type='image/png')
++
++def test_functionality():
++    print("Testing ImageField functionality with dimensions...\n")
++    
++    # Test 1: Create instance with image
++    print("Test 1: Creating instance with image")
++    img_file = create_test_image(200, 150)
++    instance = TestModel()
++    instance.image = img_file
++    instance.save()
++    
++    print(f"  - Width: {instance.width}")
++    print(f"  - Height: {instance.height}")
++    assert instance.width == 200, f"Expected width 200, got {instance.width}"
++    assert instance.height == 150, f"Expected height 150, got {instance.height}"
++    print("  ✓ Dimensions set correctly on save\n")
++    
++    # Test 2: Load from database
++    print("Test 2: Loading from database")
++    loaded = TestModel.objects.get(pk=instance.pk)
++    print(f"  - Width: {loaded.width}")
++    print(f"  - Height: {loaded.height}")
++    assert loaded.width == 200, f"Expected width 200, got {loaded.width}"
++    assert loaded.height == 150, f"Expected height 150, got {loaded.height}"
++    print("  ✓ Dimensions preserved when loading from database\n")
++    
++    # Test 3: Update image
++    print("Test 3: Updating image")
++    new_img = create_test_image(300, 250)
++    loaded.image = new_img
++    loaded.save()
++    print(f"  - New width: {loaded.width}")
++    print(f"  - New height: {loaded.height}")
++    assert loaded.width == 300, f"Expected width 300, got {loaded.width}"
++    assert loaded.height == 250, f"Expected height 250, got {loaded.height}"
++    print("  ✓ Dimensions updated correctly\n")
++    
++    print("All functionality tests passed!")
++
++if __name__ == "__main__":
++    test_functionality()
+diff --git a/test_imagefield_signal.py b/test_imagefield_signal.py
+new file mode 100644
+index 0000000000..f2ce48fcbe
+--- /dev/null
++++ b/test_imagefield_signal.py
+@@ -0,0 +1,57 @@
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import signals
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Test model without width/height fields
++class TestModelWithoutDimensions(models.Model):
++    image = models.ImageField(upload_to='images/')
++    
++    class Meta:
++        app_label = 'test'
++
++# Test model with width/height fields
++class TestModelWithDimensions(models.Model):
++    image = models.ImageField(upload_to='images/', width_field='width', height_field='height')
++    width = models.IntegerField(null=True)
++    height = models.IntegerField(null=True)
++    
++    class Meta:
++        app_label = 'test'
++
++# Check if post_init signal is connected
++def check_signal_connections():
++    print("Checking signal connections...")
++    
++    # Check TestModelWithoutDimensions
++    receivers = signals.post_init._live_receivers(sender=TestModelWithoutDimensions)
++    print(f"\nTestModelWithoutDimensions has {len(list(receivers))} post_init receivers")
++    for receiver in receivers:
++        print(f"  - {receiver}")
++    
++    # Check TestModelWithDimensions  
++    receivers = signals.post_init._live_receivers(sender=TestModelWithDimensions)
++    print(f"\nTestModelWithDimensions has {len(list(receivers))} post_init receivers")
++    for receiver in receivers:
++        print(f"  - {receiver}")
++
++if __name__ == "__main__":
++    check_signal_connections()

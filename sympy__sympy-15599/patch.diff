@@ -1,0 +1,377 @@
+diff --git a/analyze_pr.py b/analyze_pr.py
+new file mode 100644
+index 0000000000..a0ffb9e1bc
+--- /dev/null
++++ b/analyze_pr.py
+@@ -0,0 +1,16 @@
++# Let's understand what the PR is trying to do
++# The key is the "changed" variable
++
++# For Mod(3*i, 2):
++# non_mod_l = [3, i]
++# After applying cls(x, q): [Mod(3, 2), Mod(i, 2)] = [1, Mod(i, 2)]
++# This is different from original [3, i], so changed = True
++
++# For Mod(x*y, 2):
++# non_mod_l = [x, y]  
++# After applying cls(x, q): [Mod(x, 2), Mod(y, 2)]
++# This is different from original [x, y], so changed = True
++# But this would lead to infinite recursion...
++
++# The issue is that we need to check if the transformation actually simplifies
++# We should only proceed if at least one of the Mod applications reduces to a number
+diff --git a/apply_mod_fix.py b/apply_mod_fix.py
+new file mode 100644
+index 0000000000..587e09a348
+--- /dev/null
++++ b/apply_mod_fix.py
+@@ -0,0 +1,31 @@
++import re
++
++# Read the file
++with open('./sympy/core/mod.py', 'r') as f:
++    content = f.read()
++
++# Find the section we need to modify
++pattern = r'(if mod_l and all\(inner\.args\[1\] == q for inner in mod_l\):\s*\n\s*# finding distributive term\s*\n\s*non_mod_l = \[cls\(x, q\) for x in non_mod_l\])'
++
++replacement = '''# Check if applying Mod to non-mod terms produces numeric simplification
++            temp_non_mod_l = []
++            has_numeric_simplification = False
++            for x in non_mod_l:
++                mod_x = cls(x, q)
++                temp_non_mod_l.append(mod_x)
++                # Check if this became a number (like Mod(3, 2) -> 1)
++                if mod_x.is_Number and not x.is_Number:
++                    has_numeric_simplification = True
++            
++            if has_numeric_simplification or (mod_l and all(inner.args[1] == q for inner in mod_l)):
++                # finding distributive term
++                non_mod_l = temp_non_mod_l'''
++
++# Apply the fix
++content = re.sub(pattern, replacement, content, flags=re.MULTILINE)
++
++# Write back
++with open('./sympy/core/mod.py', 'w') as f:
++    f.write(content)
++
++print("Fix applied!")
+diff --git a/better_fix.py b/better_fix.py
+new file mode 100644
+index 0000000000..1a72a7c2ce
+--- /dev/null
++++ b/better_fix.py
+@@ -0,0 +1,23 @@
++import re
++
++with open('./sympy/core/mod.py', 'r') as f:
++    content = f.read()
++
++# Find the section to replace
++old_section = '''            if mod_l and all(inner.args[1] == q for inner in mod_l):
++                # finding distributive term
++                non_mod_l = [cls(x, q) for x in non_mod_l]'''
++
++new_section = '''            # Check if we have numeric factors that can be simplified
++            has_numeric = any(x.is_Number for x in non_mod_l)
++            
++            if has_numeric or (mod_l and all(inner.args[1] == q for inner in mod_l)):
++                # finding distributive term
++                non_mod_l = [cls(x, q) for x in non_mod_l]'''
++
++content = content.replace(old_section, new_section)
++
++with open('./sympy/core/mod.py', 'w') as f:
++    f.write(content)
++
++print("Fix applied!")
+diff --git a/debug_is_number.py b/debug_is_number.py
+new file mode 100644
+index 0000000000..7896f73580
+--- /dev/null
++++ b/debug_is_number.py
+@@ -0,0 +1,16 @@
++from sympy import Symbol, Mod, Integer
++
++# Test is_Number attribute
++i = Symbol('i', integer=True)
++three = Integer(3)
++mod_result = Mod(3, 2)
++
++print(f"3 is_Number: {hasattr(three, 'is_Number') and three.is_Number}")
++print(f"Mod(3, 2) = {mod_result}")
++print(f"Mod(3, 2) is_Number: {hasattr(mod_result, 'is_Number') and mod_result.is_Number}")
++print(f"type(Mod(3, 2)): {type(mod_result)}")
++
++# Check if it's an Integer
++from sympy import Integer
++print(f"Is Integer? {isinstance(mod_result, Integer)}")
++print(f"Is it 1? {mod_result == 1}")
+diff --git a/debug_mod.py b/debug_mod.py
+new file mode 100644
+index 0000000000..83f73628dd
+--- /dev/null
++++ b/debug_mod.py
+@@ -0,0 +1,24 @@
++from sympy import Symbol, Mod
++from sympy.core.mul import Mul
++
++# Create symbols
++i = Symbol('i', integer=True)
++
++# Let's trace what happens with Mod(3*i, 2)
++expr = 3*i
++print(f"Expression: {expr}")
++print(f"Type: {type(expr)}")
++print(f"Is Mul? {isinstance(expr, Mul)}")
++print(f"Args: {expr.args}")
++
++# When we separate into mod and non-mod
++non_mod_l = []
++mod_l = []
++for arg in expr.args:
++    if isinstance(arg, Mod):
++        mod_l.append(arg)
++    else:
++        non_mod_l.append(arg)
++        
++print(f"\nnon_mod_l: {non_mod_l}")
++print(f"mod_l: {mod_l}")
+diff --git a/debug_mod_logic.py b/debug_mod_logic.py
+new file mode 100644
+index 0000000000..03ecd4b542
+--- /dev/null
++++ b/debug_mod_logic.py
+@@ -0,0 +1,27 @@
++from sympy import Symbol, Mod
++from sympy.core.mod import Mod as ModClass
++
++# Simulate the logic
++i = Symbol('i', integer=True)
++p = 3 * i  # This is what we're taking Mod of
++q = 2
++
++# Get the args of the multiplication
++non_mod_l = list(p.args)  # [3, i]
++print(f"non_mod_l: {non_mod_l}")
++
++# Apply Mod to each
++temp_non_mod_l = []
++has_numeric_simplification = False
++for x in non_mod_l:
++    mod_x = Mod(x, q)
++    temp_non_mod_l.append(mod_x)
++    print(f"Mod({x}, {q}) = {mod_x}")
++    print(f"  x.is_Number: {x.is_Number}")
++    print(f"  mod_x.is_Number: {mod_x.is_Number}")
++    if mod_x.is_Number and not x.is_Number:
++        has_numeric_simplification = True
++        print(f"  -> Numeric simplification detected!")
++
++print(f"\nhas_numeric_simplification: {has_numeric_simplification}")
++print(f"temp_non_mod_l: {temp_non_mod_l}")
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..cbcf06e275
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,21 @@
++from sympy import Symbol, Mod, sympify
++
++# Test cases from the PR
++i = Symbol('i', integer=True)
++k = Symbol('k', integer=True)
++x = Symbol('x', integer=True)
++y = Symbol('y', integer=True)
++
++print("PR test cases:")
++print(f"Mod(3*i, 2) = {Mod(3*i, 2)} (expected: Mod(i, 2))")
++print(f"Mod(4*i, 4) = {Mod(4*i, 4)} (expected: 0)")
++print(f"sympify('3*k%2') = {sympify('3*k%2')} (expected: Mod(k, 2))")
++
++print("\nAdditional tests:")
++print(f"Mod(5*i, 3) = {Mod(5*i, 3)}")
++print(f"Mod(6*i, 4) = {Mod(6*i, 4)}")
++print(f"Mod(3*x*y, 2) = {Mod(3*x*y, 2)}")
++print(f"Mod(x*y, 2) = {Mod(x*y, 2)} (no numeric factor, should stay as is)")
++
++# Test with existing Mod terms
++print(f"\nMod(3*Mod(i, 5), 2) = {Mod(3*Mod(i, 5), 2)}")
+diff --git a/mod_fix.patch b/mod_fix.patch
+new file mode 100644
+index 0000000000..b7c620e198
+--- /dev/null
++++ b/mod_fix.patch
+@@ -0,0 +1,16 @@
++--- a/sympy/core/mod.py
+++++ b/sympy/core/mod.py
++@@ -123,9 +123,11 @@ def doit(p, q):
++             for arg in p.args:
++                 both_l[isinstance(arg, cls)].append(arg)
++ 
++-            if mod_l and all(inner.args[1] == q for inner in mod_l):
+++            was = non_mod_l[:]
+++            non_mod_l = [cls(x, q) for x in non_mod_l]
+++            changed = was != non_mod_l
+++            if changed or mod_l and all(inner.args[1] == q for inner in mod_l):
++                 # finding distributive term
++-                non_mod_l = [cls(x, q) for x in non_mod_l]
++                 mod = []
++                 non_mod = []
++                 for j in non_mod_l:
+diff --git a/mod_fix_v2.py b/mod_fix_v2.py
+new file mode 100644
+index 0000000000..7232d37b5f
+--- /dev/null
++++ b/mod_fix_v2.py
+@@ -0,0 +1,8 @@
++# Here's what we need to change in the mod.py file
++# Starting at line 126, we need to:
++# 1. Try applying Mod to each non-mod term
++# 2. Check if any of them actually simplified (became a number or simpler expression)
++# 3. Only proceed if there was actual simplification
++
++# The key insight is that Mod(3, 2) = 1 is a simplification
++# But Mod(x, 2) where x is a symbol is not a simplification
+diff --git a/sympy/core/mod.py b/sympy/core/mod.py
+index eae25630cc..73de768c7a 100644
+--- a/sympy/core/mod.py
++++ b/sympy/core/mod.py
+@@ -123,7 +123,10 @@ def doit(p, q):
+             for arg in p.args:
+                 both_l[isinstance(arg, cls)].append(arg)
+ 
+-            if mod_l and all(inner.args[1] == q for inner in mod_l):
++            # Check if we have numeric factors that can be simplified
++            has_numeric = any(x.is_Number for x in non_mod_l)
++            
++            if has_numeric or (mod_l and all(inner.args[1] == q for inner in mod_l)):
+                 # finding distributive term
+                 non_mod_l = [cls(x, q) for x in non_mod_l]
+                 mod = []
+diff --git a/test_comparison.py b/test_comparison.py
+new file mode 100644
+index 0000000000..395285d260
+--- /dev/null
++++ b/test_comparison.py
+@@ -0,0 +1,20 @@
++from sympy import Symbol, Mod
++
++# Let's see what happens with the comparison
++i = Symbol('i', integer=True)
++x = Symbol('x', integer=True)
++
++# Test 1: Single variable with coefficient
++non_mod_l = [3, i]
++was = non_mod_l[:]
++non_mod_l_new = [Mod(3, 2), Mod(i, 2)]
++print(f"Test 1: {was} vs {non_mod_l_new}")
++print(f"Are they equal? {was == non_mod_l_new}")
++print(f"Simplified: {[1, Mod(i, 2)]}")
++
++# Test 2: Multiple variables
++non_mod_l = [x, Symbol('y', integer=True)]
++was = non_mod_l[:]
++non_mod_l_new = [Mod(x, 2), Mod(Symbol('y', integer=True), 2)]
++print(f"\nTest 2: {was} vs {non_mod_l_new}")
++print(f"Are they equal? {was == non_mod_l_new}")
+diff --git a/test_implementation.py b/test_implementation.py
+new file mode 100644
+index 0000000000..ca253dd5c3
+--- /dev/null
++++ b/test_implementation.py
+@@ -0,0 +1,18 @@
++from sympy import Symbol, Mod
++
++# Simulate what happens in the code
++class cls:
++    @staticmethod
++    def __call__(x, q):
++        return Mod(x, q)
++
++i = Symbol('i', integer=True)
++q = 2
++
++# For Mod(3*i, 2)
++non_mod_l = [3, i]
++was = non_mod_l[:]
++non_mod_l = [cls()(x, q) for x in non_mod_l]
++print(f"was: {was}")
++print(f"non_mod_l after: {non_mod_l}")
++print(f"changed: {was != non_mod_l}")
+diff --git a/test_mod_comprehensive.py b/test_mod_comprehensive.py
+new file mode 100644
+index 0000000000..016d2a2daa
+--- /dev/null
++++ b/test_mod_comprehensive.py
+@@ -0,0 +1,29 @@
++from sympy import Symbol, Mod, sympify
++
++# Create an integer symbol
++i = Symbol('i', integer=True)
++k = Symbol('k', integer=True)
++
++print("Testing various Mod simplifications:")
++print("-" * 50)
++
++# Test cases from the PR
++print(f"Mod(3*i, 2) = {Mod(3*i, 2)} (should be Mod(i, 2))")
++print(f"Mod(4*i, 4) = {Mod(4*i, 4)} (should be 0)")
++
++# Test sympify as mentioned in PR
++print(f"\nsympify('3*k%2') = {sympify('3*k%2')} (should be Mod(k, 2))")
++
++# Additional edge cases
++print("\nAdditional test cases:")
++print(f"Mod(7*i, 3) = {Mod(7*i, 3)} (should be Mod(i, 3))")
++print(f"Mod(10*i, 4) = {Mod(10*i, 4)} (should be 2*Mod(i, 4))")
++print(f"Mod(15*i, 6) = {Mod(15*i, 6)} (should be 3*Mod(i, 6))")
++
++# Test with multiple variables
++x = Symbol('x', integer=True)
++y = Symbol('y', integer=True)
++print(f"\nMod(3*x*y, 2) = {Mod(3*x*y, 2)} (should be Mod(x*y, 2))")
++
++# Test with nested Mod
++print(f"\nMod(3*Mod(i, 5), 2) = {Mod(3*Mod(i, 5), 2)}")
+diff --git a/test_mod_issue.py b/test_mod_issue.py
+new file mode 100644
+index 0000000000..83d63d92ed
+--- /dev/null
++++ b/test_mod_issue.py
+@@ -0,0 +1,16 @@
++from sympy import Symbol, Mod
++
++# Create an integer symbol
++i = Symbol('i', integer=True)
++
++# Test the issue
++result = Mod(3*i, 2)
++print(f"Mod(3*i, 2) = {result}")
++print(f"Expected: Mod(i, 2)")
++print(f"Are they equal? {result == Mod(i, 2)}")
++
++# Additional test cases
++print("\nAdditional tests:")
++print(f"Mod(4*i, 2) = {Mod(4*i, 2)}")
++print(f"Mod(5*i, 3) = {Mod(5*i, 3)}")
++print(f"Mod(6*i, 4) = {Mod(6*i, 4)}")
+diff --git a/test_recursion.py b/test_recursion.py
+new file mode 100644
+index 0000000000..b1b158877e
+--- /dev/null
++++ b/test_recursion.py
+@@ -0,0 +1,12 @@
++from sympy import Symbol, Mod
++
++# Test case that might cause recursion
++x = Symbol('x', integer=True)
++y = Symbol('y', integer=True)
++
++try:
++    result = Mod(3*x*y, 2)
++    print(f"Mod(3*x*y, 2) = {result}")
++    print("No recursion error!")
++except RecursionError:
++    print("RecursionError occurred!")

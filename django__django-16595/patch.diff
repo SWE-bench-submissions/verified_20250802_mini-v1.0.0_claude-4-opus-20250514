@@ -1,0 +1,271 @@
+diff --git a/alterfield_reduce_fix.py b/alterfield_reduce_fix.py
+new file mode 100644
+index 0000000000..a470711cc4
+--- /dev/null
++++ b/alterfield_reduce_fix.py
+@@ -0,0 +1,57 @@
++# Read the file
++with open('./django/db/migrations/operations/fields.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the reduce method for AlterField
++old_reduce = '''    def reduce(self, operation, app_label):
++        if isinstance(operation, RemoveField) and self.is_same_field_operation(
++            operation
++        ):
++            return [operation]
++        elif (
++            isinstance(operation, RenameField)
++            and self.is_same_field_operation(operation)
++            and self.field.db_column is None
++        ):
++            return [
++                operation,
++                AlterField(
++                    model_name=self.model_name,
++                    name=operation.new_name,
++                    field=self.field,
++                ),
++            ]
++        return super().reduce(operation, app_label)'''
++
++new_reduce = '''    def reduce(self, operation, app_label):
++        if isinstance(operation, RemoveField) and self.is_same_field_operation(
++            operation
++        ):
++            return [operation]
++        elif isinstance(operation, AlterField) and self.is_same_field_operation(
++            operation
++        ):
++            return [operation]
++        elif (
++            isinstance(operation, RenameField)
++            and self.is_same_field_operation(operation)
++            and self.field.db_column is None
++        ):
++            return [
++                operation,
++                AlterField(
++                    model_name=self.model_name,
++                    name=operation.new_name,
++                    field=self.field,
++                ),
++            ]
++        return super().reduce(operation, app_label)'''
++
++# Replace the content
++content = content.replace(old_reduce, new_reduce)
++
++# Write back
++with open('./django/db/migrations/operations/fields.py', 'w') as f:
++    f.write(content)
++
++print("Fixed AlterField.reduce method")
+diff --git a/django/db/migrations/operations/fields.py b/django/db/migrations/operations/fields.py
+index cd3aab43ad..4f3d4c7fcc 100644
+--- a/django/db/migrations/operations/fields.py
++++ b/django/db/migrations/operations/fields.py
+@@ -251,6 +251,10 @@ class AlterField(FieldOperation):
+             operation
+         ):
+             return [operation]
++        elif isinstance(operation, AlterField) and self.is_same_field_operation(
++            operation
++        ):
++            return [operation]
+         elif (
+             isinstance(operation, RenameField)
+             and self.is_same_field_operation(operation)
+diff --git a/fix_alterfield.py b/fix_alterfield.py
+new file mode 100644
+index 0000000000..9e5022a60f
+--- /dev/null
++++ b/fix_alterfield.py
+@@ -0,0 +1,18 @@
++import re
++
++# Read the file
++with open('./django/db/migrations/operations/fields.py', 'r') as f:
++    content = f.read()
++
++# Find the reduce method and add the AlterField case
++# We'll insert it after the RemoveField case
++pattern = r'(if isinstance\(operation, RemoveField\) and self\.is_same_field_operation\(\s*operation\s*\):\s*return \[operation\])'
++replacement = r'\1\n        elif isinstance(operation, AlterField) and self.is_same_field_operation(\n            operation\n        ):\n            return [operation]'
++
++content = re.sub(pattern, replacement, content, flags=re.DOTALL)
++
++# Write back
++with open('./django/db/migrations/operations/fields.py', 'w') as f:
++    f.write(content)
++
++print("Successfully added AlterField case to reduce method")
+diff --git a/test_alterfield_edge_cases.py b/test_alterfield_edge_cases.py
+new file mode 100644
+index 0000000000..6fd512969f
+--- /dev/null
++++ b/test_alterfield_edge_cases.py
+@@ -0,0 +1,85 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.migrations import operations
++from django.db.migrations.optimizer import MigrationOptimizer
++
++optimizer = MigrationOptimizer()
++
++# Test 1: Multiple AlterFields on same field
++print("Test 1: Multiple AlterFields on same field")
++ops = [
++    operations.AlterField("book", "title", models.CharField(max_length=100)),
++    operations.AlterField("book", "title", models.CharField(max_length=200)),
++    operations.AlterField("book", "title", models.CharField(max_length=300)),
++]
++result = optimizer.optimize(ops, "books")
++print(f"  Original: {len(ops)} operations")
++print(f"  Optimized: {len(result)} operations")
++print(f"  Final max_length: {result[0].field.max_length}")
++print()
++
++# Test 2: AlterFields on different fields (should not be reduced)
++print("Test 2: AlterFields on different fields")
++ops = [
++    operations.AlterField("book", "title", models.CharField(max_length=100)),
++    operations.AlterField("book", "author", models.CharField(max_length=200)),
++    operations.AlterField("book", "title", models.CharField(max_length=300)),
++]
++result = optimizer.optimize(ops, "books")
++print(f"  Original: {len(ops)} operations")
++print(f"  Optimized: {len(result)} operations")
++for i, op in enumerate(result):
++    print(f"  Operation {i+1}: AlterField on '{op.name}' with max_length={op.field.max_length}")
++print()
++
++# Test 3: AlterField followed by RemoveField (should keep RemoveField only)
++print("Test 3: AlterField followed by RemoveField")
++ops = [
++    operations.AlterField("book", "title", models.CharField(max_length=100)),
++    operations.AlterField("book", "title", models.CharField(max_length=200)),
++    operations.RemoveField("book", "title"),
++]
++result = optimizer.optimize(ops, "books")
++print(f"  Original: {len(ops)} operations")
++print(f"  Optimized: {len(result)} operations")
++print(f"  Final operation: {result[0].__class__.__name__}")
++print()
++
++# Test 4: AlterField with RenameField
++print("Test 4: AlterField with RenameField")
++ops = [
++    operations.AlterField("book", "title", models.CharField(max_length=100)),
++    operations.RenameField("book", "title", "name"),
++    operations.AlterField("book", "name", models.CharField(max_length=200)),
++]
++result = optimizer.optimize(ops, "books")
++print(f"  Original: {len(ops)} operations")
++print(f"  Optimized: {len(result)} operations")
++for i, op in enumerate(result):
++    if isinstance(op, operations.RenameField):
++        print(f"  Operation {i+1}: RenameField from '{op.old_name}' to '{op.new_name}'")
++    else:
++        print(f"  Operation {i+1}: {op.__class__.__name__} on '{op.name}' with max_length={op.field.max_length}")
+diff --git a/test_alterfield_reduce.py b/test_alterfield_reduce.py
+new file mode 100644
+index 0000000000..3398f094a9
+--- /dev/null
++++ b/test_alterfield_reduce.py
+@@ -0,0 +1,72 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.migrations import operations
++from django.db.migrations.optimizer import MigrationOptimizer
++
++# Create test operations
++operations_list = [
++    operations.AddField(
++        model_name="book",
++        name="title",
++        field=models.CharField(max_length=256, null=True),
++    ),
++    operations.AlterField(
++        model_name="book",
++        name="title",
++        field=models.CharField(max_length=128, null=True),
++    ),
++    operations.AlterField(
++        model_name="book",
++        name="title",
++        field=models.CharField(max_length=128, null=True, help_text="help"),
++    ),
++    operations.AlterField(
++        model_name="book",
++        name="title",
++        field=models.CharField(max_length=128, null=True, help_text="help", default=None),
++    ),
++]
++
++optimizer = MigrationOptimizer()
++
++# Test 1: With AddField included - should reduce to just AddField with final field definition
++print("Test 1: With AddField included")
++result = optimizer.optimize(operations_list, "books")
++print(f"Original operations: {len(operations_list)}")
++print(f"Optimized operations: {len(result)}")
++for op in result:
++    print(f"  - {op.__class__.__name__}: {op.name if hasattr(op, 'name') else ''}")
++print()
++
++# Test 2: Without AddField - should reduce multiple AlterFields to one
++print("Test 2: Without AddField (AlterFields only)")
++result = optimizer.optimize(operations_list[1:], "books")
++print(f"Original operations: {len(operations_list[1:])}")
++print(f"Optimized operations: {len(result)}")
++for op in result:
++    print(f"  - {op.__class__.__name__}: {op.name if hasattr(op, 'name') else ''}")
++    if isinstance(op, operations.AlterField):
++        print(f"    Field: max_length={op.field.max_length}, help_text={getattr(op.field, 'help_text', None)}, default={getattr(op.field, 'default', 'NOT_PROVIDED')}")

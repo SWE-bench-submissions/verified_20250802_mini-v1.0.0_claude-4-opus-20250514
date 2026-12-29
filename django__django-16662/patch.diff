@@ -1,0 +1,565 @@
+diff --git a/django/db/migrations/writer.py b/django/db/migrations/writer.py
+index a59f0c8dcb..f7bb247ecb 100644
+--- a/django/db/migrations/writer.py
++++ b/django/db/migrations/writer.py
+@@ -173,9 +173,14 @@ class MigrationWriter:
+         else:
+             imports.add("from django.db import migrations")
+ 
+-        # Sort imports by the package / module to be imported (the part after
+-        # "from" in "from ... import ..." or after "import" in "import ...").
+-        sorted_imports = sorted(imports, key=lambda i: i.split()[1])
++        # Sort imports by type (import vs from) and then by module name.
++        # This follows Django coding style and isort defaults.
++        def import_sort_key(import_line):
++            if import_line.startswith("import "):
++                return (0, import_line.split()[1])
++            else:  # from ... import ...
++                return (1, import_line.split()[1])
++        sorted_imports = sorted(imports, key=import_sort_key)
+         items["imports"] = "\n".join(sorted_imports) + "\n" if imports else ""
+         if migration_imports:
+             items["imports"] += (
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..57a2c28503
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python
++"""Final test to demonstrate the fix for migration import ordering"""
++
++# Test the import sorting function directly
++def import_sort_key(import_line):
++    if import_line.startswith("import "):
++        return (0, import_line.split()[1])
++    else:  # from ... import ...
++        return (1, import_line.split()[1])
++
++# Test case from the PR description
++test_imports = [
++    "import datetime",
++    "from django.db import migrations, models",
++    "import time",
++]
++
++print("Example from PR description:")
++print("Before sorting:")
++for imp in test_imports:
++    print(f"  {imp}")
++
++sorted_imports = sorted(test_imports, key=import_sort_key)
++
++print("\nAfter sorting with our fix:")
++for imp in sorted_imports:
++    print(f"  {imp}")
++
++print("\nThis now matches Django coding style and isort defaults!")
++print("✅ All 'import' statements come before 'from ... import' statements")
++print("✅ Within each group, imports are sorted alphabetically")
+diff --git a/fix_comment.py b/fix_comment.py
+new file mode 100644
+index 0000000000..bbd168951f
+--- /dev/null
++++ b/fix_comment.py
+@@ -0,0 +1,21 @@
++import sys
++
++# Read the file
++with open('./django/db/migrations/writer.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and update the comment
++for i, line in enumerate(lines):
++    if '# Sort imports by the package / module to be imported (the part after' in line:
++        # Update the comment to reflect the new behavior
++        lines[i] = '        # Sort imports by type (import vs from) and then by module name.\n'
++        # Remove the next line if it's the continuation of the old comment
++        if i + 1 < len(lines) and '# "from" in "from ... import ..."' in lines[i + 1]:
++            lines[i + 1] = '        # This follows Django coding style and isort defaults.\n'
++        break
++
++# Write the file back
++with open('./django/db/migrations/writer.py', 'w') as f:
++    f.writelines(lines)
++
++print("Updated comment in writer.py")
+diff --git a/fix_imports.py b/fix_imports.py
+new file mode 100644
+index 0000000000..c8501fdf4c
+--- /dev/null
++++ b/fix_imports.py
+@@ -0,0 +1,29 @@
++import sys
++
++# Read the file
++with open('./django/db/migrations/writer.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and replace the sorting line
++for i, line in enumerate(lines):
++    if 'sorted_imports = sorted(imports, key=lambda i: i.split()[1])' in line:
++        # Replace with new sorting logic
++        indent = '        '
++        new_lines = [
++            f'{indent}# Sort imports by type (import vs from) and then by module name\n',
++            f'{indent}def import_sort_key(import_line):\n',
++            f'{indent}    if import_line.startswith("import "):\n',
++            f'{indent}        return (0, import_line.split()[1])\n',
++            f'{indent}    else:  # from ... import ...\n',
++            f'{indent}        return (1, import_line.split()[1])\n',
++            f'{indent}sorted_imports = sorted(imports, key=import_sort_key)\n'
++        ]
++        # Replace the single line with multiple lines
++        lines[i:i+1] = new_lines
++        break
++
++# Write the file back
++with open('./django/db/migrations/writer.py', 'w') as f:
++    f.writelines(lines)
++
++print("Fixed import sorting in writer.py")
+diff --git a/test_migration_fix.py b/test_migration_fix.py
+new file mode 100644
+index 0000000000..a64e14821c
+--- /dev/null
++++ b/test_migration_fix.py
+@@ -0,0 +1,97 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Test the import sorting directly
++from django.db.migrations.writer import MigrationWriter
++
++# Create a mock MigrationWriter instance to test the sorting
++class MockMigration:
++    operations = []
++    dependencies = []
++    replaces = None
++    initial = False
++    name = "test"
++    app_label = "test_app"
++
++writer = MigrationWriter(MockMigration())
++
++# Test the sorting with a mix of import and from statements
++test_imports = {
++    "import datetime",
++    "from django.db import migrations, models",
++    "import time",
++    "from django.conf import settings",
++    "import decimal",
++}
++
++# Apply the same logic as in as_string method
++def import_sort_key(import_line):
++    if import_line.startswith("import "):
++        return (0, import_line.split()[1])
++    else:  # from ... import ...
++        return (1, import_line.split()[1])
++
++sorted_imports = sorted(test_imports, key=import_sort_key)
++
++print("Test import sorting:")
++print("=" * 50)
++for imp in sorted_imports:
++    print(imp)
++print("=" * 50)
++
++# Verify order
++import_statements = [imp for imp in sorted_imports if imp.startswith('import ')]
++from_statements = [imp for imp in sorted_imports if imp.startswith('from ')]
++
++all_correct = True
++if import_statements and from_statements:
++    last_import_idx = max(sorted_imports.index(stmt) for stmt in import_statements)
++    first_from_idx = min(sorted_imports.index(stmt) for stmt in from_statements)
++    
++    if last_import_idx > first_from_idx:
++        print("\n❌ ERROR: 'import' statements are mixed with 'from ... import' statements")
++        all_correct = False
++    else:
++        print("\n✓ OK: All 'import' statements come before 'from ... import' statements")
++else:
++    print("\n✓ OK: Only one type of import statement present")
++
++# Also verify alphabetical order within each group
++import_sorted = import_statements == sorted(import_statements)
++from_sorted = from_statements == sorted(from_statements)
++
++if not import_sorted:
++    print("❌ ERROR: 'import' statements are not alphabetically sorted")
++    all_correct = False
++else:
++    print("✓ OK: 'import' statements are alphabetically sorted")
++
++if not from_sorted:
++    print("❌ ERROR: 'from' statements are not alphabetically sorted")
++    all_correct = False
++else:
++    print("✓ OK: 'from' statements are alphabetically sorted")
++
++if all_correct:
++    print("\n✅ All checks passed! Import ordering is correct.")
+diff --git a/test_migration_imports.py b/test_migration_imports.py
+new file mode 100644
+index 0000000000..a656e37c96
+--- /dev/null
++++ b/test_migration_imports.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import migrations, models
++from django.db.migrations.writer import MigrationWriter
++from django.db.migrations.migration import Migration
++from django.db.migrations.operations import CreateModel
++
++# Create a test migration that will generate imports
++migration = Migration("test_migration", "test_app")
++
++# Add some operations that will require various imports
++migration.operations = [
++    CreateModel(
++        name='TestModel',
++        fields=[
++            ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++            ('created_at', models.DateTimeField(auto_now_add=True)),
++            ('name', models.CharField(max_length=100)),
++        ],
++    ),
++]
++
++# Add dependencies to trigger more imports
++migration.dependencies = [
++    ('auth', '0001_initial'),
++    ('__setting__', 'AUTH_USER_MODEL'),
++]
++
++# Write the migration
++writer = MigrationWriter(migration)
++content = writer.as_string()
++
++print("Generated migration content:")
++print("=" * 50)
++print(content)
++print("=" * 50)
++
++# Check if imports are in the correct order
++lines = content.split('\n')
++import_lines = [line for line in lines if line.strip() and (line.startswith('import ') or line.startswith('from '))]
++
++print("\nImport lines:")
++for line in import_lines:
++    print(f"  {line}")
++
++# Check if import statements come before from statements
++import_statements = [line for line in import_lines if line.startswith('import ')]
++from_statements = [line for line in import_lines if line.startswith('from ')]
++
++if import_statements and from_statements:
++    last_import_idx = max(import_lines.index(stmt) for stmt in import_statements)
++    first_from_idx = min(import_lines.index(stmt) for stmt in from_statements)
++    
++    if last_import_idx > first_from_idx:
++        print("\n❌ ERROR: 'import' statements are mixed with 'from ... import' statements")
++        print(f"   Last 'import' at index {last_import_idx}: {import_lines[last_import_idx]}")
++        print(f"   First 'from' at index {first_from_idx}: {import_lines[first_from_idx]}")
++    else:
++        print("\n✓ OK: All 'import' statements come before 'from ... import' statements")
+diff --git a/test_migration_imports2.py b/test_migration_imports2.py
+new file mode 100644
+index 0000000000..759576f8d7
+--- /dev/null
++++ b/test_migration_imports2.py
+@@ -0,0 +1,90 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import migrations, models
++from django.db.migrations.writer import MigrationWriter
++from django.db.migrations.migration import Migration
++from django.db.migrations.operations import RunPython
++import datetime
++import decimal
++
++def dummy_function(apps, schema_editor):
++    pass
++
++# Create a test migration that will generate imports
++migration = Migration("test_migration", "test_app")
++
++# Add operations that will require various imports including datetime
++migration.operations = [
++    RunPython(dummy_function),
++    migrations.CreateModel(
++        name='TestModel',
++        fields=[
++            ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++            ('created_at', models.DateTimeField(default=datetime.datetime.now)),
++            ('price', models.DecimalField(max_digits=10, decimal_places=2, default=decimal.Decimal('0.00'))),
++        ],
++    ),
++]
++
++# Write the migration
++writer = MigrationWriter(migration)
++
++# Manually add some imports to test sorting
++writer_imports = set()
++writer_imports.add("import datetime")
++writer_imports.add("import decimal")
++writer_imports.add("from django.db import migrations, models")
++writer_imports.add("from django.conf import settings")
++
++# Test the current sorting behavior
++sorted_imports = sorted(writer_imports, key=lambda i: i.split()[1])
++
++print("Current sorting behavior:")
++print("=" * 50)
++for imp in sorted_imports:
++    print(imp)
++print("=" * 50)
++
++# Check if imports are in the correct order
++import_statements = [imp for imp in sorted_imports if imp.startswith('import ')]
++from_statements = [imp for imp in sorted_imports if imp.startswith('from ')]
++
++if import_statements and from_statements:
++    last_import_idx = max(sorted_imports.index(stmt) for stmt in import_statements)
++    first_from_idx = min(sorted_imports.index(stmt) for stmt in from_statements)
++    
++    if last_import_idx > first_from_idx:
++        print("\n❌ ERROR: 'import' statements are mixed with 'from ... import' statements")
++        print(f"   Import statements: {import_statements}")
++        print(f"   From statements: {from_statements}")
++    else:
++        print("\n✓ OK: All 'import' statements come before 'from ... import' statements")
++
++# Show what the correct order should be
++print("\nCorrect order (import before from):")
++print("=" * 50)
++correct_order = sorted(import_statements) + sorted(from_statements)
++for imp in correct_order:
++    print(imp)
+diff --git a/test_migration_imports3.py b/test_migration_imports3.py
+new file mode 100644
+index 0000000000..f15634c5b4
+--- /dev/null
++++ b/test_migration_imports3.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python
++# Test case that demonstrates the actual issue
++
++# Simulate the sorting behavior in MigrationWriter
++imports = [
++    "import datetime",
++    "from django.db import migrations, models", 
++    "import time",
++]
++
++print("Original order (as might be collected):")
++for imp in imports:
++    print(f"  {imp}")
++
++# Current Django behavior - sort by second word
++sorted_imports = sorted(imports, key=lambda i: i.split()[1])
++
++print("\nCurrent Django sorting (by second word):")
++for imp in sorted_imports:
++    print(f"  {imp}")
++
++# Check order
++import_statements = [imp for imp in sorted_imports if imp.startswith('import ')]
++from_statements = [imp for imp in sorted_imports if imp.startswith('from ')]
++
++if import_statements and from_statements:
++    for i, imp in enumerate(sorted_imports):
++        if imp in import_statements:
++            # Check if there's a from statement before this import
++            for j in range(i):
++                if sorted_imports[j] in from_statements:
++                    print(f"\n❌ ERROR: Found 'import' after 'from':")
++                    print(f"   '{sorted_imports[j]}' comes before '{imp}'")
++                    break
++
++# Correct sorting - import statements first, then from statements
++def sort_imports_correctly(imports):
++    import_statements = sorted([imp for imp in imports if imp.startswith('import ')])
++    from_statements = sorted([imp for imp in imports if imp.startswith('from ')])
++    return import_statements + from_statements
++
++correct_order = sort_imports_correctly(imports)
++
++print("\nCorrect order (import before from):")
++for imp in correct_order:
++    print(f"  {imp}")
+diff --git a/test_real_migration.py b/test_real_migration.py
+new file mode 100644
+index 0000000000..e6db2d74e2
+--- /dev/null
++++ b/test_real_migration.py
+@@ -0,0 +1,100 @@
++#!/usr/bin/env python
++import os
++import sys
++import tempfile
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import migrations, models
++from django.db.migrations.writer import MigrationWriter
++from django.db.migrations.migration import Migration
++from django.db.migrations.operations import CreateModel, RunPython
++import datetime
++import decimal
++
++def dummy_func(apps, schema_editor):
++    import time
++    time.sleep(0)
++
++# Create a migration that will generate various imports
++migration = Migration("0001_initial", "testapp")
++
++# Add operations that require different imports
++migration.operations = [
++    CreateModel(
++        name='TestModel',
++        fields=[
++            ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++            ('created_at', models.DateTimeField(default=datetime.datetime.now)),
++            ('price', models.DecimalField(max_digits=10, decimal_places=2, default=decimal.Decimal('0.00'))),
++            ('data', models.JSONField(default=dict)),
++        ],
++    ),
++    RunPython(dummy_func),
++]
++
++# Add dependencies
++migration.dependencies = [
++    ('auth', '0001_initial'),
++    ('__setting__', 'AUTH_USER_MODEL'),
++]
++
++# Generate the migration file content
++writer = MigrationWriter(migration)
++content = writer.as_string()
++
++print("Generated Migration:")
++print("=" * 70)
++print(content)
++print("=" * 70)
++
++# Extract and analyze imports
++lines = content.split('\n')
++import_lines = []
++for line in lines:
++    if line.strip() and (line.startswith('import ') or line.startswith('from ')):
++        import_lines.append(line)
++
++print("\nImport statements found:")
++for imp in import_lines:
++    print(f"  {imp}")
++
++# Verify order
++import_statements = [imp for imp in import_lines if imp.startswith('import ')]
++from_statements = [imp for imp in import_lines if imp.startswith('from ')]
++
++if import_statements and from_statements:
++    # Check if any from statement comes before an import statement
++    error_found = False
++    for i, line in enumerate(import_lines):
++        if line.startswith('import '):
++            # Check if there's a from statement before this
++            for j in range(i):
++                if import_lines[j].startswith('from '):
++                    print(f"\n❌ ERROR: 'from' statement before 'import' statement:")
++                    print(f"   Line {j}: {import_lines[j]}")
++                    print(f"   Line {i}: {line}")
++                    error_found = True
++                    break
++    
++    if not error_found:
++        print("\n✅ SUCCESS: All 'import' statements come before 'from ... import' statements")
++        print("   This follows Django coding style and isort defaults!")

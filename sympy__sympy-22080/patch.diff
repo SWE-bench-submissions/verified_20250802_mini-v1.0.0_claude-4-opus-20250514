@@ -1,0 +1,418 @@
+diff --git a/check_precedence_system.py b/check_precedence_system.py
+new file mode 100644
+index 0000000000..cfb3598346
+--- /dev/null
++++ b/check_precedence_system.py
+@@ -0,0 +1,16 @@
++from sympy import Mod, symbols
++from sympy.printing.precedence import precedence, PRECEDENCE
++
++x, y = symbols('x y')
++
++print("PRECEDENCE values:")
++for k, v in sorted(PRECEDENCE.items(), key=lambda x: x[1]):
++    print(f"  {k}: {v}")
++
++print(f"\nMod(x, y) precedence: {precedence(Mod(x, y))}")
++print(f"Mod class: {Mod.__class__.__name__}")
++print(f"Mod MRO: {[c.__name__ for c in Mod.__mro__]}")
++
++# Check if Mod has a specific precedence
++print(f"\nDoes Mod have precedence attribute? {hasattr(Mod, 'precedence')}")
++print(f"Does Mod(x,y) have precedence attribute? {hasattr(Mod(x, y), 'precedence')}")
+diff --git a/debug_print.py b/debug_print.py
+new file mode 100644
+index 0000000000..379f06053a
+--- /dev/null
++++ b/debug_print.py
+@@ -0,0 +1,16 @@
++from sympy import Mod, symbols
++from sympy.printing.pycode import PythonCodePrinter
++
++x, y = symbols('x y')
++expr = -Mod(x, y)
++
++printer = PythonCodePrinter()
++print("Expression:", expr)
++print("Expression type:", type(expr))
++print("Expression args:", expr.args)
++print("Printed:", printer._print(expr))
++
++# Let's also check just Mod
++mod_expr = Mod(x, y)
++print("\nMod expression:", mod_expr)
++print("Printed Mod:", printer._print(mod_expr))
+diff --git a/fix_mod.py b/fix_mod.py
+new file mode 100644
+index 0000000000..4dc6e7ff77
+--- /dev/null
++++ b/fix_mod.py
+@@ -0,0 +1,38 @@
++# Create a fixed version of _print_Mod
++fixed_print_mod = '''    def _print_Mod(self, expr):
++        # When Mod is printed as %, we need to ensure proper precedence
++        # The % operator has the same precedence as * and / in Python
++        # So we use precedence 50 (same as Mul)
++        PREC = 50
++        
++        # Get the printed forms of the arguments
++        left = self._print(expr.args[0])
++        right = self._print(expr.args[1])
++        
++        # Create the basic % expression
++        result = "{} % {}".format(left, right)
++        
++        # Check if we need to parenthesize the entire expression
++        # This happens when Mod appears in a context with lower precedence
++        # For example, in -Mod(x, y), the Mul has precedence 40
++        if hasattr(self, '_print_level') and self._print_level < PREC:
++            result = "({})".format(result)
++            
++        return result'''
++
++# Read the current file
++with open('./sympy/printing/pycode.py', 'r') as f:
++    content = f.read()
++
++# Find the _print_Mod method and replace it
++import re
++pattern = r'    def _print_Mod\(self, expr\):.*?(?=\n    def )'
++replacement = fixed_print_mod
++
++new_content = re.sub(pattern, fixed_print_mod, content, flags=re.DOTALL)
++
++# Write back
++with open('./sympy/printing/pycode.py', 'w') as f:
++    f.write(new_content)
++
++print("Fixed _print_Mod method")
+diff --git a/fix_mod_final.py b/fix_mod_final.py
+new file mode 100644
+index 0000000000..40dcbeebd3
+--- /dev/null
++++ b/fix_mod_final.py
+@@ -0,0 +1,32 @@
++# Read the file
++with open('./sympy/printing/pycode.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and replace the _print_Mod method
++in_mod_method = False
++new_lines = []
++skip_until_next_method = False
++
++for i, line in enumerate(lines):
++    if line.strip().startswith('def _print_Mod(self, expr):'):
++        in_mod_method = True
++        skip_until_next_method = True
++        new_lines.append(line)
++        # Add the new implementation
++        new_lines.append('        # The % operator has the same precedence as * and / in Python\n')
++        new_lines.append('        # We use this precedence to ensure proper parenthesization of arguments\n')
++        new_lines.append('        PREC = 50  # Same as Mul\n')
++        new_lines.append('        return "{} % {}".format(self.parenthesize(expr.args[0], PREC),\n')
++        new_lines.append('                                self.parenthesize(expr.args[1], PREC))\n')
++        continue
++    elif skip_until_next_method and line.strip() and not line[0].isspace():
++        skip_until_next_method = False
++    
++    if not skip_until_next_method:
++        new_lines.append(line)
++
++# Write back
++with open('./sympy/printing/pycode.py', 'w') as f:
++    f.writelines(new_lines)
++
++print("Updated _print_Mod - removed always parenthesizing")
+diff --git a/fix_mod_smart.py b/fix_mod_smart.py
+new file mode 100644
+index 0000000000..71507775b7
+--- /dev/null
++++ b/fix_mod_smart.py
+@@ -0,0 +1,29 @@
++# Read the file
++with open('./sympy/printing/pycode.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the _print_Mod method with a smarter version
++import re
++
++new_print_mod = '''    def _print_Mod(self, expr):
++        # The % operator has the same precedence as * and / in Python (precedence 50)
++        # We need to parenthesize the arguments properly
++        PREC = 50
++        left = self.parenthesize(expr.args[0], PREC)
++        right = self.parenthesize(expr.args[1], PREC)
++        
++        # The entire expression needs parentheses when it appears in certain contexts
++        # For example, -Mod(x, y) should print as -(x % y), not -x % y
++        # We parenthesize the result to ensure it's treated as a single unit
++        # This is necessary because % has higher precedence than unary - in the printed form
++        return "({} % {})".format(left, right)'''
++
++# Replace the method
++pattern = r'    def _print_Mod\(self, expr\):.*?(?=\n    def |\n\n|\Z)'
++content = re.sub(pattern, new_print_mod, content, flags=re.DOTALL)
++
++# Write back
++with open('./sympy/printing/pycode.py', 'w') as f:
++    f.write(content)
++
++print("Implemented smart _print_Mod")
+diff --git a/fix_mod_v2.py b/fix_mod_v2.py
+new file mode 100644
+index 0000000000..839f1ce51e
+--- /dev/null
++++ b/fix_mod_v2.py
+@@ -0,0 +1,29 @@
++# Read the file
++with open('./sympy/printing/pycode.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and replace the _print_Mod method
++in_mod_method = False
++new_lines = []
++for i, line in enumerate(lines):
++    if line.strip().startswith('def _print_Mod(self, expr):'):
++        in_mod_method = True
++        new_lines.append(line)
++        # Add the new implementation
++        new_lines.append('        # Use precedence of Mul (50) for % operator\n')
++        new_lines.append('        # This ensures proper parenthesization in expressions like -Mod(x, y)\n')
++        new_lines.append('        PREC = 50\n')
++        new_lines.append('        return "({} % {})".format(self._print(expr.args[0]), self._print(expr.args[1]))\n')
++        # Skip the old implementation
++        continue
++    elif in_mod_method and line.strip() and not line.startswith(' '):
++        in_mod_method = False
++    
++    if not in_mod_method:
++        new_lines.append(line)
++
++# Write back
++with open('./sympy/printing/pycode.py', 'w') as f:
++    f.writelines(new_lines)
++
++print("Updated _print_Mod to always parenthesize")
+diff --git a/fix_mod_v3.py b/fix_mod_v3.py
+new file mode 100644
+index 0000000000..4538e359fb
+--- /dev/null
++++ b/fix_mod_v3.py
+@@ -0,0 +1,35 @@
++# Read the file
++with open('./sympy/printing/pycode.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and replace the _print_Mod method
++in_mod_method = False
++new_lines = []
++skip_until_next_method = False
++
++for i, line in enumerate(lines):
++    if line.strip().startswith('def _print_Mod(self, expr):'):
++        in_mod_method = True
++        skip_until_next_method = True
++        new_lines.append(line)
++        # Add the new implementation
++        new_lines.append('        # Use precedence of Mul (50) for % operator\n')
++        new_lines.append('        # This ensures proper parenthesization\n')
++        new_lines.append('        PREC = 50\n')
++        new_lines.append('        # Parenthesize arguments if needed\n')
++        new_lines.append('        left = self.parenthesize(expr.args[0], PREC)\n')
++        new_lines.append('        right = self.parenthesize(expr.args[1], PREC)\n')
++        new_lines.append('        # Always parenthesize the entire expression to handle cases like -Mod(x,y)\n')
++        new_lines.append('        return "({} % {})".format(left, right)\n')
++        continue
++    elif skip_until_next_method and line.strip() and not line[0].isspace():
++        skip_until_next_method = False
++    
++    if not skip_until_next_method:
++        new_lines.append(line)
++
++# Write back
++with open('./sympy/printing/pycode.py', 'w') as f:
++    f.writelines(new_lines)
++
++print("Updated _print_Mod with proper argument parenthesization")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..bb945ec8da
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,28 @@
++from sympy import Mod, lambdify, symbols
++import inspect
++
++x, y = symbols('x y')
++expr = -Mod(x, y)
++
++# Test with default modules
++f = lambdify([x, y], expr)
++result_f = f(3, 7)
++source_f = inspect.getsource(f)
++
++# Test with modules=[]
++g = lambdify([x, y], expr, modules=[])
++result_g = g(3, 7)
++source_g = inspect.getsource(g)
++
++print("Expression:", expr)
++print("\nWith default modules:")
++print("f(3, 7) =", result_f)
++print("Source:", source_f.strip())
++
++print("\nWith modules=[]:")
++print("g(3, 7) =", result_g)
++print("Source:", source_g.strip())
++
++print("\nExpected: -3")
++print("Got with modules=[]: ", result_g)
++print("Issue: The expression -Mod(x, y) is incorrectly transformed to (-x % y) instead of -(x % y)")
+diff --git a/sympy/printing/pycode.py b/sympy/printing/pycode.py
+index b669a2c783..d12220f88a 100644
+--- a/sympy/printing/pycode.py
++++ b/sympy/printing/pycode.py
+@@ -233,8 +233,13 @@ def _print_ComplexInfinity(self, expr):
+         return self._print_NaN(expr)
+ 
+     def _print_Mod(self, expr):
+-        PREC = precedence(expr)
+-        return ('{} % {}'.format(*map(lambda x: self.parenthesize(x, PREC), expr.args)))
++        # The % operator has the same precedence as * and / in Python
++        # But to avoid issues with expressions like -Mod(x, y) being printed as -x % y
++        # (which Python parses as (-x) % y), we always parenthesize the result
++        PREC = 50  # Same precedence as Mul
++        left = self.parenthesize(expr.args[0], PREC)
++        right = self.parenthesize(expr.args[1], PREC)
++        return "({} % {})".format(left, right)
+ 
+     def _print_Piecewise(self, expr):
+         result = []
+diff --git a/test_complex_cases.py b/test_complex_cases.py
+new file mode 100644
+index 0000000000..492421fc7e
+--- /dev/null
++++ b/test_complex_cases.py
+@@ -0,0 +1,20 @@
++from sympy import Mod, lambdify, symbols
++import inspect
++
++x, y, z = symbols('x y z')
++
++test_cases = [
++    (-2*Mod(x, y) + 3, "Complex expression with negative Mod"),
++    (Mod(-x, y), "Mod with negative argument"),
++    (Mod(x, y) - Mod(z, y), "Subtraction of mods"),
++    (-Mod(x, y) - Mod(z, y), "Negative mod minus mod"),
++]
++
++for expr, desc in test_cases:
++    f = lambdify([x, y, z], expr, modules=[])
++    source = inspect.getsource(f).strip()
++    result = f(10, 3, 5)
++    print(f"\n{desc}:")
++    print(f"Expression: {expr}")
++    print(f"Source: {source}")
++    print(f"f(10, 3, 5) = {result}")
+diff --git a/test_detailed.py b/test_detailed.py
+new file mode 100644
+index 0000000000..f2fe92efe8
+--- /dev/null
++++ b/test_detailed.py
+@@ -0,0 +1,33 @@
++from sympy import Mod, symbols, Mul, Add
++from sympy.printing.pycode import PythonCodePrinter
++from sympy.printing.precedence import precedence
++
++x, y = symbols('x y')
++
++# Test various expressions
++test_cases = [
++    -Mod(x, y),
++    2*Mod(x, y),
++    Mod(x, y) + 1,
++    -2*Mod(x, y),
++    Mod(x, y)*Mod(x, y),
++]
++
++printer = PythonCodePrinter()
++
++for expr in test_cases:
++    print(f"\nExpression: {expr}")
++    print(f"Type: {type(expr)}")
++    print(f"Precedence: {precedence(expr)}")
++    print(f"Printed: {printer._print(expr)}")
++    
++# Check what happens with parenthesization
++print("\n\nDirect Mod print:")
++print(printer._print(Mod(x, y)))
++print("Precedence of Mod:", precedence(Mod(x, y)))
++
++# Check parenthesize behavior
++print("\n\nParenthesize tests:")
++print("parenthesize(Mod(x,y), 40):", printer.parenthesize(Mod(x, y), 40))
++print("parenthesize(Mod(x,y), 50):", printer.parenthesize(Mod(x, y), 50))
++print("parenthesize(Mod(x,y), 60):", printer.parenthesize(Mod(x, y), 60))
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..8b70ed5409
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,22 @@
++from sympy import Mod, lambdify, symbols
++import inspect
++
++x, y, z = symbols('x y z')
++
++test_cases = [
++    (Mod(x, y), "Simple mod"),
++    (-Mod(x, y), "Negative mod"),
++    (2*Mod(x, y), "Multiplication with mod"),
++    (Mod(x, y) + z, "Addition with mod"),
++    (Mod(x, y)*Mod(z, y), "Mod times mod"),
++    (Mod(x + z, y), "Mod with sum argument"),
++]
++
++for expr, desc in test_cases:
++    f = lambdify([x, y, z], expr, modules=[])
++    source = inspect.getsource(f).strip()
++    result = f(10, 3, 5)
++    print(f"\n{desc}:")
++    print(f"Expression: {expr}")
++    print(f"Source: {source}")
++    print(f"f(10, 3, 5) = {result}")
+diff --git a/test_precedence.py b/test_precedence.py
+new file mode 100644
+index 0000000000..90c460e1c9
+--- /dev/null
++++ b/test_precedence.py
+@@ -0,0 +1,16 @@
++from sympy import Mod, symbols, Mul
++from sympy.printing.precedence import precedence
++
++x, y = symbols('x y')
++
++# Test precedence values
++print("Precedence of Mod(x, y):", precedence(Mod(x, y)))
++print("Precedence of -1:", precedence(-1))
++print("Precedence of Mul(-1, Mod(x, y)):", precedence(Mul(-1, Mod(x, y))))
++print("Precedence of x:", precedence(x))
++
++# Check the expression structure
++expr = -Mod(x, y)
++print("\nExpression:", expr)
++print("Type:", type(expr))
++print("Args:", expr.args)
+diff --git a/test_python_precedence.py b/test_python_precedence.py
+new file mode 100644
+index 0000000000..f0554308a1
+--- /dev/null
++++ b/test_python_precedence.py
+@@ -0,0 +1,6 @@
++# Test Python's operator precedence
++print("-3 % 7 =", -3 % 7)  # This is -(3 % 7) = -3
++print("(-3) % 7 =", (-3) % 7)  # This is 4
++
++# What we want:
++print("-(3 % 7) =", -(3 % 7))  # This is -3

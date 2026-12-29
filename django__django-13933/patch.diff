@@ -1,0 +1,227 @@
+diff --git a/django/forms/models.py b/django/forms/models.py
+index 422bc5d178..639b0f6598 100644
+--- a/django/forms/models.py
++++ b/django/forms/models.py
+@@ -1188,8 +1188,8 @@ class ModelChoiceField(ChoiceField):
+     # This class is a subclass of ChoiceField for purity, but it doesn't
+     # actually use any of ChoiceField's implementation.
+     default_error_messages = {
+-        'invalid_choice': _('Select a valid choice. That choice is not one of'
+-                            ' the available choices.'),
++        'invalid_choice': _('Select a valid choice. %(value)s is not one of the'
++                            ' available choices.'),
+     }
+     iterator = ModelChoiceIterator
+ 
+@@ -1276,6 +1276,7 @@ class ModelChoiceField(ChoiceField):
+         return super().prepare_value(value)
+ 
+     def to_python(self, value):
++        original_value = value
+         if value in self.empty_values:
+             return None
+         try:
+@@ -1284,7 +1285,7 @@ class ModelChoiceField(ChoiceField):
+                 value = getattr(value, key)
+             value = self.queryset.get(**{key: value})
+         except (ValueError, TypeError, self.queryset.model.DoesNotExist):
+-            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')
++            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice', params={'value': original_value})
+         return value
+ 
+     def validate(self, value):
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..bd6e8ae41d
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,69 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Create tables
++from django.core.management import call_command
++call_command('migrate', verbosity=0, interactive=False)
++
++from django import forms
++from django.contrib.auth.models import User
++from django.core.exceptions import ValidationError
++
++# Create test users
++User.objects.create(username='user1', id=1)
++User.objects.create(username='user2', id=2)
++
++# Test ModelChoiceField with different invalid values
++class TestForm(forms.Form):
++    user = forms.ModelChoiceField(queryset=User.objects.all())
++
++test_cases = [
++    ('999999', 'numeric string'),
++    ('invalid', 'non-numeric string'),
++    ('', 'empty string'),
++    (None, 'None'),
++]
++
++print("Testing ModelChoiceField with various invalid values:")
++for value, description in test_cases:
++    if value == '':  # Skip empty string as it's handled differently
++        continue
++    print(f"\nTesting with {description} ({repr(value)}):")
++    form = TestForm({'user': value})
++    if not form.is_valid():
++        error = form.errors.get('user', ['No error'])[0]
++        print(f"  Error: {error}")
++
++# Test with to_field_name
++print("\n\nTesting ModelChoiceField with to_field_name='username':")
++class TestFormUsername(forms.Form):
++    user = forms.ModelChoiceField(
++        queryset=User.objects.all(),
++        to_field_name='username'
++    )
++
++form = TestFormUsername({'user': 'nonexistent_user'})
++if not form.is_valid():
++    error = form.errors.get('user', ['No error'])[0]
++    print(f"  Error: {error}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..e5e116d9cc
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,55 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Create tables
++from django.core.management import call_command
++call_command('migrate', verbosity=0, interactive=False)
++
++from django import forms
++from django.contrib.auth.models import User
++from django.core.exceptions import ValidationError
++
++# Create test users
++user1 = User.objects.create(username='user1', id=1)
++user2 = User.objects.create(username='user2', id=2)
++
++# Test ModelChoiceField with model instance that has invalid pk
++class TestForm(forms.Form):
++    user = forms.ModelChoiceField(queryset=User.objects.filter(id__in=[1]))  # Only user1 is valid
++
++# Create a user instance with a fake id
++fake_user = User(id=999, username='fake')
++
++print("Testing ModelChoiceField with model instance that's not in queryset:")
++form = TestForm({'user': fake_user})
++if not form.is_valid():
++    error = form.errors.get('user', ['No error'])[0]
++    print(f"  Error: {error}")
++
++# Test with valid choice to ensure nothing is broken
++print("\nTesting with valid choice (should be valid):")
++form = TestForm({'user': '1'})
++print(f"  Is valid: {form.is_valid()}")
++if form.is_valid():
++    print(f"  Cleaned data: {form.cleaned_data}")
+diff --git a/test_modelchoicefield.py b/test_modelchoicefield.py
+new file mode 100644
+index 0000000000..2c6288061f
+--- /dev/null
++++ b/test_modelchoicefield.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Create tables
++from django.core.management import call_command
++call_command('migrate', verbosity=0, interactive=False)
++
++from django import forms
++from django.contrib.auth.models import User
++from django.core.exceptions import ValidationError
++
++# Create a test user first
++User.objects.create(username='testuser', id=1)
++
++# Create a ModelChoiceField
++class TestForm(forms.Form):
++    user = forms.ModelChoiceField(queryset=User.objects.all())
++
++# Test with invalid choice
++print("Testing ModelChoiceField with invalid choice '999999':")
++form = TestForm({'user': '999999'})  # Non-existent user ID
++if not form.is_valid():
++    print("Error message:", form.errors.get('user', ['No error'])[0])
++
++# Also test ModelMultipleChoiceField for comparison
++class TestForm2(forms.Form):
++    users = forms.ModelMultipleChoiceField(queryset=User.objects.all())
++
++print("\nTesting ModelMultipleChoiceField with invalid choice '999999':")
++form2 = TestForm2({'users': ['999999']})
++if not form2.is_valid():
++    print("Error message:", form2.errors.get('users', ['No error'])[0])

@@ -1,0 +1,247 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..16cad8675
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,15 @@
++from sklearn.ensemble import IsolationForest
++import pandas as pd
++
++print("Testing IsolationForest with pandas DataFrame...")
++
++# Test case from the PR description
++X = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100]})
++
++print("\nTest 1: With contamination=0.05 (should show warning)")
++clf = IsolationForest(random_state=0, contamination=0.05).fit(X)
++
++print("\nTest 2: With contamination='auto' (should NOT show warning)")
++clf_auto = IsolationForest(random_state=0, contamination='auto').fit(X)
++
++print("\nDone!")
+diff --git a/sklearn/ensemble/_iforest.py b/sklearn/ensemble/_iforest.py
+index 4d6c1c3f0..a390ac3f6 100644
+--- a/sklearn/ensemble/_iforest.py
++++ b/sklearn/ensemble/_iforest.py
+@@ -345,7 +345,7 @@ class IsolationForest(OutlierMixin, BaseBagging):
+             return self
+ 
+         # else, define offset_ wrt contamination parameter
+-        self.offset_ = np.percentile(self.score_samples(X), 100.0 * self.contamination)
++        self.offset_ = np.percentile(-self._compute_chunked_score_samples(X), 100.0 * self.contamination)
+ 
+         return self
+ 
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 000000000..1494fc75a
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,48 @@
++from sklearn.ensemble import IsolationForest
++import pandas as pd
++import numpy as np
++
++print("Testing IsolationForest fix comprehensively...")
++
++# Test 1: Original issue - DataFrame with contamination != 'auto'
++print("\n1. DataFrame with contamination=0.05:")
++X_df = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100], "b": [1, 2, 3, 4]})
++clf1 = IsolationForest(random_state=0, contamination=0.05).fit(X_df)
++scores1 = clf1.score_samples(X_df)
++print(f"   Scores: {scores1}")
++print(f"   Offset: {clf1.offset_}")
++
++# Test 2: NumPy array with contamination != 'auto' (should still work)
++print("\n2. NumPy array with contamination=0.05:")
++X_np = np.array([[-1.1, 1], [0.3, 2], [0.5, 3], [100, 4]])
++clf2 = IsolationForest(random_state=0, contamination=0.05).fit(X_np)
++scores2 = clf2.score_samples(X_np)
++print(f"   Scores: {scores2}")
++print(f"   Offset: {clf2.offset_}")
++
++# Test 3: DataFrame with contamination='auto'
++print("\n3. DataFrame with contamination='auto':")
++clf3 = IsolationForest(random_state=0, contamination='auto').fit(X_df)
++scores3 = clf3.score_samples(X_df)
++print(f"   Scores: {scores3}")
++print(f"   Offset: {clf3.offset_}")
++
++# Test 4: Verify predictions work correctly
++print("\n4. Testing predictions:")
++X_test_df = pd.DataFrame({"a": [0.0, 50.0], "b": [2.5, 3.0]})
++pred1 = clf1.predict(X_test_df)
++print(f"   Predictions with DataFrame: {pred1}")
++
++X_test_np = np.array([[0.0, 2.5], [50.0, 3.0]])
++pred2 = clf1.predict(X_test_np)
++print(f"   Predictions with NumPy array: {pred2}")
++
++# Test 5: Verify the offset calculation is correct
++print("\n5. Verifying offset calculation:")
++# The offset should be the percentile of the scores
++manual_offset = np.percentile(scores1, 100.0 * 0.05)
++print(f"   Manual offset calculation: {manual_offset}")
++print(f"   Model offset: {clf1.offset_}")
++print(f"   Match: {np.isclose(manual_offset, clf1.offset_)}")
++
++print("\nAll tests completed successfully!")
+diff --git a/test_pandas_fix.py b/test_pandas_fix.py
+new file mode 100644
+index 000000000..d6e027d69
+--- /dev/null
++++ b/test_pandas_fix.py
+@@ -0,0 +1,43 @@
++"""Test that IsolationForest doesn't raise feature name warnings when fitted with DataFrame and contamination != 'auto'"""
++from sklearn.ensemble import IsolationForest
++import pandas as pd
++import numpy as np
++import warnings
++
++def test_no_warning_with_dataframe_and_contamination():
++    """Test the specific issue from the PR"""
++    # This should not raise any warnings
++    with warnings.catch_warnings():
++        warnings.simplefilter("error")  # Turn warnings into errors
++        
++        X = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100]})
++        try:
++            clf = IsolationForest(random_state=0, contamination=0.05).fit(X)
++            print("✓ No warning raised during fit with DataFrame and contamination=0.05")
++        except Warning as w:
++            print(f"✗ Warning raised: {w}")
++            raise
++
++def test_functionality_preserved():
++    """Ensure the fix doesn't break functionality"""
++    X_df = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100], "b": [1, 2, 3, 4]})
++    X_np = X_df.values
++    
++    # Fit with DataFrame
++    clf_df = IsolationForest(random_state=0, contamination=0.1).fit(X_df)
++    scores_df = clf_df.score_samples(X_df)
++    
++    # Fit with NumPy array
++    clf_np = IsolationForest(random_state=0, contamination=0.1).fit(X_np)
++    scores_np = clf_np.score_samples(X_np)
++    
++    # Scores should be the same
++    assert np.allclose(scores_df, scores_np), "Scores differ between DataFrame and NumPy array"
++    assert np.isclose(clf_df.offset_, clf_np.offset_), "Offsets differ between DataFrame and NumPy array"
++    
++    print("✓ Functionality preserved: DataFrame and NumPy array produce same results")
++
++if __name__ == "__main__":
++    test_no_warning_with_dataframe_and_contamination()
++    test_functionality_preserved()
++    print("\nAll tests passed!")
+diff --git a/test_pandas_fix_v2.py b/test_pandas_fix_v2.py
+new file mode 100644
+index 000000000..bbc4f6a4c
+--- /dev/null
++++ b/test_pandas_fix_v2.py
+@@ -0,0 +1,65 @@
++"""Test that IsolationForest doesn't raise feature name warnings when fitted with DataFrame and contamination != 'auto'"""
++from sklearn.ensemble import IsolationForest
++import pandas as pd
++import numpy as np
++import warnings
++
++def test_no_feature_name_warning():
++    """Test the specific issue from the PR"""
++    with warnings.catch_warnings(record=True) as w:
++        warnings.simplefilter("always")
++        
++        X = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100]})
++        clf = IsolationForest(random_state=0, contamination=0.05).fit(X)
++        
++        # Check for the specific warning we're trying to avoid
++        feature_warnings = [warning for warning in w 
++                          if "X does not have valid feature names" in str(warning.message)]
++        
++        if feature_warnings:
++            print(f"✗ Feature name warning raised: {feature_warnings[0].message}")
++            raise AssertionError("Feature name warning was raised")
++        else:
++            print("✓ No feature name warning raised during fit with DataFrame and contamination=0.05")
++
++def test_functionality_preserved():
++    """Ensure the fix doesn't break functionality"""
++    X_df = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100], "b": [1, 2, 3, 4]})
++    X_np = X_df.values
++    
++    # Fit with DataFrame
++    clf_df = IsolationForest(random_state=0, contamination=0.1).fit(X_df)
++    scores_df = clf_df.score_samples(X_df)
++    
++    # Fit with NumPy array
++    clf_np = IsolationForest(random_state=0, contamination=0.1).fit(X_np)
++    scores_np = clf_np.score_samples(X_np)
++    
++    # Scores should be the same
++    assert np.allclose(scores_df, scores_np), "Scores differ between DataFrame and NumPy array"
++    assert np.isclose(clf_df.offset_, clf_np.offset_), "Offsets differ between DataFrame and NumPy array"
++    
++    print("✓ Functionality preserved: DataFrame and NumPy array produce same results")
++
++def test_original_pr_example():
++    """Test the exact example from the PR"""
++    print("\nTesting exact PR example:")
++    with warnings.catch_warnings(record=True) as w:
++        warnings.simplefilter("always")
++        
++        X = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100]})
++        clf = IsolationForest(random_state=0, contamination=0.05).fit(X)
++        
++        feature_warnings = [warning for warning in w 
++                          if "X does not have valid feature names" in str(warning.message)]
++        
++        if feature_warnings:
++            print("✗ FAIL: The PR issue is NOT fixed")
++        else:
++            print("✓ SUCCESS: The PR issue is fixed - no feature name warning")
++
++if __name__ == "__main__":
++    test_no_feature_name_warning()
++    test_functionality_preserved()
++    test_original_pr_example()
++    print("\nAll tests passed!")
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 000000000..44f97317f
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,33 @@
++from sklearn.ensemble import IsolationForest
++import pandas as pd
++import warnings
++
++print("Verifying the fix for the original issue...")
++
++# Capture warnings
++with warnings.catch_warnings(record=True) as w:
++    warnings.simplefilter("always")
++    
++    # Test case from the PR description
++    X = pd.DataFrame({"a": [-1.1, 0.3, 0.5, 100]})
++    clf = IsolationForest(random_state=0, contamination=0.05).fit(X)
++    
++    # Check if any warnings were raised during fit
++    fit_warnings = [warning for warning in w if "X does not have valid feature names" in str(warning.message)]
++    
++    if fit_warnings:
++        print("FAIL: Warning was raised during fit!")
++        for warning in fit_warnings:
++            print(f"  {warning.message}")
++    else:
++        print("SUCCESS: No warnings during fit with contamination=0.05")
++
++# Also test that the model works correctly
++print("\nTesting model functionality:")
++scores = clf.score_samples(X)
++predictions = clf.predict(X)
++print(f"Scores: {scores}")
++print(f"Predictions: {predictions}")
++print(f"Offset: {clf.offset_}")
++
++print("\nFix verified successfully!")

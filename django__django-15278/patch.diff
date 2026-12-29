@@ -1,0 +1,367 @@
+diff --git a/django/db/backends/sqlite3/schema.py b/django/db/backends/sqlite3/schema.py
+index 6752a8e3c0..a22b37bd3f 100644
+--- a/django/db/backends/sqlite3/schema.py
++++ b/django/db/backends/sqlite3/schema.py
+@@ -324,10 +324,10 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
+ 
+     def add_field(self, model, field):
+         """Create a field on a model."""
+-        # Fields with default values cannot by handled by ALTER TABLE ADD
+-        # COLUMN statement because DROP DEFAULT is not supported in
+-        # ALTER TABLE.
+-        if not field.null or self.effective_default(field) is not None:
++        # Fields with default values or unique constraints cannot be handled by ALTER TABLE ADD
++        # COLUMN statement because DROP DEFAULT is not supported and UNIQUE columns
++        # cannot be added in ALTER TABLE.
++        if not field.null or self.effective_default(field) is not None or field.unique:
+             self._remake_table(model, create_field=field)
+         else:
+             super().add_field(model, field)
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..273744dc20
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,95 @@
++import os
++import django
++from django.conf import settings
++from django.db import models, connection
++from django.db.migrations.executor import MigrationExecutor
++from django.db.migrations.migration import Migration
++from django.db.migrations import operations
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Create test models
++class RefreshToken(models.Model):
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'oauth2_provider_refreshtoken'
++
++class AccessToken(models.Model):
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'oauth2_provider_accesstoken'
++
++# Create initial migration to create tables
++initial_migration = Migration('0001_initial', 'test_app')
++initial_migration.operations = [
++    operations.CreateModel(
++        name='RefreshToken',
++        fields=[
++            ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++        ],
++        options={
++            'db_table': 'oauth2_provider_refreshtoken',
++        },
++    ),
++    operations.CreateModel(
++        name='AccessToken',
++        fields=[
++            ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++        ],
++        options={
++            'db_table': 'oauth2_provider_accesstoken',
++        },
++    ),
++]
++
++# Create migration to add OneToOneField
++add_field_migration = Migration('0002_add_field', 'test_app')
++add_field_migration.dependencies = [('test_app', '0001_initial')]
++add_field_migration.operations = [
++    operations.AddField(
++        model_name='AccessToken',
++        name='source_refresh_token',
++        field=models.OneToOneField(
++            blank=True,
++            null=True,
++            on_delete=models.deletion.SET_NULL,
++            to='test_app.RefreshToken',
++            related_name="refreshed_access_token"
++        ),
++    ),
++]
++
++# Execute migrations
++from django.db.migrations.state import ProjectState
++from django.db import connection
++
++with connection.schema_editor() as schema_editor:
++    # Create initial tables
++    project_state = ProjectState()
++    new_state = initial_migration.apply(project_state, schema_editor)
++    
++    print("Initial tables created successfully")
++    
++    # Try to add the OneToOneField
++    try:
++        newer_state = add_field_migration.apply(new_state, schema_editor)
++        print("OneToOneField added successfully!")
++    except Exception as e:
++        print(f"Error adding OneToOneField: {e}")
++        print(f"Error type: {type(e)}")
+diff --git a/test_fix_comprehensive.py b/test_fix_comprehensive.py
+new file mode 100644
+index 0000000000..33d0d2ce2c
+--- /dev/null
++++ b/test_fix_comprehensive.py
+@@ -0,0 +1,145 @@
++import os
++import django
++from django.conf import settings
++from django.db import models, connection
++from django.db.migrations.executor import MigrationExecutor
++from django.db.migrations.migration import Migration
++from django.db.migrations import operations
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Test various field types
++test_cases = [
++    {
++        'name': 'OneToOneField (nullable)',
++        'field': models.OneToOneField(
++            'test_app.RefreshToken',
++            blank=True,
++            null=True,
++            on_delete=models.deletion.SET_NULL,
++            related_name="test1"
++        ),
++        'should_work': True
++    },
++    {
++        'name': 'OneToOneField (non-nullable)',
++        'field': models.OneToOneField(
++            'test_app.RefreshToken',
++            on_delete=models.deletion.CASCADE,
++            related_name="test2",
++            default=1
++        ),
++        'should_work': True
++    },
++    {
++        'name': 'CharField with unique=True',
++        'field': models.CharField(max_length=100, unique=True, null=True),
++        'should_work': True
++    },
++    {
++        'name': 'IntegerField with unique=True',
++        'field': models.IntegerField(unique=True, null=True),
++        'should_work': True
++    },
++    {
++        'name': 'Regular nullable field without unique',
++        'field': models.CharField(max_length=100, null=True),
++        'should_work': True
++    },
++]
++
++# Create test models
++class RefreshToken(models.Model):
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_refreshtoken'
++
++class AccessToken(models.Model):
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_accesstoken'
++
++# Run tests
++for i, test_case in enumerate(test_cases):
++    print(f"\nTest {i+1}: {test_case['name']}")
++    
++    # Create initial migration
++    initial_migration = Migration(f'000{i}_initial', 'test_app')
++    initial_migration.operations = [
++        operations.CreateModel(
++            name='RefreshToken',
++            fields=[
++                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++            ],
++            options={
++                'db_table': 'test_refreshtoken',
++            },
++        ),
++        operations.CreateModel(
++            name='AccessToken',
++            fields=[
++                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++            ],
++            options={
++                'db_table': 'test_accesstoken',
++            },
++        ),
++    ]
++    
++    # Create add field migration
++    add_field_migration = Migration(f'000{i}_add_field', 'test_app')
++    add_field_migration.dependencies = [('test_app', f'000{i}_initial')]
++    add_field_migration.operations = [
++        operations.AddField(
++            model_name='AccessToken',
++            name=f'test_field_{i}',
++            field=test_case['field'],
++        ),
++    ]
++    
++    # Execute migrations
++    from django.db.migrations.state import ProjectState
++    
++    # Use a new connection for each test
++    connection.close()
++    
++    with connection.schema_editor() as schema_editor:
++        try:
++            # Create initial tables
++            project_state = ProjectState()
++            new_state = initial_migration.apply(project_state, schema_editor)
++            
++            # Try to add the field
++            newer_state = add_field_migration.apply(new_state, schema_editor)
++            print(f"  ✓ Field added successfully!")
++            
++        except Exception as e:
++            if test_case['should_work']:
++                print(f"  ✗ Unexpected error: {e}")
++            else:
++                print(f"  ✓ Expected error: {e}")
++        finally:
++            # Clean up tables
++            try:
++                connection.cursor().execute("DROP TABLE IF EXISTS test_refreshtoken")
++                connection.cursor().execute("DROP TABLE IF EXISTS test_accesstoken")
++            except:
++                pass
++
++print("\nAll tests completed!")
+diff --git a/test_foreign_key.py b/test_foreign_key.py
+new file mode 100644
+index 0000000000..6240d7d40a
+--- /dev/null
++++ b/test_foreign_key.py
+@@ -0,0 +1,90 @@
++import django
++from django.conf import settings
++from django.db import models, connection
++from django.db.migrations.migration import Migration
++from django.db.migrations import operations
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Create test models
++class Author(models.Model):
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_author'
++
++class Book(models.Model):
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_book'
++
++# Create initial migration
++initial_migration = Migration('0001_initial', 'test_app')
++initial_migration.operations = [
++    operations.CreateModel(
++        name='Author',
++        fields=[
++            ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++        ],
++        options={
++            'db_table': 'test_author',
++        },
++    ),
++    operations.CreateModel(
++        name='Book',
++        fields=[
++            ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++        ],
++        options={
++            'db_table': 'test_book',
++        },
++    ),
++]
++
++# Create migration to add regular ForeignKey (not unique)
++add_fk_migration = Migration('0002_add_fk', 'test_app')
++add_fk_migration.dependencies = [('test_app', '0001_initial')]
++add_fk_migration.operations = [
++    operations.AddField(
++        model_name='Book',
++        name='author',
++        field=models.ForeignKey(
++            null=True,
++            on_delete=models.deletion.SET_NULL,
++            to='test_app.Author',
++            related_name="books"
++        ),
++    ),
++]
++
++# Execute migrations
++from django.db.migrations.state import ProjectState
++
++with connection.schema_editor() as schema_editor:
++    # Create initial tables
++    project_state = ProjectState()
++    new_state = initial_migration.apply(project_state, schema_editor)
++    
++    print("Initial tables created successfully")
++    
++    # Try to add the ForeignKey
++    try:
++        newer_state = add_fk_migration.apply(new_state, schema_editor)
++        print("ForeignKey (non-unique) added successfully using ALTER TABLE!")
++    except Exception as e:
++        print(f"Error adding ForeignKey: {e}")

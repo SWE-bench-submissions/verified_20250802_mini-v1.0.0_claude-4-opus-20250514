@@ -1,0 +1,189 @@
+diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py
+index 850734709d..31c44d87d7 100644
+--- a/django/db/models/sql/compiler.py
++++ b/django/db/models/sql/compiler.py
+@@ -125,10 +125,13 @@ class SQLCompiler:
+             cols = expr.get_group_by_cols()
+             for col in cols:
+                 expressions.append(col)
++        # Skip adding Meta.ordering fields to GROUP BY when doing aggregation
++        # to avoid incorrect grouping results
++        skip_meta_ordering = self._meta_ordering and self.query.annotation_select
+         for expr, (sql, params, is_ref) in order_by:
+             # Skip References to the select clause, as all expressions in the
+             # select clause are already part of the group by.
+-            if not is_ref:
++            if not is_ref and not skip_meta_ordering:
+                 expressions.extend(expr.get_group_by_cols())
+         having_group_by = self.having.get_group_by_cols() if self.having else ()
+         for expr in having_group_by:
+diff --git a/test_ordering_edge_cases.py b/test_ordering_edge_cases.py
+new file mode 100644
+index 0000000000..74013f6751
+--- /dev/null
++++ b/test_ordering_edge_cases.py
+@@ -0,0 +1,96 @@
++#!/usr/bin/env python
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import Count, Sum
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define test models
++class Product(models.Model):
++    name = models.CharField(max_length=100)
++    category = models.CharField(max_length=50)
++    price = models.DecimalField(max_digits=10, decimal_places=2)
++    created_at = models.DateTimeField(auto_now_add=True)
++    
++    class Meta:
++        app_label = 'test'
++        ordering = ['created_at', 'name']
++
++class ProductNoOrdering(models.Model):
++    name = models.CharField(max_length=100)
++    category = models.CharField(max_length=50)
++    price = models.DecimalField(max_digits=10, decimal_places=2)
++    
++    class Meta:
++        app_label = 'test'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Product)
++    schema_editor.create_model(ProductNoOrdering)
++
++# Insert test data
++products = [
++    ('Laptop', 'Electronics', 1000),
++    ('Mouse', 'Electronics', 50),
++    ('Keyboard', 'Electronics', 100),
++    ('Desk', 'Furniture', 300),
++    ('Chair', 'Furniture', 200),
++]
++
++for name, category, price in products:
++    Product.objects.create(name=name, category=category, price=price)
++    ProductNoOrdering.objects.create(name=name, category=category, price=price)
++
++print("Test 1: Aggregation with Meta.ordering")
++result = Product.objects.values('category').annotate(
++    count=Count('id'),
++    total_price=Sum('price')
++)
++print(f"SQL: {result.query}")
++for item in result:
++    print(f"  {item['category']}: {item['count']} items, total price: {item['total_price']}")
++
++print("\nTest 2: Aggregation without Meta.ordering")
++result = ProductNoOrdering.objects.values('category').annotate(
++    count=Count('id'),
++    total_price=Sum('price')
++)
++print(f"SQL: {result.query}")
++for item in result:
++    print(f"  {item['category']}: {item['count']} items, total price: {item['total_price']}")
++
++print("\nTest 3: Explicit order_by with aggregation")
++result = Product.objects.values('category').annotate(
++    count=Count('id')
++).order_by('category')
++print(f"SQL: {result.query}")
++for item in result:
++    print(f"  {item['category']}: {item['count']} items")
++
++print("\nTest 4: No aggregation, just ordering")
++result = Product.objects.values('name', 'category')[:3]
++print(f"SQL: {result.query}")
++for item in result:
++    print(f"  {item['name']} - {item['category']}")
++
++print("\nAll tests completed!")
+diff --git a/test_ordering_group_by.py b/test_ordering_group_by.py
+new file mode 100644
+index 0000000000..eafc11eddb
+--- /dev/null
++++ b/test_ordering_group_by.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import Count
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a test model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    category = models.CharField(max_length=50)
++    created_at = models.DateTimeField(auto_now_add=True)
++    
++    class Meta:
++        app_label = 'test'
++        ordering = ['created_at', 'name']  # This should not affect GROUP BY
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert test data
++TestModel.objects.create(name='Item 1', category='A')
++TestModel.objects.create(name='Item 2', category='A')
++TestModel.objects.create(name='Item 3', category='B')
++TestModel.objects.create(name='Item 4', category='B')
++TestModel.objects.create(name='Item 5', category='B')
++
++# Test aggregation - this should group by category only, not by ordering fields
++print("Testing aggregation with Meta.ordering...")
++result = TestModel.objects.values('category').annotate(count=Count('id'))
++
++# Print the SQL query to see if ordering fields are in GROUP BY
++print("\nGenerated SQL:")
++print(result.query)
++
++# Print results
++print("\nResults:")
++for item in result:
++    print(f"Category {item['category']}: {item['count']} items")
++
++# Expected: Category A: 2 items, Category B: 3 items
++# If Meta.ordering fields are incorrectly included in GROUP BY, we might get wrong results

@@ -1,0 +1,325 @@
+diff --git a/django/contrib/contenttypes/management/__init__.py b/django/contrib/contenttypes/management/__init__.py
+index 2b5f688136..563cba2fdf 100644
+--- a/django/contrib/contenttypes/management/__init__.py
++++ b/django/contrib/contenttypes/management/__init__.py
+@@ -24,7 +24,7 @@ class RenameContentType(migrations.RunPython):
+             content_type.model = new_model
+             try:
+                 with transaction.atomic(using=db):
+-                    content_type.save(update_fields={'model'})
++                    content_type.save(using=db, update_fields={'model'})
+             except IntegrityError:
+                 # Gracefully fallback if a stale content type causes a
+                 # conflict as remove_stale_contenttypes will take care of
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..56136d633c
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python
++"""
++Script to reproduce the issue where RenameContentType._rename() 
++doesn't save the content type on the correct database.
++"""
++
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings first
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': '/tmp/default.db',  # This won't have the content type table
++        },
++        'other': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': '/tmp/other.db',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Now import Django modules
++from django.db import models, connection, connections
++from django.contrib.contenttypes.models import ContentType
++from django.contrib.contenttypes.management import RenameContentType
++from django.db import migrations
++from django.apps import apps
++
++# Clean up any existing databases
++import os
++for db_file in ['/tmp/default.db', '/tmp/other.db']:
++    if os.path.exists(db_file):
++        os.remove(db_file)
++
++# Create a mock schema editor
++class MockSchemaEditor:
++    def __init__(self, db_alias):
++        self.connection = type('obj', (object,), {'alias': db_alias})
++
++# Test the issue
++def test_rename_content_type():
++    # Only create tables in the 'other' database, not in default
++    with connections['other'].schema_editor() as schema_editor:
++        ContentType._meta.db_table = 'django_content_type'
++        schema_editor.create_model(ContentType)
++    
++    # Create a content type in the 'other' database
++    ct = ContentType.objects.using('other').create(
++        app_label='testapp',
++        model='oldmodel'
++    )
++    print(f"Created content type in 'other' database: {ct}")
++    
++    # Try to rename using RenameContentType
++    rename_op = RenameContentType('testapp', 'oldmodel', 'newmodel')
++    schema_editor = MockSchemaEditor('other')
++    
++    # This should use the 'other' database but will try to use 'default'
++    try:
++        rename_op._rename(apps, schema_editor, 'oldmodel', 'newmodel')
++        print("SUCCESS: Content type renamed successfully")
++        
++        # Verify it was saved to the correct database
++        ct_other = ContentType.objects.using('other').get(app_label='testapp')
++        print(f"Content type in 'other' database after rename: model={ct_other.model}")
++        
++    except Exception as e:
++        print(f"ERROR: {type(e).__name__}: {e}")
++        print("This error occurs because save() doesn't specify the database")
++        import traceback
++        traceback.print_exc()
++
++if __name__ == '__main__':
++    test_rename_content_type()
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..dd6a54babd
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,105 @@
++#!/usr/bin/env python
++"""
++Test script to verify the fix for RenameContentType._rename() 
++to save content type on the correct database.
++"""
++
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': '/tmp/test_default.db',
++        },
++        'other': {
++            'ENGINE': 'django.db.backends.sqlite3', 
++            'NAME': '/tmp/test_other.db',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    DATABASE_ROUTERS=['TestRouter'],
++)
++
++# Define a router that prevents migrations on default database
++class TestRouter:
++    def allow_migrate(self, db, app_label, model_name=None, **hints):
++        # Only allow migrations on 'other' database
++        return db == 'other'
++
++# Add the router to Python path
++sys.modules['TestRouter'] = type(sys)('TestRouter')
++sys.modules['TestRouter'].TestRouter = TestRouter
++
++django.setup()
++
++from django.db import connections
++from django.contrib.contenttypes.models import ContentType
++from django.contrib.contenttypes.management import RenameContentType
++from django.apps import apps
++
++# Clean up test databases
++for db_file in ['/tmp/test_default.db', '/tmp/test_other.db']:
++    if os.path.exists(db_file):
++        os.remove(db_file)
++
++def test_rename_with_fix():
++    print("Testing RenameContentType with the fix...")
++    
++    # Create content type table only in 'other' database
++    with connections['other'].schema_editor() as schema_editor:
++        schema_editor.create_model(ContentType)
++    
++    # Verify default database doesn't have the table
++    with connections['default'].cursor() as cursor:
++        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='django_content_type'")
++        if not cursor.fetchone():
++            print("[OK] Confirmed: default database does not have django_content_type table")
++    
++    # Create a content type in 'other' database
++    ct = ContentType.objects.using('other').create(
++        app_label='myapp',
++        model='myoldmodel'
++    )
++    print("[OK] Created content type in 'other' database: {}.{}".format(ct.app_label, ct.model))
++    
++    # Use RenameContentType operation
++    rename_op = RenameContentType('myapp', 'myoldmodel', 'mynewmodel')
++    
++    # Create a mock schema editor pointing to 'other' database
++    class MockSchemaEditor:
++        class MockConnection:
++            alias = 'other'
++        connection = MockConnection()
++    
++    schema_editor = MockSchemaEditor()
++    
++    try:
++        # This should now work with the fix
++        rename_op._rename(apps, schema_editor, 'myoldmodel', 'mynewmodel')
++        
++        # Verify the rename worked
++        ct_after = ContentType.objects.using('other').get(app_label='myapp')
++        if ct_after.model == 'mynewmodel':
++            print("[OK] SUCCESS: Content type renamed to: {}.{}".format(ct_after.app_label, ct_after.model))
++            print("[OK] The fix works correctly - save operation used the correct database!")
++        else:
++            print("[FAIL] Content type not renamed, still: {}".format(ct_after.model))
++            
++    except Exception as e:
++        print("[ERROR] {}: {}".format(type(e).__name__, e))
++        print("The fix may not be working correctly")
++        import traceback
++        traceback.print_exc()
++
++if __name__ == '__main__':
++    test_rename_with_fix()
+diff --git a/test_fix_simple.py b/test_fix_simple.py
+new file mode 100644
+index 0000000000..70a0ff3e5c
+--- /dev/null
++++ b/test_fix_simple.py
+@@ -0,0 +1,103 @@
++#!/usr/bin/env python
++"""
++Simple test to verify the fix for RenameContentType._rename() 
++"""
++
++import os
++import sys
++import django
++from django.conf import settings
++
++# Clean up test databases first
++for db_file in ['/tmp/test_default.db', '/tmp/test_other.db']:
++    if os.path.exists(db_file):
++        os.remove(db_file)
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': '/tmp/test_default.db',
++        },
++        'other': {
++            'ENGINE': 'django.db.backends.sqlite3', 
++            'NAME': '/tmp/test_other.db',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import connections
++from django.contrib.contenttypes.models import ContentType
++from django.contrib.contenttypes.management import RenameContentType
++from django.apps import apps
++
++def test_fix():
++    print("\nTesting that content_type.save() uses the correct database...")
++    
++    # Only create the content type table in 'other' database
++    print("\n1. Creating django_content_type table only in 'other' database...")
++    with connections['other'].schema_editor() as schema_editor:
++        schema_editor.create_model(ContentType)
++    
++    # Verify default database doesn't have the content type table
++    print("\n2. Verifying 'default' database does NOT have django_content_type table...")
++    try:
++        with connections['default'].cursor() as cursor:
++            cursor.execute("SELECT COUNT(*) FROM django_content_type")
++            print("[UNEXPECTED] Default database HAS the table!")
++    except Exception as e:
++        print("[EXPECTED] Default database does not have the table: {}".format(str(e)[:50]))
++    
++    # Create a content type in 'other' database
++    print("\n3. Creating content type in 'other' database...")
++    ct = ContentType.objects.using('other').create(
++        app_label='testapp',
++        model='oldmodel'
++    )
++    print("[OK] Created: app_label='{}', model='{}'".format(ct.app_label, ct.model))
++    
++    # Mock schema editor for 'other' database
++    class MockSchemaEditor:
++        class MockConnection:
++            alias = 'other'
++        connection = MockConnection()
++    
++    # Test the rename operation
++    print("\n4. Testing RenameContentType._rename() operation...")
++    rename_op = RenameContentType('testapp', 'oldmodel', 'newmodel')
++    schema_editor = MockSchemaEditor()
++    
++    try:
++        # With the fix, this should work even though default DB doesn't have the table
++        rename_op._rename(apps, schema_editor, 'oldmodel', 'newmodel')
++        
++        # Verify the content type was renamed in the 'other' database
++        ct_after = ContentType.objects.using('other').get(app_label='testapp')
++        
++        if ct_after.model == 'newmodel':
++            print("\n[SUCCESS] Content type was renamed successfully!")
++            print("  - Old model: 'oldmodel'")
++            print("  - New model: '{}'".format(ct_after.model))
++            print("\nThe fix is working correctly - the save() operation used the 'other' database")
++            print("as specified by the schema_editor, not the default database.")
++        else:
++            print("\n[FAIL] Content type was NOT renamed")
++            print("  - Expected: 'newmodel'")
++            print("  - Actual: '{}'".format(ct_after.model))
++            
++    except Exception as e:
++        print("\n[ERROR] Operation failed: {}".format(type(e).__name__))
++        print("Error message: {}".format(str(e)))
++        print("\nThis would happen without the fix if save() tries to use")
++        print("the default database which doesn't have the django_content_type table.")
++
++if __name__ == '__main__':
++    test_fix()

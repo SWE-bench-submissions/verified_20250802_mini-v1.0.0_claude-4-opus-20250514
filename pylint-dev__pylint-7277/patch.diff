@@ -1,0 +1,190 @@
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 000000000..eeeb84dc6
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,44 @@
++import sys
++import subprocess
++
++# Test the exact scenario from the PR
++print("Testing the exact scenario from PR...")
++print("=" * 60)
++
++# Create a test script that runs pylint via runpy
++test_script = '''
++import sys
++import runpy
++
++# Add a custom path
++sys.path.insert(0, "something")
++print(f"Before pylint: sys.path[0] = {repr(sys.path[0])}")
++
++# Run pylint
++try:
++    runpy.run_module('pylint', run_name="__main__", alter_sys=True)
++except SystemExit:
++    pass
++
++print(f"After pylint: sys.path[0] = {repr(sys.path[0])}")
++'''
++
++# Run the test
++result = subprocess.run([sys.executable, '-c', test_script], 
++                       capture_output=True, text=True)
++
++# Check the output
++if "Before pylint: sys.path[0] = 'something'" in result.stdout:
++    print("✓ Custom path was added correctly")
++else:
++    print("✗ Failed to add custom path")
++
++if "After pylint: sys.path[0] = 'something'" in result.stdout:
++    print("✓ Custom path was preserved after pylint (FIX WORKS!)")
++else:
++    print("✗ Custom path was removed by pylint (FIX FAILED)")
++
++print("\nOutput excerpt:")
++for line in result.stdout.split('\n'):
++    if 'sys.path[0]' in line:
++        print(line)
+diff --git a/pylint/__init__.py b/pylint/__init__.py
+index 9f3dd74e6..dcef42a75 100644
+--- a/pylint/__init__.py
++++ b/pylint/__init__.py
+@@ -96,7 +96,8 @@ def modify_sys_path() -> None:
+       if pylint is installed in an editable configuration (as the last item).
+       https://github.com/PyCQA/pylint/issues/4161
+     """
+-    sys.path.pop(0)
++    if sys.path and sys.path[0] in ("", ".", os.getcwd()):
++        sys.path.pop(0)
+     env_pythonpath = os.environ.get("PYTHONPATH", "")
+     cwd = os.getcwd()
+     if env_pythonpath.startswith(":") and env_pythonpath not in (f":{cwd}", ":."):
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 000000000..18f7013c9
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,55 @@
++import sys
++import os
++import runpy
++
++def test_case(description, setup_func):
++    print(f"\n{description}")
++    print("-" * 50)
++    
++    # Save original sys.path
++    original_path = sys.path.copy()
++    
++    # Setup the test case
++    setup_func()
++    
++    print(f"Before pylint: sys.path[:3] = {sys.path[:3]}")
++    
++    try:
++        # Import and call modify_sys_path directly
++        from pylint import modify_sys_path
++        modify_sys_path()
++    except Exception as e:
++        print(f"Error: {e}")
++    
++    print(f"After pylint:  sys.path[:3] = {sys.path[:3]}")
++    
++    # Restore original sys.path
++    sys.path[:] = original_path
++
++# Test case 1: Custom path at the beginning
++def setup1():
++    sys.path.insert(0, "custom_path")
++
++# Test case 2: Empty string at the beginning (should be removed)
++def setup2():
++    sys.path.insert(0, "")
++
++# Test case 3: Current directory "." at the beginning (should be removed)
++def setup3():
++    sys.path.insert(0, ".")
++
++# Test case 4: os.getcwd() at the beginning (should be removed)
++def setup4():
++    sys.path.insert(0, os.getcwd())
++
++# Test case 5: Multiple custom paths
++def setup5():
++    sys.path.insert(0, "path1")
++    sys.path.insert(0, "path2")
++
++# Run all test cases
++test_case("Test 1: Custom path (should NOT be removed)", setup1)
++test_case("Test 2: Empty string (should be removed)", setup2)
++test_case("Test 3: Current directory '.' (should be removed)", setup3)
++test_case("Test 4: os.getcwd() (should be removed)", setup4)
++test_case("Test 5: Multiple custom paths (should NOT be removed)", setup5)
+diff --git a/test_file.py b/test_file.py
+new file mode 100644
+index 000000000..e904651a4
+--- /dev/null
++++ b/test_file.py
+@@ -0,0 +1 @@
++print('test')
+diff --git a/test_issue.py b/test_issue.py
+new file mode 100644
+index 000000000..79541a520
+--- /dev/null
++++ b/test_issue.py
+@@ -0,0 +1,19 @@
++import sys
++import runpy
++
++print("Before inserting custom path:")
++print(f"sys.path[0] = {repr(sys.path[0])}")
++
++sys.path.insert(0, "something")
++
++print("\nAfter inserting custom path:")
++print(f"sys.path[0] = {repr(sys.path[0])}")
++print(f"sys.path[1] = {repr(sys.path[1])}")
++
++try:
++    runpy.run_module('pylint', run_name="__main__", alter_sys=True)
++except SystemExit:
++    pass
++
++print("\nAfter running pylint:")
++print(f"sys.path[0] = {repr(sys.path[0])}")
+diff --git a/test_pythonpath.py b/test_pythonpath.py
+new file mode 100644
+index 000000000..e9448b523
+--- /dev/null
++++ b/test_pythonpath.py
+@@ -0,0 +1,27 @@
++import sys
++import os
++
++# Test PYTHONPATH handling
++def test_pythonpath():
++    # Save original
++    original_path = sys.path.copy()
++    original_pythonpath = os.environ.get("PYTHONPATH", "")
++    
++    # Test with PYTHONPATH starting with ":"
++    os.environ["PYTHONPATH"] = ":/some/path"
++    sys.path[:] = ["", "", "/testbed"]  # Simulate what Python does
++    
++    from pylint import modify_sys_path
++    print("Test PYTHONPATH=:/some/path")
++    print(f"Before: {sys.path[:3]}")
++    modify_sys_path()
++    print(f"After:  {sys.path[:3]}")
++    
++    # Restore
++    sys.path[:] = original_path
++    if original_pythonpath:
++        os.environ["PYTHONPATH"] = original_pythonpath
++    else:
++        os.environ.pop("PYTHONPATH", None)
++
++test_pythonpath()

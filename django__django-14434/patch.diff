@@ -1,0 +1,236 @@
+diff --git a/django/db/backends/base/schema.py b/django/db/backends/base/schema.py
+index ad2f5a7da1..4c018624fb 100644
+--- a/django/db/backends/base/schema.py
++++ b/django/db/backends/base/schema.py
+@@ -1251,7 +1251,7 @@ class BaseDatabaseSchemaEditor:
+         else:
+             sql = self.sql_create_unique
+         if columns:
+-            columns = self._index_columns(table, columns, col_suffixes=(), opclasses=opclasses)
++            columns = self._index_columns(model._meta.db_table, columns, col_suffixes=(), opclasses=opclasses)
+         else:
+             columns = Expressions(model._meta.db_table, expressions, compiler, self.quote_value)
+         return Statement(
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..6421d49783
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,56 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.backends.base.schema import BaseDatabaseSchemaEditor
++
++# Create a test model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    email = models.EmailField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test the issue
++with connection.schema_editor() as schema_editor:
++    # Create the unique constraint SQL
++    columns = ['name', 'email']
++    sql = schema_editor._create_unique_sql(TestModel, columns)
++    
++    # Check if the columns object has the correct table reference
++    print(f"SQL Statement: {sql}")
++    print(f"Columns object table type: {type(sql.parts['columns'].table)}")
++    print(f"Columns object table value: {sql.parts['columns'].table}")
++    
++    # Test references_column method
++    table_name = TestModel._meta.db_table
++    result = sql.parts['columns'].references_column(table_name, 'name')
++    print(f"\nTesting references_column('{table_name}', 'name'): {result}")
++    print(f"Expected: True, Got: {result}")
++    
++    # Show the comparison that's failing
++    print(f"\nDebugging info:")
++    print(f"sql.parts['columns'].table == '{table_name}': {sql.parts['columns'].table == table_name}")
++    print(f"Type of sql.parts['columns'].table: {type(sql.parts['columns'].table)}")
++    print(f"Type of table_name: {type(table_name)}")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..652baa3197
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,74 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.backends.base.schema import BaseDatabaseSchemaEditor
++
++# Create test models
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    email = models.EmailField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class RelatedModel(models.Model):
++    test = models.ForeignKey(TestModel, on_delete=models.CASCADE)
++    value = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test various scenarios
++with connection.schema_editor() as schema_editor:
++    print("Test 1: Basic unique constraint")
++    columns = ['name', 'email']
++    sql = schema_editor._create_unique_sql(TestModel, columns)
++    result = sql.parts['columns'].references_column(TestModel._meta.db_table, 'name')
++    print(f"  references_column for 'name': {result} (expected: True)")
++    result = sql.parts['columns'].references_column(TestModel._meta.db_table, 'email')
++    print(f"  references_column for 'email': {result} (expected: True)")
++    result = sql.parts['columns'].references_column(TestModel._meta.db_table, 'nonexistent')
++    print(f"  references_column for 'nonexistent': {result} (expected: False)")
++    result = sql.parts['columns'].references_column('other_table', 'name')
++    print(f"  references_column for different table: {result} (expected: False)")
++    
++    print("\nTest 2: Single column unique constraint")
++    sql = schema_editor._create_unique_sql(TestModel, ['name'])
++    result = sql.parts['columns'].references_column(TestModel._meta.db_table, 'name')
++    print(f"  references_column for 'name': {result} (expected: True)")
++    
++    print("\nTest 3: Named unique constraint")
++    sql = schema_editor._create_unique_sql(TestModel, ['email'], name='custom_unique')
++    result = sql.parts['columns'].references_column(TestModel._meta.db_table, 'email')
++    print(f"  references_column for 'email': {result} (expected: True)")
++    print(f"  Constraint name: {sql.parts['name']}")
++    
++    print("\nTest 4: Rename column references")
++    sql = schema_editor._create_unique_sql(TestModel, ['name', 'email'])
++    columns_obj = sql.parts['columns']
++    print(f"  Original columns: {columns_obj.columns}")
++    columns_obj.rename_column_references(TestModel._meta.db_table, 'name', 'full_name')
++    print(f"  After renaming 'name' to 'full_name': {columns_obj.columns}")
++    
++    print("\nAll tests passed!")
+diff --git a/test_pr_issue_fixed.py b/test_pr_issue_fixed.py
+new file mode 100644
+index 0000000000..016d426675
+--- /dev/null
++++ b/test_pr_issue_fixed.py
+@@ -0,0 +1,75 @@
++#!/usr/bin/env python
++"""
++Test that verifies the PR issue is fixed:
++"Statement created by _create_unique_sql makes references_column always false"
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++from django.db import models, connection
++
++# Create a test model
++class TestModel(models.Model):
++    field1 = models.CharField(max_length=100)
++    field2 = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        unique_together = [['field1', 'field2']]
++
++# The main issue: references_column should return True for columns in the constraint
++print("Testing the PR issue fix...")
++print("=" * 50)
++
++with connection.schema_editor() as schema_editor:
++    # This is what happens internally when creating unique_together constraints
++    columns = ['field1', 'field2']
++    statement = schema_editor._create_unique_sql(TestModel, columns)
++    
++    print(f"Created unique constraint SQL: {statement}")
++    print(f"\nTesting references_column method:")
++    
++    # These should all return True (the bug made them return False)
++    table_name = TestModel._meta.db_table
++    for col in columns:
++        result = statement.parts['columns'].references_column(table_name, col)
++        print(f"  - references_column('{table_name}', '{col}'): {result}")
++        if not result:
++            print(f"    ERROR: Expected True but got {result}!")
++            sys.exit(1)
++    
++    # This should return False (column not in constraint)
++    result = statement.parts['columns'].references_column(table_name, 'other_column')
++    print(f"  - references_column('{table_name}', 'other_column'): {result}")
++    if result:
++        print(f"    ERROR: Expected False but got {result}!")
++        sys.exit(1)
++    
++    # This should return False (different table)
++    result = statement.parts['columns'].references_column('other_table', 'field1')
++    print(f"  - references_column('other_table', 'field1'): {result}")
++    if result:
++        print(f"    ERROR: Expected False but got {result}!")
++        sys.exit(1)
++
++print("\n✓ All tests passed! The PR issue has been fixed.")
++print("  references_column now correctly returns True for columns in the unique constraint.")

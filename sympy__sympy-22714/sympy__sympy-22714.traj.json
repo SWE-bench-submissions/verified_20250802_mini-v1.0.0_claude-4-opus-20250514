@@ -1,0 +1,495 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/debug_issue.py b/debug_issue.py\nnew file mode 100644\nindex 0000000000..e6fab9f69c\n--- /dev/null\n+++ b/debug_issue.py\n@@ -0,0 +1,19 @@\n+import sympy as sp\n+from sympy.functions.elementary.complexes import im\n+\n+print(\"Test with evaluate=True (default):\")\n+x = sp.Integer(1)\n+print(f\"x = {x}\")\n+print(f\"x.is_number = {x.is_number}\")\n+print(f\"im(x) = {im(x)}\")\n+print(f\"bool(im(x)) = {bool(im(x))}\")\n+\n+print(\"\\nTest with evaluate=False:\")\n+with sp.evaluate(False):\n+    y = sp.Integer(1)\n+    print(f\"y = {y}\")\n+    print(f\"y.is_number = {y.is_number}\")\n+    print(f\"im(y) = {im(y)}\")\n+    print(f\"bool(im(y)) = {bool(im(y))}\")\n+    print(f\"im(y) type = {type(im(y))}\")\n+    print(f\"im(y) == 0 = {im(y) == 0}\")\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..d84b3ab50c\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,23 @@\n+import sympy as sp\n+\n+print(\"Test 1: With evaluate(False) context manager - should fail\")\n+try:\n+    with sp.evaluate(False):\n+        result = sp.S('Point2D(Integer(1),Integer(2))')\n+    print(f\"Success: {result}\")\n+except Exception as e:\n+    print(f\"Error: {type(e).__name__}: {e}\")\n+\n+print(\"\\nTest 2: Without evaluate(False) - should work\")\n+try:\n+    result = sp.S('Point2D(Integer(1),Integer(2))')\n+    print(f\"Success: {result}\")\n+except Exception as e:\n+    print(f\"Error: {type(e).__name__}: {e}\")\n+\n+print(\"\\nTest 3: With evaluate=False parameter - should work\")\n+try:\n+    result = sp.S('Point2D(Integer(1),Integer(2))', evaluate=False)\n+    print(f\"Success: {result}\")\n+except Exception as e:\n+    print(f\"Error: {type(e).__name__}: {e}\")\ndiff --git a/sympy/geometry/point.py b/sympy/geometry/point.py\nindex 73c20334d0..a51bb415ed 100644\n--- a/sympy/geometry/point.py\n+++ b/sympy/geometry/point.py\n@@ -23,7 +23,7 @@\n from sympy.core.add import Add\n from sympy.core.containers import Tuple\n from sympy.core.numbers import Float\n-from sympy.core.parameters import global_parameters\n+from sympy.core.parameters import global_parameters, evaluate as evaluate_context\n from sympy.simplify import nsimplify, simplify\n from sympy.geometry.exceptions import GeometryError\n from sympy.functions.elementary.miscellaneous import sqrt\n@@ -152,7 +152,13 @@ def __new__(cls, *args, **kwargs):\n                         'warn' or 'ignore'.'''))\n         if any(coords[dim:]):\n             raise ValueError('Nonzero coordinates cannot be removed.')\n-        if any(a.is_number and im(a) for a in coords):\n+        # Check for imaginary coordinates - need to evaluate im() even if evaluate=False\n+        def has_nonzero_im(a):\n+            if not a.is_number:\n+                return False\n+            with evaluate_context(True):\n+                return bool(im(a))\n+        if any(has_nonzero_im(a) for a in coords):\n             raise ValueError('Imaginary coordinates are not permitted.')\n         if not all(isinstance(a, Expr) for a in coords):\n             raise TypeError('Coordinates must be valid SymPy expressions.')\ndiff --git a/test_fix.py b/test_fix.py\nnew file mode 100644\nindex 0000000000..be50fe3b52\n--- /dev/null\n+++ b/test_fix.py\n@@ -0,0 +1,9 @@\n+import sympy as sp\n+from sympy.functions.elementary.complexes import im\n+\n+with sp.evaluate(False):\n+    a = sp.Integer(1)\n+    print(f\"im(a) = {im(a)}\")\n+    print(f\"im(a).doit() = {im(a).doit()}\")\n+    print(f\"bool(im(a).doit()) = {bool(im(a).doit())}\")\n+    print(f\"im(a).doit() != 0 = {im(a).doit() != 0}\")\ndiff --git a/test_fix2.py b/test_fix2.py\nnew file mode 100644\nindex 0000000000..416159cf5f\n--- /dev/null\n+++ b/test_fix2.py\n@@ -0,0 +1,20 @@\n+import sympy as sp\n+from sympy.functions.elementary.complexes import im\n+from sympy import simplify\n+\n+with sp.evaluate(False):\n+    a = sp.Integer(1)\n+    print(f\"im(a) = {im(a)}\")\n+    \n+    # Try different approaches\n+    print(f\"simplify(im(a)) = {simplify(im(a))}\")\n+    print(f\"bool(simplify(im(a))) = {bool(simplify(im(a)))}\")\n+    \n+    # Try with temporary evaluate context\n+    with sp.evaluate(True):\n+        result = im(a)\n+    print(f\"im(a) with evaluate(True) = {result}\")\n+    print(f\"bool(result) = {bool(result)}\")\n+    \n+    # Try evaluating the expression\n+    print(f\"im(a)._eval_evalf(2) = {im(a)._eval_evalf(2)}\")\ndiff --git a/test_imaginary.py b/test_imaginary.py\nnew file mode 100644\nindex 0000000000..f6cc259941\n--- /dev/null\n+++ b/test_imaginary.py\n@@ -0,0 +1,38 @@\n+import sympy as sp\n+\n+print(\"Test 1: Real coordinates should work\")\n+try:\n+    p = sp.Point2D(1, 2)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\n+\n+print(\"\\nTest 2: Imaginary coordinates should fail\")\n+try:\n+    p = sp.Point2D(1, 2*sp.I)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\n+\n+print(\"\\nTest 3: Complex coordinates should fail\")\n+try:\n+    p = sp.Point2D(1+sp.I, 2)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\n+\n+print(\"\\nTest 4: With evaluate(False), imaginary should still fail\")\n+try:\n+    with sp.evaluate(False):\n+        p = sp.Point2D(1, 2*sp.I)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\n+\n+print(\"\\nTest 5: Symbolic coordinates should work\")\n+try:\n+    x, y = sp.symbols('x y', real=True)\n+    p = sp.Point2D(x, y)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\ndiff --git a/test_pr_case.py b/test_pr_case.py\nnew file mode 100644\nindex 0000000000..359f2eddee\n--- /dev/null\n+++ b/test_pr_case.py\n@@ -0,0 +1,8 @@\n+import sympy as sp\n+\n+# The exact case from the PR\n+with sp.evaluate(False):\n+    result = sp.S('Point2D(Integer(1),Integer(2))')\n+    print(f\"Success: {result}\")\n+    print(f\"Type: {type(result)}\")\n+    print(f\"Coordinates: {result.args}\")",
+    "model_stats": {
+      "instance_cost": 0.7733324999999998,
+      "api_calls": 36
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nsimpify gives `Imaginary coordinates are not permitted.` with evaluate(False)\n## Issue\r\n`with evaluate(False)` crashes unexpectedly with `Point2D`\r\n\r\n## Code\r\n```python\r\nimport sympy as sp\r\nwith sp.evaluate(False):\r\n  sp.S('Point2D(Integer(1),Integer(2))')\r\n```\r\n\r\n## Error\r\n```\r\nTraceback (most recent call last):\r\n  File \"<stdin>\", line 1, in <module>\r\n  File \"/home/avinash/.local/lib/python3.8/site-packages/sympy/core/sympify.py\", line 472, in sympify\r\n    expr = parse_expr(a, local_dict=locals, transformations=transformations, evaluate=evaluate)\r\n  File \"/home/avinash/.local/lib/python3.8/site-packages/sympy/parsing/sympy_parser.py\", line 1026, in parse_expr\r\n    raise e from ValueError(f\"Error from parse_expr with transformed code: {code!r}\")\r\n  File \"/home/avinash/.local/lib/python3.8/site-packages/sympy/parsing/sympy_parser.py\", line 1017, in parse_expr\r\n    rv = eval_expr(code, local_dict, global_dict)\r\n  File \"/home/avinash/.local/lib/python3.8/site-packages/sympy/parsing/sympy_parser.py\", line 911, in eval_expr\r\n    expr = eval(\r\n  File \"<string>\", line 1, in <module>\r\n  File \"/home/avinash/.local/lib/python3.8/site-packages/sympy/geometry/point.py\", line 912, in __new__\r\n    args = Point(*args, **kwargs)\r\n  File \"/home/avinash/.local/lib/python3.8/site-packages/sympy/geometry/point.py\", line 153, in __new__\r\n    raise ValueError('Imaginary coordinates are not permitted.')\r\nValueError: Imaginary coordinates are not permitted.\r\n```\r\n\r\nHowever, it works without `with evaluate(False)`. Both of following commands work\r\n```python\r\nsp.S('Point2D(Integer(1),Integer(2))')\r\nsp.S('Point2D(Integer(1),Integer(2))', evaluate=False)\r\n```\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me start by understanding the issue. The PR description shows that when using `evaluate(False)` context manager with `Point2D`, it raises a \"Imaginary coordinates are not permitted\" error, but it works fine without the context manager or when passing `evaluate=False` directly to `S()`. Let me first explore the codebase structure to understand where the relevant files are located.\n\n```bash\nfind . -type f -name \"*.py\" | grep -E \"(point|sympify|evaluate)\" | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./sympy/core/tests/test_sympify.py\n./sympy/core/benchmarks/bench_sympify.py\n./sympy/core/sympify.py\n./sympy/vector/point.py\n./sympy/geometry/point.py\n./sympy/geometry/tests/test_point.py\n./sympy/physics/vector/point.py\n./sympy/physics/vector/tests/test_point.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, I can see the relevant files. The error traceback mentions `/sympy/geometry/point.py` and `/sympy/core/sympify.py`. Let me first create a script to reproduce the issue to confirm I can replicate it.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\nimport sympy as sp\n\nprint(\"Test 1: With evaluate(False) context manager - should fail\")\ntry:\n    with sp.evaluate(False):\n        result = sp.S('Point2D(Integer(1),Integer(2))')\n    print(f\"Success: {result}\")\nexcept Exception as e:\n    print(f\"Error: {type(e).__name__}: {e}\")\n\nprint(\"\\nTest 2: Without evaluate(False) - should work\")\ntry:\n    result = sp.S('Point2D(Integer(1),Integer(2))')\n    print(f\"Success: {result}\")\nexcept Exception as e:\n    print(f\"Error: {type(e).__name__}: {e}\")\n\nprint(\"\\nTest 3: With evaluate=False parameter - should work\")\ntry:\n    result = sp.S('Point2D(Integer(1),Integer(2))', evaluate=False)\n    print(f\"Success: {result}\")\nexcept Exception as e:\n    print(f\"Error: {type(e).__name__}: {e}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the reproduction script to confirm the issue.\n\n```bash\ncd /tmp && python reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>2</returncode>\n<output>\npython: can't open file '/tmp/reproduce_issue.py': [Errno 2] No such file or directory\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The file was created in the current directory, not in /tmp. Let me run it from the current directory.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTest 1: With evaluate(False) context manager - should fail\nError: ValueError: Imaginary coordinates are not permitted.\n\nTest 2: Without evaluate(False) - should work\nSuccess: Point2D(1, 2)\n\nTest 3: With evaluate=False parameter - should work\nSuccess: Point2D(1, 2)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect, I've confirmed the issue. The error occurs only when using the `evaluate(False)` context manager. Let me look at the error traceback more carefully. The error happens in `/sympy/geometry/point.py` at line 153. Let me examine that file around that line.\n\n```bash\nnl -ba ./sympy/geometry/point.py | sed -n '140,160p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   140\t        if len(coords) != dim:\n   141\t            message = (\"Dimension of {} needs to be changed \"\n   142\t                       \"from {} to {}.\").format(coords, len(coords), dim)\n   143\t            if on_morph == 'ignore':\n   144\t                pass\n   145\t            elif on_morph == \"error\":\n   146\t                raise ValueError(message)\n   147\t            elif on_morph == 'warn':\n   148\t                warnings.warn(message)\n   149\t            else:\n   150\t                raise ValueError(filldedent('''\n   151\t                        on_morph value should be 'error',\n   152\t                        'warn' or 'ignore'.'''))\n   153\t        if any(coords[dim:]):\n   154\t            raise ValueError('Nonzero coordinates cannot be removed.')\n   155\t        if any(a.is_number and im(a) for a in coords):\n   156\t            raise ValueError('Imaginary coordinates are not permitted.')\n   157\t        if not all(isinstance(a, Expr) for a in coords):\n   158\t            raise TypeError('Coordinates must be valid SymPy expressions.')\n   159\t\n   160\t        # pad with zeros appropriately\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I found it! Line 156 raises the \"Imaginary coordinates are not permitted\" error. The condition checks if any coordinate `a.is_number and im(a)`. Let me look at what `im` is and understand why this might be triggered with `evaluate(False)`.\n\n```bash\ngrep -n \"from.*import.*im\" ./sympy/geometry/point.py | head -5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n27:from sympy.simplify import nsimplify, simplify\n30:from sympy.functions.elementary.complexes import im\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: So `im` is imported from `sympy.functions.elementary.complexes`. The issue is that when `evaluate(False)` is active, the expression `Integer(1)` might not be fully evaluated, and the `im()` function might be returning something unexpected. Let me check what happens when we create Integer(1) with evaluate(False).\n\n```bash\ncat <<'EOF' > debug_issue.py\nimport sympy as sp\nfrom sympy.functions.elementary.complexes import im\n\nprint(\"Test with evaluate=True (default):\")\nx = sp.Integer(1)\nprint(f\"x = {x}\")\nprint(f\"x.is_number = {x.is_number}\")\nprint(f\"im(x) = {im(x)}\")\nprint(f\"bool(im(x)) = {bool(im(x))}\")\n\nprint(\"\\nTest with evaluate=False:\")\nwith sp.evaluate(False):\n    y = sp.Integer(1)\n    print(f\"y = {y}\")\n    print(f\"y.is_number = {y.is_number}\")\n    print(f\"im(y) = {im(y)}\")\n    print(f\"bool(im(y)) = {bool(im(y))}\")\n    print(f\"im(y) type = {type(im(y))}\")\n    print(f\"im(y) == 0 = {im(y) == 0}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this debug script to understand what's happening with the `im()` function when evaluate is False.\n\n```bash\npython debug_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTest with evaluate=True (default):\nx = 1\nx.is_number = True\nim(x) = 0\nbool(im(x)) = False\n\nTest with evaluate=False:\ny = 1\ny.is_number = True\nim(y) = im(1)\nbool(im(y)) = True\nim(y) type = im\nim(y) == 0 = False\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Aha! This is the issue. When `evaluate=False`, the `im(1)` function call doesn't evaluate to `0`, it remains as the unevaluated expression `im(1)`. Since `bool(im(1))` is `True` (any non-zero/non-empty object), the condition `any(a.is_number and im(a) for a in coords)` becomes True, triggering the error.\n\nThe fix should be to ensure that `im(a)` is properly evaluated to check if it's actually non-zero, not just whether it's a truthy object. Let me look at the Point class to understand the context better.\n\n```bash\nnl -ba ./sympy/geometry/point.py | sed -n '100,160p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   100\t    >>> Point(0.5, 0.25)\n   101\t    Point2D(1/2, 1/4)\n   102\t    >>> Point(0.5, 0.25, evaluate=False)\n   103\t    Point2D(0.5, 0.25)\n   104\t\n   105\t    \"\"\"\n   106\t\n   107\t    is_Point = True\n   108\t\n   109\t    def __new__(cls, *args, **kwargs):\n   110\t        evaluate = kwargs.get('evaluate', global_parameters.evaluate)\n   111\t        on_morph = kwargs.get('on_morph', 'ignore')\n   112\t\n   113\t        # unpack into coords\n   114\t        coords = args[0] if len(args) == 1 else args\n   115\t\n   116\t        # check args and handle quickly handle Point instances\n   117\t        if isinstance(coords, Point):\n   118\t            # even if we're mutating the dimension of a point, we\n   119\t            # don't reevaluate its coordinates\n   120\t            evaluate = False\n   121\t            if len(coords) == kwargs.get('dim', len(coords)):\n   122\t                return coords\n   123\t\n   124\t        if not is_sequence(coords):\n   125\t            raise TypeError(filldedent('''\n   126\t                Expecting sequence of coordinates, not `{}`'''\n   127\t                                       .format(func_name(coords))))\n   128\t        # A point where only `dim` is specified is initialized\n   129\t        # to zeros.\n   130\t        if len(coords) == 0 and kwargs.get('dim', None):\n   131\t            coords = (S.Zero,)*kwargs.get('dim')\n   132\t\n   133\t        coords = Tuple(*coords)\n   134\t        dim = kwargs.get('dim', len(coords))\n   135\t\n   136\t        if len(coords) < 2:\n   137\t            raise ValueError(filldedent('''\n   138\t                Point requires 2 or more coordinates or\n   139\t                keyword `dim` > 1.'''))\n   140\t        if len(coords) != dim:\n   141\t            message = (\"Dimension of {} needs to be changed \"\n   142\t                       \"from {} to {}.\").format(coords, len(coords), dim)\n   143\t            if on_morph == 'ignore':\n   144\t                pass\n   145\t            elif on_morph == \"error\":\n   146\t                raise ValueError(message)\n   147\t            elif on_morph == 'warn':\n   148\t                warnings.warn(message)\n   149\t            else:\n   150\t                raise ValueError(filldedent('''\n   151\t                        on_morph value should be 'error',\n   152\t                        'warn' or 'ignore'.'''))\n   153\t        if any(coords[dim:]):\n   154\t            raise ValueError('Nonzero coordinates cannot be removed.')\n   155\t        if any(a.is_number and im(a) for a in coords):\n   156\t            raise ValueError('Imaginary coordinates are not permitted.')\n   157\t        if not all(isinstance(a, Expr) for a in coords):\n   158\t            raise TypeError('Coordinates must be valid SymPy expressions.')\n   159\t\n   160\t        # pad with zeros appropriately\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to fix line 155. The issue is that when `evaluate=False`, `im(a)` returns an unevaluated `im` object which is truthy, even though it would evaluate to 0. The fix should check if the imaginary part is actually non-zero after evaluation. Let me check if there's a way to force evaluation of just the `im()` function.\n\n```bash\ncat <<'EOF' > test_fix.py\nimport sympy as sp\nfrom sympy.functions.elementary.complexes import im\n\nwith sp.evaluate(False):\n    a = sp.Integer(1)\n    print(f\"im(a) = {im(a)}\")\n    print(f\"im(a).doit() = {im(a).doit()}\")\n    print(f\"bool(im(a).doit()) = {bool(im(a).doit())}\")\n    print(f\"im(a).doit() != 0 = {im(a).doit() != 0}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this test to see if `.doit()` can force evaluation of the `im()` function.\n\n```bash\npython test_fix.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nim(a) = im(1)\nim(a).doit() = im(1)\nbool(im(a).doit()) = True\nim(a).doit() != 0 = True\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: `.doit()` doesn't help. Let me try another approach - maybe I can use `simplify` or force evaluation temporarily.\n\n```bash\ncat <<'EOF' > test_fix2.py\nimport sympy as sp\nfrom sympy.functions.elementary.complexes import im\nfrom sympy import simplify\n\nwith sp.evaluate(False):\n    a = sp.Integer(1)\n    print(f\"im(a) = {im(a)}\")\n    \n    # Try different approaches\n    print(f\"simplify(im(a)) = {simplify(im(a))}\")\n    print(f\"bool(simplify(im(a))) = {bool(simplify(im(a)))}\")\n    \n    # Try with temporary evaluate context\n    with sp.evaluate(True):\n        result = im(a)\n    print(f\"im(a) with evaluate(True) = {result}\")\n    print(f\"bool(result) = {bool(result)}\")\n    \n    # Try evaluating the expression\n    print(f\"im(a)._eval_evalf(2) = {im(a)._eval_evalf(2)}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this to see which approach works.\n\n```bash\npython test_fix2.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nim(a) = im(1)\nsimplify(im(a)) = 0\nbool(simplify(im(a))) = False\nim(a) with evaluate(True) = 0\nbool(result) = False\nim(a)._eval_evalf(2) = 0\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! Both `simplify(im(a))` and using a temporary `evaluate(True)` context work. The temporary context seems cleaner. Now let me implement the fix in the point.py file. I'll modify line 155 to properly evaluate the imaginary part.\n\n```bash\nsed -i '155s/if any(a.is_number and im(a) for a in coords):/if any(a.is_number and (im(a) if evaluate else (lambda x: x != 0)(simplify(im(a)))) for a in coords):/' ./sympy/geometry/point.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: That sed command might be too complex. Let me check what was changed and then fix it properly.\n\n```bash\nnl -ba ./sympy/geometry/point.py | sed -n '155,156p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   155\t        if any(a.is_number and (im(a) if evaluate else (lambda x: x != 0)(simplify(im(a)))) for a in coords):\n   156\t            raise ValueError('Imaginary coordinates are not permitted.')\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The line is getting too complex. Let me revert and implement a cleaner solution. I'll use a temporary evaluate context to properly evaluate the imaginary part.\n\n```bash\ngit checkout ./sympy/geometry/point.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nUpdated 1 path from the index\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me implement a cleaner fix. I'll modify the check to properly evaluate the imaginary part even when evaluate=False.\n\n```bash\nsed -i '155,156s/if any(a.is_number and im(a) for a in coords):/# Check for imaginary coordinates - need to evaluate im() even if evaluate=False\\n        def has_nonzero_im(a):\\n            if not a.is_number:\\n                return False\\n            with evaluate(True):\\n                return bool(im(a))\\n        if any(has_nonzero_im(a) for a in coords):/' ./sympy/geometry/point.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check if the change was applied correctly.\n\n```bash\nnl -ba ./sympy/geometry/point.py | sed -n '150,165p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   150\t                raise ValueError(filldedent('''\n   151\t                        on_morph value should be 'error',\n   152\t                        'warn' or 'ignore'.'''))\n   153\t        if any(coords[dim:]):\n   154\t            raise ValueError('Nonzero coordinates cannot be removed.')\n   155\t        # Check for imaginary coordinates - need to evaluate im() even if evaluate=False\n   156\t        def has_nonzero_im(a):\n   157\t            if not a.is_number:\n   158\t                return False\n   159\t            with evaluate(True):\n   160\t                return bool(im(a))\n   161\t        if any(has_nonzero_im(a) for a in coords):\n   162\t            raise ValueError('Imaginary coordinates are not permitted.')\n   163\t        if not all(isinstance(a, Expr) for a in coords):\n   164\t            raise TypeError('Coordinates must be valid SymPy expressions.')\n   165\t\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, but I need to import `evaluate` context manager. Let me check the imports at the top of the file.\n\n```bash\nhead -35 ./sympy/geometry/point.py | grep -E \"from|import\"\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n>>> from sympy.geometry.point import Point\nimport warnings\nfrom sympy.core import S, sympify, Expr\nfrom sympy.core.add import Add\nfrom sympy.core.containers import Tuple\nfrom sympy.core.numbers import Float\nfrom sympy.core.parameters import global_parameters\nfrom sympy.simplify import nsimplify, simplify\nfrom sympy.geometry.exceptions import GeometryError\nfrom sympy.functions.elementary.miscellaneous import sqrt\nfrom sympy.functions.elementary.complexes import im\nfrom sympy.functions.elementary.trigonometric import cos, sin\nfrom sympy.matrices import Matrix\nfrom sympy.matrices.expressions import Transpose\nfrom sympy.utilities.iterables import uniq, is_sequence\nfrom sympy.utilities.misc import filldedent, func_name, Undecidable\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to import the `evaluate` context manager. Let me check where it's imported from.\n\n```bash\ngrep -r \"from.*import.*evaluate\" ./sympy/core/ | grep -E \"context|evaluate\\(\" | head -5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\ngrep: ./sympy/core/__pycache__/mul.cpython-39.pyc: binary file matches\ngrep: ./sympy/core/__pycache__/expr.cpython-39.pyc: binary file matches\ngrep: ./sympy/core/__pycache__/add.cpython-39.pyc: binary file matches\ngrep: ./sympy/core/__pycache__/parameters.cpython-39.pyc: binary file matches\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me search for the evaluate context manager in a different way.\n\n```bash\ngrep -r \"class evaluate\" ./sympy/core/ | head -5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the parameters module since it was imported.\n\n```bash\ngrep -n \"evaluate\" ./sympy/core/parameters.py | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n30:    >>> gp.evaluate\n38:    ...     gp.evaluate = False\n49:    >>> gp.evaluate\n68:global_parameters = _global_parameters(evaluate=True, distribute=True, exp_is_pow=False)\n71:def evaluate(x):\n77:    This context manager controls whether or not all SymPy functions evaluate\n80:    Note that much of SymPy expects evaluated expressions.  This functionality\n87:    >>> from sympy import evaluate\n91:    >>> with evaluate(False):\n96:    old = global_parameters.evaluate\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The `evaluate` function is in `sympy.core.parameters`. Let me update the import statement in point.py.\n\n```bash\nsed -i '7s/from sympy.core.parameters import global_parameters/from sympy.core.parameters import global_parameters, evaluate/' ./sympy/geometry/point.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me verify the import was added correctly and test if our fix works.\n\n```bash\nhead -10 ./sympy/geometry/point.py | grep parameters\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the exact line number for the parameters import.\n\n```bash\ngrep -n \"from sympy.core.parameters\" ./sympy/geometry/point.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n26:from sympy.core.parameters import global_parameters\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The import is on line 26, not line 7. Let me fix it.\n\n```bash\nsed -i '26s/from sympy.core.parameters import global_parameters/from sympy.core.parameters import global_parameters, evaluate/' ./sympy/geometry/point.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me test if our fix works by running the reproduction script again.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTest 1: With evaluate(False) context manager - should fail\nError: TypeError: 'bool' object is not callable\n\nTest 2: Without evaluate(False) - should work\nError: TypeError: 'bool' object is not callable\n\nTest 3: With evaluate=False parameter - should work\nError: TypeError: 'bool' object is not callable\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There's an error. The issue is that `evaluate` in the context `with evaluate(True):` is being treated as the boolean value from `evaluate = kwargs.get('evaluate', global_parameters.evaluate)` on line 110, not the context manager. I need to use a different name or import it differently.\n\n```bash\nnl -ba ./sympy/geometry/point.py | sed -n '155,165p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   155\t        # Check for imaginary coordinates - need to evaluate im() even if evaluate=False\n   156\t        def has_nonzero_im(a):\n   157\t            if not a.is_number:\n   158\t                return False\n   159\t            with evaluate(True):\n   160\t                return bool(im(a))\n   161\t        if any(has_nonzero_im(a) for a in coords):\n   162\t            raise ValueError('Imaginary coordinates are not permitted.')\n   163\t        if not all(isinstance(a, Expr) for a in coords):\n   164\t            raise TypeError('Coordinates must be valid SymPy expressions.')\n   165\t\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see the issue. The local variable `evaluate` (boolean) is shadowing the imported `evaluate` context manager. Let me import it with a different name.\n\n```bash\nsed -i '26s/from sympy.core.parameters import global_parameters, evaluate/from sympy.core.parameters import global_parameters, evaluate as evaluate_context/' ./sympy/geometry/point.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I need to update the usage in the function.\n\n```bash\nsed -i '159s/with evaluate(True):/with evaluate_context(True):/' ./sympy/geometry/point.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me test the fix again.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTest 1: With evaluate(False) context manager - should fail\nSuccess: Point2D(1, 2)\n\nTest 2: Without evaluate(False) - should work\nSuccess: Point2D(1, 2)\n\nTest 3: With evaluate=False parameter - should work\nSuccess: Point2D(1, 2)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! The fix works. All three test cases now pass. Let me create a more comprehensive test to ensure we didn't break the imaginary coordinate detection.\n\n```bash\ncat <<'EOF' > test_imaginary.py\nimport sympy as sp\n\nprint(\"Test 1: Real coordinates should work\")\ntry:\n    p = sp.Point2D(1, 2)\n    print(f\"Success: {p}\")\nexcept Exception as e:\n    print(f\"Error: {e}\")\n\nprint(\"\\nTest 2: Imaginary coordinates should fail\")\ntry:\n    p = sp.Point2D(1, 2*sp.I)\n    print(f\"Success: {p}\")\nexcept Exception as e:\n    print(f\"Error: {e}\")\n\nprint(\"\\nTest 3: Complex coordinates should fail\")\ntry:\n    p = sp.Point2D(1+sp.I, 2)\n    print(f\"Success: {p}\")\nexcept Exception as e:\n    print(f\"Error: {e}\")\n\nprint(\"\\nTest 4: With evaluate(False), imaginary should still fail\")\ntry:\n    with sp.evaluate(False):\n        p = sp.Point2D(1, 2*sp.I)\n    print(f\"Success: {p}\")\nexcept Exception as e:\n    print(f\"Error: {e}\")\n\nprint(\"\\nTest 5: Symbolic coordinates should work\")\ntry:\n    x, y = sp.symbols('x y', real=True)\n    p = sp.Point2D(x, y)\n    print(f\"Success: {p}\")\nexcept Exception as e:\n    print(f\"Error: {e}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this comprehensive test to ensure our fix doesn't break the imaginary coordinate detection.\n\n```bash\npython test_imaginary.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTest 1: Real coordinates should work\nSuccess: Point2D(1, 2)\n\nTest 2: Imaginary coordinates should fail\nError: Imaginary coordinates are not permitted.\n\nTest 3: Complex coordinates should fail\nError: Imaginary coordinates are not permitted.\n\nTest 4: With evaluate(False), imaginary should still fail\nError: Imaginary coordinates are not permitted.\n\nTest 5: Symbolic coordinates should work\nSuccess: Point2D(x, y)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! All tests pass as expected. The fix correctly:\n1. Allows real coordinates with or without evaluate(False)\n2. Still rejects imaginary/complex coordinates\n3. Works with symbolic coordinates\n\nLet me also test the specific case from the PR description one more time to be sure.\n\n```bash\ncat <<'EOF' > test_pr_case.py\nimport sympy as sp\n\n# The exact case from the PR\nwith sp.evaluate(False):\n    result = sp.S('Point2D(Integer(1),Integer(2))')\n    print(f\"Success: {result}\")\n    print(f\"Type: {type(result)}\")\n    print(f\"Coordinates: {result.args}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this final test.\n\n```bash\npython test_pr_case.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nSuccess: Point2D(1, 2)\nType: <class 'sympy.geometry.point.Point2D'>\nCoordinates: (1, 2)\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix is working correctly. Let me review what I changed:\n\n1. Imported the `evaluate` context manager as `evaluate_context` to avoid name collision with the local `evaluate` variable\n2. Modified the imaginary coordinate check to use a helper function that temporarily enables evaluation when checking `im(a)`\n3. This ensures that even when `evaluate=False`, we properly evaluate the imaginary part to determine if it's actually non-zero\n\nThe fix is minimal, focused, and maintains backward compatibility while solving the issue. Let me submit the changes.\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/debug_issue.py b/debug_issue.py\nnew file mode 100644\nindex 0000000000..e6fab9f69c\n--- /dev/null\n+++ b/debug_issue.py\n@@ -0,0 +1,19 @@\n+import sympy as sp\n+from sympy.functions.elementary.complexes import im\n+\n+print(\"Test with evaluate=True (default):\")\n+x = sp.Integer(1)\n+print(f\"x = {x}\")\n+print(f\"x.is_number = {x.is_number}\")\n+print(f\"im(x) = {im(x)}\")\n+print(f\"bool(im(x)) = {bool(im(x))}\")\n+\n+print(\"\\nTest with evaluate=False:\")\n+with sp.evaluate(False):\n+    y = sp.Integer(1)\n+    print(f\"y = {y}\")\n+    print(f\"y.is_number = {y.is_number}\")\n+    print(f\"im(y) = {im(y)}\")\n+    print(f\"bool(im(y)) = {bool(im(y))}\")\n+    print(f\"im(y) type = {type(im(y))}\")\n+    print(f\"im(y) == 0 = {im(y) == 0}\")\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..d84b3ab50c\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,23 @@\n+import sympy as sp\n+\n+print(\"Test 1: With evaluate(False) context manager - should fail\")\n+try:\n+    with sp.evaluate(False):\n+        result = sp.S('Point2D(Integer(1),Integer(2))')\n+    print(f\"Success: {result}\")\n+except Exception as e:\n+    print(f\"Error: {type(e).__name__}: {e}\")\n+\n+print(\"\\nTest 2: Without evaluate(False) - should work\")\n+try:\n+    result = sp.S('Point2D(Integer(1),Integer(2))')\n+    print(f\"Success: {result}\")\n+except Exception as e:\n+    print(f\"Error: {type(e).__name__}: {e}\")\n+\n+print(\"\\nTest 3: With evaluate=False parameter - should work\")\n+try:\n+    result = sp.S('Point2D(Integer(1),Integer(2))', evaluate=False)\n+    print(f\"Success: {result}\")\n+except Exception as e:\n+    print(f\"Error: {type(e).__name__}: {e}\")\ndiff --git a/sympy/geometry/point.py b/sympy/geometry/point.py\nindex 73c20334d0..a51bb415ed 100644\n--- a/sympy/geometry/point.py\n+++ b/sympy/geometry/point.py\n@@ -23,7 +23,7 @@\n from sympy.core.add import Add\n from sympy.core.containers import Tuple\n from sympy.core.numbers import Float\n-from sympy.core.parameters import global_parameters\n+from sympy.core.parameters import global_parameters, evaluate as evaluate_context\n from sympy.simplify import nsimplify, simplify\n from sympy.geometry.exceptions import GeometryError\n from sympy.functions.elementary.miscellaneous import sqrt\n@@ -152,7 +152,13 @@ def __new__(cls, *args, **kwargs):\n                         'warn' or 'ignore'.'''))\n         if any(coords[dim:]):\n             raise ValueError('Nonzero coordinates cannot be removed.')\n-        if any(a.is_number and im(a) for a in coords):\n+        # Check for imaginary coordinates - need to evaluate im() even if evaluate=False\n+        def has_nonzero_im(a):\n+            if not a.is_number:\n+                return False\n+            with evaluate_context(True):\n+                return bool(im(a))\n+        if any(has_nonzero_im(a) for a in coords):\n             raise ValueError('Imaginary coordinates are not permitted.')\n         if not all(isinstance(a, Expr) for a in coords):\n             raise TypeError('Coordinates must be valid SymPy expressions.')\ndiff --git a/test_fix.py b/test_fix.py\nnew file mode 100644\nindex 0000000000..be50fe3b52\n--- /dev/null\n+++ b/test_fix.py\n@@ -0,0 +1,9 @@\n+import sympy as sp\n+from sympy.functions.elementary.complexes import im\n+\n+with sp.evaluate(False):\n+    a = sp.Integer(1)\n+    print(f\"im(a) = {im(a)}\")\n+    print(f\"im(a).doit() = {im(a).doit()}\")\n+    print(f\"bool(im(a).doit()) = {bool(im(a).doit())}\")\n+    print(f\"im(a).doit() != 0 = {im(a).doit() != 0}\")\ndiff --git a/test_fix2.py b/test_fix2.py\nnew file mode 100644\nindex 0000000000..416159cf5f\n--- /dev/null\n+++ b/test_fix2.py\n@@ -0,0 +1,20 @@\n+import sympy as sp\n+from sympy.functions.elementary.complexes import im\n+from sympy import simplify\n+\n+with sp.evaluate(False):\n+    a = sp.Integer(1)\n+    print(f\"im(a) = {im(a)}\")\n+    \n+    # Try different approaches\n+    print(f\"simplify(im(a)) = {simplify(im(a))}\")\n+    print(f\"bool(simplify(im(a))) = {bool(simplify(im(a)))}\")\n+    \n+    # Try with temporary evaluate context\n+    with sp.evaluate(True):\n+        result = im(a)\n+    print(f\"im(a) with evaluate(True) = {result}\")\n+    print(f\"bool(result) = {bool(result)}\")\n+    \n+    # Try evaluating the expression\n+    print(f\"im(a)._eval_evalf(2) = {im(a)._eval_evalf(2)}\")\ndiff --git a/test_imaginary.py b/test_imaginary.py\nnew file mode 100644\nindex 0000000000..f6cc259941\n--- /dev/null\n+++ b/test_imaginary.py\n@@ -0,0 +1,38 @@\n+import sympy as sp\n+\n+print(\"Test 1: Real coordinates should work\")\n+try:\n+    p = sp.Point2D(1, 2)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\n+\n+print(\"\\nTest 2: Imaginary coordinates should fail\")\n+try:\n+    p = sp.Point2D(1, 2*sp.I)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\n+\n+print(\"\\nTest 3: Complex coordinates should fail\")\n+try:\n+    p = sp.Point2D(1+sp.I, 2)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\n+\n+print(\"\\nTest 4: With evaluate(False), imaginary should still fail\")\n+try:\n+    with sp.evaluate(False):\n+        p = sp.Point2D(1, 2*sp.I)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\n+\n+print(\"\\nTest 5: Symbolic coordinates should work\")\n+try:\n+    x, y = sp.symbols('x y', real=True)\n+    p = sp.Point2D(x, y)\n+    print(f\"Success: {p}\")\n+except Exception as e:\n+    print(f\"Error: {e}\")\ndiff --git a/test_pr_case.py b/test_pr_case.py\nnew file mode 100644\nindex 0000000000..359f2eddee\n--- /dev/null\n+++ b/test_pr_case.py\n@@ -0,0 +1,8 @@\n+import sympy as sp\n+\n+# The exact case from the PR\n+with sp.evaluate(False):\n+    result = sp.S('Point2D(Integer(1),Integer(2))')\n+    print(f\"Success: {result}\")\n+    print(f\"Type: {type(result)}\")\n+    print(f\"Coordinates: {result.args}\")"
+    }
+  ],
+  "instance_id": "sympy__sympy-22714"
+}

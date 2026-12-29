@@ -1,0 +1,329 @@
+diff --git a/django/forms/fields.py b/django/forms/fields.py
+index 9de2c60b35..c4744ba969 100644
+--- a/django/forms/fields.py
++++ b/django/forms/fields.py
+@@ -1258,7 +1258,7 @@ class JSONField(CharField):
+     def prepare_value(self, value):
+         if isinstance(value, InvalidJSONInput):
+             return value
+-        return json.dumps(value, cls=self.encoder)
++        return json.dumps(value, ensure_ascii=False, cls=self.encoder)
+ 
+     def has_changed(self, initial, data):
+         if super().has_changed(initial, data):
+@@ -1266,6 +1266,6 @@ class JSONField(CharField):
+         # For purposes of seeing whether something has changed, True isn't the
+         # same as 1 and the order of keys doesn't matter.
+         return (
+-            json.dumps(initial, sort_keys=True, cls=self.encoder) !=
+-            json.dumps(self.to_python(data), sort_keys=True, cls=self.encoder)
++            json.dumps(initial, sort_keys=True, ensure_ascii=False, cls=self.encoder) !=
++            json.dumps(self.to_python(data), sort_keys=True, ensure_ascii=False, cls=self.encoder)
+         )
+diff --git a/test_admin_simulation.py b/test_admin_simulation.py
+new file mode 100644
+index 0000000000..02f0aa16c4
+--- /dev/null
++++ b/test_admin_simulation.py
+@@ -0,0 +1,75 @@
++# -*- coding: utf-8 -*-
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.forms import JSONField
++from django.forms.widgets import Textarea
++
++# Simulate what happens in Django admin
++field = JSONField()
++widget = Textarea()
++
++# Test data with various Unicode characters
++test_data = {
++    'chinese': '中国',
++    'japanese': '日本',
++    'korean': '한국',
++    'arabic': 'العربية',
++    'emoji': '😀🎉',
++    'mixed': 'Hello 世界'
++}
++
++# Prepare value as the form field would
++prepared_value = field.prepare_value(test_data)
++
++# Check results
++print("Testing Unicode handling in JSONField:")
++print("-" * 50)
++
++# Check for escape sequences
++if any(seq in prepared_value for seq in ['\\u', '\\U']):
++    print("FAILED: Found Unicode escape sequences")
++else:
++    print("SUCCESS: No Unicode escape sequences found")
++
++# Check specific characters are preserved
++checks = [
++    ('中', 'Chinese'),
++    ('日', 'Japanese'),  
++    ('한', 'Korean'),
++    ('ا', 'Arabic'),
++    ('😀', 'Emoji')
++]
++
++print("\nCharacter preservation checks:")
++for char, name in checks:
++    if char in prepared_value:
++        print(f"  ✓ {name} character preserved")
++    else:
++        print(f"  ✗ {name} character NOT preserved")
++
++# Compare lengths
++import json
++escaped_value = json.dumps(test_data, ensure_ascii=True)
++print(f"\nLength comparison:")
++print(f"  With escaping: {len(escaped_value)} chars")
++print(f"  Without escaping: {len(prepared_value)} chars")
++print(f"  Saved: {len(escaped_value) - len(prepared_value)} chars")
+diff --git a/test_unicode_json.py b/test_unicode_json.py
+new file mode 100644
+index 0000000000..19640fb0bb
+--- /dev/null
++++ b/test_unicode_json.py
+@@ -0,0 +1,37 @@
++import json
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.forms import JSONField
++
++# Test the issue
++field = JSONField()
++chinese_data = {'name': '中国', 'city': '北京'}
++
++# This is what happens in the admin when displaying the field
++prepared_value = field.prepare_value(chinese_data)
++print("Current output (with ASCII encoding):")
++print(prepared_value)
++print()
++
++# What we want to see
++print("Expected output (without ASCII encoding):")
++print(json.dumps(chinese_data, ensure_ascii=False))
+diff --git a/test_unicode_json_fixed.py b/test_unicode_json_fixed.py
+new file mode 100644
+index 0000000000..2ca50e5f8d
+--- /dev/null
++++ b/test_unicode_json_fixed.py
+@@ -0,0 +1,54 @@
++import json
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.forms import JSONField
++
++# Test the fix
++field = JSONField()
++chinese_data = {'name': '中国', 'city': '北京'}
++
++# Test prepare_value
++prepared_value = field.prepare_value(chinese_data)
++print("Fixed output from prepare_value:")
++print(repr(prepared_value))
++print()
++
++# Test has_changed with Unicode data
++initial_data = {'name': '中国', 'city': '北京'}
++new_data = '{"name": "中国", "city": "北京"}'
++changed = field.has_changed(initial_data, new_data)
++print(f"has_changed (same data): {changed}")
++
++# Test with actually changed data
++new_data_changed = '{"name": "中国", "city": "上海"}'
++changed2 = field.has_changed(initial_data, new_data_changed)
++print(f"has_changed (different data): {changed2}")
++
++# Test edge cases
++print("\nEdge cases:")
++# Empty data
++print(f"Empty dict: {repr(field.prepare_value({}))}")
++# List with Unicode
++print(f"List with Unicode: {repr(field.prepare_value(['中文', '测试']))}")
++# Nested structure
++nested = {'user': {'name': '张三', 'age': 25}, 'tags': ['程序员', '北京']}
++print(f"Nested structure: {repr(field.prepare_value(nested))}")
+diff --git a/test_unicode_json_fixed2.py b/test_unicode_json_fixed2.py
+new file mode 100644
+index 0000000000..bfae7d9bdd
+--- /dev/null
++++ b/test_unicode_json_fixed2.py
+@@ -0,0 +1,53 @@
++# -*- coding: utf-8 -*-
++import json
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.forms import JSONField
++
++# Test the fix
++field = JSONField()
++chinese_data = {'name': '中国', 'city': '北京'}
++
++# Test prepare_value
++prepared_value = field.prepare_value(chinese_data)
++print("Fixed output from prepare_value:")
++# Check if Unicode characters are preserved (not escaped)
++if '\\u4e2d' in prepared_value:
++    print("FAILED: Unicode characters are still escaped")
++else:
++    print("SUCCESS: Unicode characters are preserved")
++    print("Length comparison - escaped vs unescaped:")
++    escaped = json.dumps(chinese_data, ensure_ascii=True)
++    print(f"  Escaped length: {len(escaped)}")
++    print(f"  Unescaped length: {len(prepared_value)}")
++
++# Test has_changed with Unicode data
++initial_data = {'name': '中国', 'city': '北京'}
++new_data = '{"name": "中国", "city": "北京"}'
++changed = field.has_changed(initial_data, new_data)
++print(f"\nhas_changed (same data): {changed}")
++
++# Verify the actual content by checking for escape sequences
++print("\nChecking for escape sequences:")
++print(f"Contains \\u escape: {'\\u' in prepared_value}")
++print(f"Contains Chinese chars: {'中' in prepared_value}")
+diff --git a/test_unicode_json_fixed3.py b/test_unicode_json_fixed3.py
+new file mode 100644
+index 0000000000..87d0e7e2be
+--- /dev/null
++++ b/test_unicode_json_fixed3.py
+@@ -0,0 +1,58 @@
++# -*- coding: utf-8 -*-
++import json
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.forms import JSONField
++
++# Test the fix
++field = JSONField()
++chinese_data = {'name': '中国', 'city': '北京'}
++
++# Test prepare_value
++prepared_value = field.prepare_value(chinese_data)
++print("Fixed output from prepare_value:")
++# Check if Unicode characters are preserved (not escaped)
++if '\\u4e2d' in prepared_value:
++    print("FAILED: Unicode characters are still escaped")
++else:
++    print("SUCCESS: Unicode characters are preserved")
++    print("Length comparison - escaped vs unescaped:")
++    escaped = json.dumps(chinese_data, ensure_ascii=True)
++    print(f"  Escaped length: {len(escaped)}")
++    print(f"  Unescaped length: {len(prepared_value)}")
++
++# Test has_changed with Unicode data
++initial_data = {'name': '中国', 'city': '北京'}
++new_data = '{"name": "中国", "city": "北京"}'
++changed = field.has_changed(initial_data, new_data)
++print(f"\nhas_changed (same data): {changed}")
++
++# Verify the actual content by checking for escape sequences
++print("\nChecking for escape sequences:")
++backslash_u = '\\u'
++print(f"Contains escape sequences: {backslash_u in prepared_value}")
++print(f"Contains Chinese chars: {'中' in prepared_value}")
++
++# Show a sample of the output
++print("\nFirst 50 chars of prepared_value:")
++print(prepared_value[:50])

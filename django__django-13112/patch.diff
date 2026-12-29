@@ -1,0 +1,333 @@
+diff --git a/django/db/models/fields/related.py b/django/db/models/fields/related.py
+index c2aea9c730..7b6bf9713f 100644
+--- a/django/db/models/fields/related.py
++++ b/django/db/models/fields/related.py
+@@ -582,7 +582,7 @@ class ForeignObject(RelatedField):
+         if self.remote_field.parent_link:
+             kwargs['parent_link'] = self.remote_field.parent_link
+         if isinstance(self.remote_field.model, str):
+-            kwargs['to'] = self.remote_field.model.lower()
++            kwargs['to'] = self.remote_field.model
+         else:
+             kwargs['to'] = self.remote_field.model._meta.label_lower
+         # If swappable is True, then see if we're actually pointing to the target
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..1ca3f25319
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,66 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    INSTALLED_APPS=[
++        'DJ_RegLogin',
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++# Create the app config
++from django.apps import AppConfig
++
++class DJ_RegLoginConfig(AppConfig):
++    name = 'DJ_RegLogin'
++    label = 'DJ_RegLogin'
++
++# Register the app
++from django.apps import apps
++apps.app_configs['DJ_RegLogin'] = DJ_RegLoginConfig('DJ_RegLogin', sys.modules[__name__])
++
++# Define models
++from django.db import models
++from django.contrib.auth.models import User
++
++class Category(models.Model):
++    title = models.CharField(max_length=100, db_index=True)
++    slug = models.SlugField(max_length=100, db_index=True)
++    
++    class Meta:
++        app_label = 'DJ_RegLogin'
++        verbose_name = 'Category'
++        verbose_name_plural = 'Categories'
++
++class Content(models.Model):
++    title = models.CharField(max_length=100, unique=True)
++    slug = models.SlugField(max_length=100, unique=True)
++    category = models.ForeignKey(Category, on_delete=models.CASCADE)
++    user = models.ForeignKey(User, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'DJ_RegLogin'
++
++# Try to run makemigrations
++from django.core.management import call_command
++try:
++    call_command('makemigrations', 'DJ_RegLogin', verbosity=2)
++except Exception as e:
++    print(f"Error: {e}")
++    import traceback
++    traceback.print_exc()
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..1e2074c7c8
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python
++"""Test that mixed-case app names work correctly with ForeignKey fields"""
++
++from django.db import models
++from django.db.models.fields.related import ForeignKey
++
++# Test 1: ForeignKey deconstruct with string reference
++print("Test 1: ForeignKey deconstruct with string reference")
++fk = ForeignKey('DJ_RegLogin.Category', on_delete=models.CASCADE)
++fk.remote_field.model = 'DJ_RegLogin.Category'  # Simulate string reference
++name, path, args, kwargs = fk.deconstruct()
++print(f"  Result: kwargs['to'] = {kwargs.get('to')}")
++assert kwargs['to'] == 'DJ_RegLogin.Category', f"Expected 'DJ_RegLogin.Category', got {kwargs['to']}"
++print("  PASSED")
++
++# Test 2: Check resolve_relation preserves case
++print("\nTest 2: resolve_relation preserves case")
++from django.db.models.fields.related import resolve_relation
++
++class MockMeta:
++    app_label = 'DJ_RegLogin'
++
++class MockModel:
++    _meta = MockMeta()
++
++result = resolve_relation(MockModel, 'Category')
++print(f"  Result: {result}")
++assert result == 'DJ_RegLogin.Category', f"Expected 'DJ_RegLogin.Category', got {result}"
++print("  PASSED")
++
++print("\nAll tests passed!")
+diff --git a/test_deconstruct_fix.py b/test_deconstruct_fix.py
+new file mode 100644
+index 0000000000..27da49641a
+--- /dev/null
++++ b/test_deconstruct_fix.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python
++"""Test the ForeignKey deconstruct fix directly"""
++
++# Let's examine the actual code to understand what was changed
++print("Checking ForeignKey.deconstruct() implementation...")
++with open('./django/db/models/fields/related.py', 'r') as f:
++    lines = f.readlines()
++    
++# Find the deconstruct method for ForeignKey
++in_foreignkey_deconstruct = False
++for i, line in enumerate(lines):
++    if 'class ForeignKey' in line:
++        class_start = i
++    if in_foreignkey_deconstruct and 'def ' in line and 'deconstruct' not in line:
++        break
++    if 'def deconstruct(self):' in line and i > class_start and i < class_start + 200:
++        in_foreignkey_deconstruct = True
++    if in_foreignkey_deconstruct and "kwargs['to']" in line:
++        print(f"Line {i+1}: {line.strip()}")
++        if 'self.remote_field.model.lower()' in line:
++            print("ERROR: Still using .lower() on the model reference!")
++        elif 'self.remote_field.model' in line and '.lower()' not in line:
++            print("GOOD: Not lowercasing the model reference")
++
++print("\nChecking ManyToManyField.deconstruct() for consistency...")
++# Find the deconstruct method for ManyToManyField  
++in_m2m_deconstruct = False
++for i, line in enumerate(lines):
++    if 'class ManyToManyField' in line:
++        class_start = i
++    if in_m2m_deconstruct and 'def ' in line and 'deconstruct' not in line:
++        break
++    if 'def deconstruct(self):' in line and i > class_start:
++        in_m2m_deconstruct = True
++    if in_m2m_deconstruct and "kwargs['to']" in line and 'isinstance' not in line:
++        print(f"Line {i+1}: {line.strip()}")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100755
+index 0000000000..4a98551b18
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,113 @@
++#!/usr/bin/env python
++import os
++import sys
++import tempfile
++import shutil
++
++# Create a temporary directory for our test app
++test_dir = tempfile.mkdtemp()
++app_dir = os.path.join(test_dir, 'DJ_RegLogin')
++os.makedirs(app_dir)
++
++# Create __init__.py
++with open(os.path.join(app_dir, '__init__.py'), 'w') as f:
++    f.write('')
++
++# Create apps.py
++with open(os.path.join(app_dir, 'apps.py'), 'w') as f:
++    f.write('''from django.apps import AppConfig
++
++class DJ_RegLoginConfig(AppConfig):
++    name = 'DJ_RegLogin'
++    verbose_name = "Contents"
++''')
++
++# Create models.py
++with open(os.path.join(app_dir, 'models.py'), 'w') as f:
++    f.write('''from django.db import models
++from django.contrib.auth.models import User
++
++class Category(models.Model):
++    title = models.CharField(max_length=100, db_index=True)
++    slug = models.SlugField(max_length=100, db_index=True)
++    
++    class Meta:
++        verbose_name = 'Category'
++        verbose_name_plural = 'Categories'
++
++class Content(models.Model):
++    title = models.CharField(max_length=100, unique=True)
++    slug = models.SlugField(max_length=100, unique=True)
++    category = models.ForeignKey(Category, on_delete=models.CASCADE)
++    user = models.ForeignKey(User, on_delete=models.CASCADE)
++    
++    class Meta:
++        pass
++''')
++
++# Add test directory to Python path
++sys.path.insert(0, test_dir)
++
++# Configure Django
++os.environ['DJANGO_SETTINGS_MODULE'] = 'test_settings'
++
++# Create settings file
++with open(os.path.join(test_dir, 'test_settings.py'), 'w') as f:
++    f.write('''
++DEBUG = True
++SECRET_KEY = 'test-key'
++INSTALLED_APPS = [
++    'DJ_RegLogin',
++    'django.contrib.contenttypes',
++    'django.contrib.auth',
++]
++DATABASES = {
++    'default': {
++        'ENGINE': 'django.db.backends.sqlite3',
++        'NAME': ':memory:',
++    }
++}
++USE_TZ = True
++''')
++
++# Now test
++import django
++django.setup()
++
++from django.core.management import call_command
++from django.db import connection
++
++try:
++    # Create migrations directory
++    migrations_dir = os.path.join(app_dir, 'migrations')
++    os.makedirs(migrations_dir)
++    with open(os.path.join(migrations_dir, '__init__.py'), 'w') as f:
++        f.write('')
++    
++    # Run makemigrations
++    print("Running makemigrations...")
++    call_command('makemigrations', 'DJ_RegLogin', verbosity=2)
++    print("SUCCESS: makemigrations completed without errors!")
++    
++    # Check the generated migration
++    import glob
++    migration_files = glob.glob(os.path.join(migrations_dir, '0001_*.py'))
++    if migration_files:
++        print("\nGenerated migration file:")
++        with open(migration_files[0], 'r') as f:
++            content = f.read()
++            # Check if the ForeignKey reference preserves the case
++            if "'DJ_RegLogin.category'" in content or '"DJ_RegLogin.category"' in content:
++                print("VERIFIED: App name case is preserved in migration!")
++            elif "'dj_reglogin.category'" in content or '"dj_reglogin.category"' in content:
++                print("ERROR: App name was lowercased in migration!")
++            else:
++                print("WARNING: Could not find expected reference in migration")
++            
++except Exception as e:
++    print(f"ERROR: {e}")
++    import traceback
++    traceback.print_exc()
++finally:
++    # Cleanup
++    shutil.rmtree(test_dir)
+diff --git a/test_lazy_reference.py b/test_lazy_reference.py
+new file mode 100644
+index 0000000000..ce90896bb4
+--- /dev/null
++++ b/test_lazy_reference.py
+@@ -0,0 +1,44 @@
++# Test to understand how Django handles lazy references with mixed-case app names
++
++# First, let's check how Django normalizes app labels in lazy references
++from django.db.models.fields.related import resolve_relation
++
++class MockMeta:
++    def __init__(self, app_label):
++        self.app_label = app_label
++
++class MockModel:
++    def __init__(self, app_label):
++        self._meta = MockMeta(app_label)
++
++# Test with mixed case app label
++model = MockModel('DJ_RegLogin')
++result = resolve_relation(model, 'Category')
++print(f"resolve_relation with DJ_RegLogin: {result}")
++
++# Now let's check how Django stores app configs
++from django.apps.registry import Apps
++
++apps = Apps()
++
++# Simulate app config registration
++from django.apps import AppConfig
++import sys
++
++class DJ_RegLoginConfig(AppConfig):
++    name = 'DJ_RegLogin'
++    
++# Create a mock module
++import types
++mock_module = types.ModuleType('DJ_RegLogin')
++sys.modules['DJ_RegLogin'] = mock_module
++
++config = DJ_RegLoginConfig('DJ_RegLogin', mock_module)
++print(f"AppConfig label: {config.label}")
++
++# Check if the issue is in how Django creates the lazy reference string
++print(f"\nWhen ForeignKey creates a lazy reference:")
++print(f"Model app_label: DJ_RegLogin")
++print(f"Model name: Category")
++print(f"Expected lazy reference: DJ_RegLogin.Category")
++print(f"But Django might be looking for: dj_reglogin.category (lowercase)")

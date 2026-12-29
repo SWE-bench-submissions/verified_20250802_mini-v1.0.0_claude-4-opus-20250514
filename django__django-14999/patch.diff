@@ -1,0 +1,467 @@
+diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py
+index 982816be3a..a871e51e25 100644
+--- a/django/db/migrations/operations/models.py
++++ b/django/db/migrations/operations/models.py
+@@ -321,11 +321,12 @@ class RenameModel(ModelOperation):
+         if self.allow_migrate_model(schema_editor.connection.alias, new_model):
+             old_model = from_state.apps.get_model(app_label, self.old_name)
+             # Move the main table
+-            schema_editor.alter_db_table(
+-                new_model,
+-                old_model._meta.db_table,
+-                new_model._meta.db_table,
+-            )
++            if old_model._meta.db_table != new_model._meta.db_table:
++                schema_editor.alter_db_table(
++                    new_model,
++                    old_model._meta.db_table,
++                    new_model._meta.db_table,
++                )
+             # Alter the fields pointing to us
+             for related_object in old_model._meta.related_objects:
+                 if related_object.related_model == old_model:
+@@ -354,11 +355,12 @@ class RenameModel(ModelOperation):
+                 # Rename the M2M table that's based on this model's name.
+                 old_m2m_model = old_field.remote_field.through
+                 new_m2m_model = new_field.remote_field.through
+-                schema_editor.alter_db_table(
+-                    new_m2m_model,
+-                    old_m2m_model._meta.db_table,
+-                    new_m2m_model._meta.db_table,
+-                )
++                if old_m2m_model._meta.db_table != new_m2m_model._meta.db_table:
++                    schema_editor.alter_db_table(
++                        new_m2m_model,
++                        old_m2m_model._meta.db_table,
++                        new_m2m_model._meta.db_table,
++                    )
+                 # Rename the column in the M2M table that's based on this
+                 # model's name.
+                 schema_editor.alter_field(
+diff --git a/fix_rename_model.py b/fix_rename_model.py
+new file mode 100644
+index 0000000000..8396f9b69d
+--- /dev/null
++++ b/fix_rename_model.py
+@@ -0,0 +1,19 @@
++import re
++
++# Read the file
++with open('./django/db/migrations/operations/models.py', 'r') as f:
++    content = f.read()
++
++# Find the database_forwards method and replace the alter_db_table section
++pattern = r'(def database_forwards.*?old_model = from_state\.apps\.get_model\(app_label, self\.old_name\)\n)(\s+# Move the main table\n\s+schema_editor\.alter_db_table\(\n\s+new_model,\n\s+old_model\._meta\.db_table,\n\s+new_model\._meta\.db_table,\n\s+\))'
++
++replacement = r'\1            # Move the main table\n            if old_model._meta.db_table != new_model._meta.db_table:\n                schema_editor.alter_db_table(\n                    new_model,\n                    old_model._meta.db_table,\n                    new_model._meta.db_table,\n                )'
++
++# Apply the replacement
++content = re.sub(pattern, replacement, content, flags=re.DOTALL)
++
++# Write back
++with open('./django/db/migrations/operations/models.py', 'w') as f:
++    f.write(content)
++
++print("Fix applied successfully!")
+diff --git a/fix_rename_model_m2m.py b/fix_rename_model_m2m.py
+new file mode 100644
+index 0000000000..cab5cc60aa
+--- /dev/null
++++ b/fix_rename_model_m2m.py
+@@ -0,0 +1,19 @@
++import re
++
++# Read the file
++with open('./django/db/migrations/operations/models.py', 'r') as f:
++    content = f.read()
++
++# Find the M2M alter_db_table section and add the same check
++pattern = r'(\s+# Rename the M2M table that\'s based on this model\'s name\.\n\s+old_m2m_model = old_field\.remote_field\.through\n\s+new_m2m_model = new_field\.remote_field\.through\n)(\s+schema_editor\.alter_db_table\(\n\s+new_m2m_model,\n\s+old_m2m_model\._meta\.db_table,\n\s+new_m2m_model\._meta\.db_table,\n\s+\))'
++
++replacement = r'\1                if old_m2m_model._meta.db_table != new_m2m_model._meta.db_table:\n                    schema_editor.alter_db_table(\n                        new_m2m_model,\n                        old_m2m_model._meta.db_table,\n                        new_m2m_model._meta.db_table,\n                    )'
++
++# Apply the replacement
++content = re.sub(pattern, replacement, content, flags=re.DOTALL)
++
++# Write back
++with open('./django/db/migrations/operations/models.py', 'w') as f:
++    f.write(content)
++
++print("M2M fix applied successfully!")
+diff --git a/test_database_operations.py b/test_database_operations.py
+new file mode 100644
+index 0000000000..0d17afd433
+--- /dev/null
++++ b/test_database_operations.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import models, connection
++from django.db.migrations.operations import RenameModel
++from django.db.migrations.state import ProjectState, ModelState
++from unittest.mock import Mock, patch
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++print("Testing database_forwards with mocked schema editor...")
++print("=" * 60)
++
++# Create states
++from_state = ProjectState()
++from_state.add_model(ModelState(
++    "testapp",
++    "OldModel",
++    [
++        ("id", models.AutoField(primary_key=True)),
++        ("name", models.CharField(max_length=100)),
++    ],
++    {
++        "db_table": "custom_table_name",
++    },
++))
++
++to_state = from_state.clone()
++rename_op = RenameModel("OldModel", "NewModel")
++rename_op.state_forwards("testapp", to_state)
++
++# Mock schema editor
++schema_editor = Mock()
++schema_editor.connection.alias = 'default'
++
++# Call database_forwards
++print("\nCalling database_forwards with model that has explicit db_table...")
++rename_op.database_forwards("testapp", schema_editor, from_state, to_state)
++
++# Check if alter_db_table was called
++if schema_editor.alter_db_table.called:
++    print("ERROR: alter_db_table was called even though db_table didn't change!")
++    print(f"Call count: {schema_editor.alter_db_table.call_count}")
++else:
++    print("SUCCESS: alter_db_table was NOT called (as expected)")
++
++# Test with model without db_table
++print("\n" + "-" * 60)
++print("\nTesting with model without explicit db_table...")
++
++from_state2 = ProjectState()
++from_state2.add_model(ModelState(
++    "testapp",
++    "OldModel2",
++    [
++        ("id", models.AutoField(primary_key=True)),
++        ("name", models.CharField(max_length=100)),
++    ],
++    {},  # No db_table
++))
++
++to_state2 = from_state2.clone()
++rename_op2 = RenameModel("OldModel2", "NewModel2")
++rename_op2.state_forwards("testapp", to_state2)
++
++# Mock schema editor
++schema_editor2 = Mock()
++schema_editor2.connection.alias = 'default'
++
++# Call database_forwards
++print("Calling database_forwards with model that has auto-generated db_table...")
++rename_op2.database_forwards("testapp", schema_editor2, from_state2, to_state2)
++
++# Check if alter_db_table was called
++if schema_editor2.alter_db_table.called:
++    print("SUCCESS: alter_db_table was called (as expected)")
++    print(f"Call count: {schema_editor2.alter_db_table.call_count}")
++    # Check the arguments
++    call_args = schema_editor2.alter_db_table.call_args[0]
++    print(f"Old table name: {call_args[1]}")
++    print(f"New table name: {call_args[2]}")
++else:
++    print("ERROR: alter_db_table was NOT called even though db_table changed!")
++
++print("\n" + "=" * 60)
++print("Test completed!")
+diff --git a/test_rename_model.py b/test_rename_model.py
+new file mode 100644
+index 0000000000..cd8cff64f0
+--- /dev/null
++++ b/test_rename_model.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import models, connection
++from django.db.migrations.operations import RenameModel
++from django.db.migrations.state import ProjectState, ModelState
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Create initial state with a model that has db_table defined
++from_state = ProjectState()
++from_state.add_model(ModelState(
++    "testapp",
++    "OldModel",
++    [
++        ("id", models.AutoField(primary_key=True)),
++        ("name", models.CharField(max_length=100)),
++    ],
++    {
++        "db_table": "custom_table_name",
++    },
++))
++
++# Create the RenameModel operation
++rename_op = RenameModel("OldModel", "NewModel")
++
++# Create target state by cloning and applying the operation
++to_state = from_state.clone()
++rename_op.state_forwards("testapp", to_state)
++
++# Print what would happen
++print("Testing RenameModel operation with db_table defined...")
++print(f"Old model name: OldModel")
++print(f"New model name: NewModel")
++
++# Get the models
++old_model = from_state.apps.get_model("testapp", "OldModel")
++new_model = to_state.apps.get_model("testapp", "NewModel")
++
++print(f"\nOld model db_table: {old_model._meta.db_table}")
++print(f"New model db_table: {new_model._meta.db_table}")
++
++if old_model._meta.db_table == new_model._meta.db_table:
++    print("\nBoth models have the same db_table, so alter_db_table should be a no-op.")
++    print("However, the current implementation will still perform unnecessary operations.")
++else:
++    print("\nThe db_tables are different, so alter_db_table is needed.")
+diff --git a/test_rename_model_comprehensive.py b/test_rename_model_comprehensive.py
+new file mode 100644
+index 0000000000..78ea03be7e
+--- /dev/null
++++ b/test_rename_model_comprehensive.py
+@@ -0,0 +1,95 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import models, connection
++from django.db.migrations.operations import RenameModel
++from django.db.migrations.state import ProjectState, ModelState
++from django.db import connection
++from django.db.migrations.executor import MigrationExecutor
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++print("Testing RenameModel operation with db_table defined...")
++print("=" * 60)
++
++# Test 1: Model with explicit db_table
++print("\nTest 1: Model with explicit db_table")
++print("-" * 40)
++
++from_state = ProjectState()
++from_state.add_model(ModelState(
++    "testapp",
++    "OldModel",
++    [
++        ("id", models.AutoField(primary_key=True)),
++        ("name", models.CharField(max_length=100)),
++    ],
++    {
++        "db_table": "custom_table_name",
++    },
++))
++
++rename_op = RenameModel("OldModel", "NewModel")
++to_state = from_state.clone()
++rename_op.state_forwards("testapp", to_state)
++
++old_model = from_state.apps.get_model("testapp", "OldModel")
++new_model = to_state.apps.get_model("testapp", "NewModel")
++
++print(f"Old model name: {old_model.__name__}")
++print(f"Old model db_table: {old_model._meta.db_table}")
++print(f"New model name: {new_model.__name__}")
++print(f"New model db_table: {new_model._meta.db_table}")
++print(f"Table names are {'the same' if old_model._meta.db_table == new_model._meta.db_table else 'different'}")
++
++# Test 2: Model without explicit db_table
++print("\n\nTest 2: Model without explicit db_table")
++print("-" * 40)
++
++from_state2 = ProjectState()
++from_state2.add_model(ModelState(
++    "testapp",
++    "OldModel2",
++    [
++        ("id", models.AutoField(primary_key=True)),
++        ("name", models.CharField(max_length=100)),
++    ],
++    {},  # No db_table specified
++))
++
++rename_op2 = RenameModel("OldModel2", "NewModel2")
++to_state2 = from_state2.clone()
++rename_op2.state_forwards("testapp", to_state2)
++
++old_model2 = from_state2.apps.get_model("testapp", "OldModel2")
++new_model2 = to_state2.apps.get_model("testapp", "NewModel2")
++
++print(f"Old model name: {old_model2.__name__}")
++print(f"Old model db_table: {old_model2._meta.db_table}")
++print(f"New model name: {new_model2.__name__}")
++print(f"New model db_table: {new_model2._meta.db_table}")
++print(f"Table names are {'the same' if old_model2._meta.db_table == new_model2._meta.db_table else 'different'}")
++
++print("\n" + "=" * 60)
++print("Summary:")
++print("- When db_table is explicitly set, renaming the model doesn't change the table name")
++print("- When db_table is not set, Django auto-generates it from the model name")
++print("- Our fix ensures alter_db_table is only called when the table names actually differ")
+diff --git a/test_with_foreign_keys.py b/test_with_foreign_keys.py
+new file mode 100644
+index 0000000000..fb8472a9d1
+--- /dev/null
++++ b/test_with_foreign_keys.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import models, connection
++from django.db.migrations.operations import RenameModel
++from django.db.migrations.state import ProjectState, ModelState
++from unittest.mock import Mock, patch
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++print("Testing RenameModel with foreign key relationships...")
++print("=" * 60)
++
++# Create states with related models
++from_state = ProjectState()
++
++# Add the model to be renamed (with explicit db_table)
++from_state.add_model(ModelState(
++    "testapp",
++    "Author",
++    [
++        ("id", models.AutoField(primary_key=True)),
++        ("name", models.CharField(max_length=100)),
++    ],
++    {
++        "db_table": "custom_author_table",
++    },
++))
++
++# Add a model with a foreign key to Author
++from_state.add_model(ModelState(
++    "testapp",
++    "Book",
++    [
++        ("id", models.AutoField(primary_key=True)),
++        ("title", models.CharField(max_length=100)),
++        ("author", models.ForeignKey("testapp.Author", on_delete=models.CASCADE)),
++    ],
++    {},
++))
++
++# Create the rename operation
++rename_op = RenameModel("Author", "Writer")
++
++# Apply state change
++to_state = from_state.clone()
++rename_op.state_forwards("testapp", to_state)
++
++# Mock schema editor
++schema_editor = Mock()
++schema_editor.connection.alias = 'default'
++
++# Call database_forwards
++print("\nCalling database_forwards with related models...")
++rename_op.database_forwards("testapp", schema_editor, from_state, to_state)
++
++print(f"\nalter_db_table called: {schema_editor.alter_db_table.called}")
++print(f"alter_db_table call count: {schema_editor.alter_db_table.call_count}")
++print(f"\nalter_field called: {schema_editor.alter_field.called}")
++print(f"alter_field call count: {schema_editor.alter_field.call_count}")
++
++if schema_editor.alter_field.called:
++    print("\nForeign key fields were updated (this is expected and correct)")
++    for i, call in enumerate(schema_editor.alter_field.call_args_list):
++        print(f"  Call {i+1}: Updated foreign key reference")
++
++print("\n" + "=" * 60)
++print("Summary:")
++print("- The main table (with explicit db_table) was NOT renamed")
++print("- Foreign key constraints were updated to point to the new model name")
++print("- This is the correct behavior!")

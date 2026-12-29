@@ -1,0 +1,391 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/forms/fields.py b/django/forms/fields.py\nindex 9de2c60b35..c4744ba969 100644\n--- a/django/forms/fields.py\n+++ b/django/forms/fields.py\n@@ -1258,7 +1258,7 @@ class JSONField(CharField):\n     def prepare_value(self, value):\n         if isinstance(value, InvalidJSONInput):\n             return value\n-        return json.dumps(value, cls=self.encoder)\n+        return json.dumps(value, ensure_ascii=False, cls=self.encoder)\n \n     def has_changed(self, initial, data):\n         if super().has_changed(initial, data):\n@@ -1266,6 +1266,6 @@ class JSONField(CharField):\n         # For purposes of seeing whether something has changed, True isn't the\n         # same as 1 and the order of keys doesn't matter.\n         return (\n-            json.dumps(initial, sort_keys=True, cls=self.encoder) !=\n-            json.dumps(self.to_python(data), sort_keys=True, cls=self.encoder)\n+            json.dumps(initial, sort_keys=True, ensure_ascii=False, cls=self.encoder) !=\n+            json.dumps(self.to_python(data), sort_keys=True, ensure_ascii=False, cls=self.encoder)\n         )\ndiff --git a/test_admin_simulation.py b/test_admin_simulation.py\nnew file mode 100644\nindex 0000000000..02f0aa16c4\n--- /dev/null\n+++ b/test_admin_simulation.py\n@@ -0,0 +1,75 @@\n+# -*- coding: utf-8 -*-\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+from django.forms.widgets import Textarea\n+\n+# Simulate what happens in Django admin\n+field = JSONField()\n+widget = Textarea()\n+\n+# Test data with various Unicode characters\n+test_data = {\n+    'chinese': '\u4e2d\u56fd',\n+    'japanese': '\u65e5\u672c',\n+    'korean': '\ud55c\uad6d',\n+    'arabic': '\u0627\u0644\u0639\u0631\u0628\u064a\u0629',\n+    'emoji': '\ud83d\ude00\ud83c\udf89',\n+    'mixed': 'Hello \u4e16\u754c'\n+}\n+\n+# Prepare value as the form field would\n+prepared_value = field.prepare_value(test_data)\n+\n+# Check results\n+print(\"Testing Unicode handling in JSONField:\")\n+print(\"-\" * 50)\n+\n+# Check for escape sequences\n+if any(seq in prepared_value for seq in ['\\\\u', '\\\\U']):\n+    print(\"FAILED: Found Unicode escape sequences\")\n+else:\n+    print(\"SUCCESS: No Unicode escape sequences found\")\n+\n+# Check specific characters are preserved\n+checks = [\n+    ('\u4e2d', 'Chinese'),\n+    ('\u65e5', 'Japanese'),  \n+    ('\ud55c', 'Korean'),\n+    ('\u0627', 'Arabic'),\n+    ('\ud83d\ude00', 'Emoji')\n+]\n+\n+print(\"\\nCharacter preservation checks:\")\n+for char, name in checks:\n+    if char in prepared_value:\n+        print(f\"  \u2713 {name} character preserved\")\n+    else:\n+        print(f\"  \u2717 {name} character NOT preserved\")\n+\n+# Compare lengths\n+import json\n+escaped_value = json.dumps(test_data, ensure_ascii=True)\n+print(f\"\\nLength comparison:\")\n+print(f\"  With escaping: {len(escaped_value)} chars\")\n+print(f\"  Without escaping: {len(prepared_value)} chars\")\n+print(f\"  Saved: {len(escaped_value) - len(prepared_value)} chars\")\ndiff --git a/test_unicode_json.py b/test_unicode_json.py\nnew file mode 100644\nindex 0000000000..19640fb0bb\n--- /dev/null\n+++ b/test_unicode_json.py\n@@ -0,0 +1,37 @@\n+import json\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+\n+# Test the issue\n+field = JSONField()\n+chinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+\n+# This is what happens in the admin when displaying the field\n+prepared_value = field.prepare_value(chinese_data)\n+print(\"Current output (with ASCII encoding):\")\n+print(prepared_value)\n+print()\n+\n+# What we want to see\n+print(\"Expected output (without ASCII encoding):\")\n+print(json.dumps(chinese_data, ensure_ascii=False))\ndiff --git a/test_unicode_json_fixed.py b/test_unicode_json_fixed.py\nnew file mode 100644\nindex 0000000000..2ca50e5f8d\n--- /dev/null\n+++ b/test_unicode_json_fixed.py\n@@ -0,0 +1,54 @@\n+import json\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+\n+# Test the fix\n+field = JSONField()\n+chinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+\n+# Test prepare_value\n+prepared_value = field.prepare_value(chinese_data)\n+print(\"Fixed output from prepare_value:\")\n+print(repr(prepared_value))\n+print()\n+\n+# Test has_changed with Unicode data\n+initial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+new_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\n+changed = field.has_changed(initial_data, new_data)\n+print(f\"has_changed (same data): {changed}\")\n+\n+# Test with actually changed data\n+new_data_changed = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u4e0a\u6d77\"}'\n+changed2 = field.has_changed(initial_data, new_data_changed)\n+print(f\"has_changed (different data): {changed2}\")\n+\n+# Test edge cases\n+print(\"\\nEdge cases:\")\n+# Empty data\n+print(f\"Empty dict: {repr(field.prepare_value({}))}\")\n+# List with Unicode\n+print(f\"List with Unicode: {repr(field.prepare_value(['\u4e2d\u6587', '\u6d4b\u8bd5']))}\")\n+# Nested structure\n+nested = {'user': {'name': '\u5f20\u4e09', 'age': 25}, 'tags': ['\u7a0b\u5e8f\u5458', '\u5317\u4eac']}\n+print(f\"Nested structure: {repr(field.prepare_value(nested))}\")\ndiff --git a/test_unicode_json_fixed2.py b/test_unicode_json_fixed2.py\nnew file mode 100644\nindex 0000000000..bfae7d9bdd\n--- /dev/null\n+++ b/test_unicode_json_fixed2.py\n@@ -0,0 +1,53 @@\n+# -*- coding: utf-8 -*-\n+import json\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+\n+# Test the fix\n+field = JSONField()\n+chinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+\n+# Test prepare_value\n+prepared_value = field.prepare_value(chinese_data)\n+print(\"Fixed output from prepare_value:\")\n+# Check if Unicode characters are preserved (not escaped)\n+if '\\\\u4e2d' in prepared_value:\n+    print(\"FAILED: Unicode characters are still escaped\")\n+else:\n+    print(\"SUCCESS: Unicode characters are preserved\")\n+    print(\"Length comparison - escaped vs unescaped:\")\n+    escaped = json.dumps(chinese_data, ensure_ascii=True)\n+    print(f\"  Escaped length: {len(escaped)}\")\n+    print(f\"  Unescaped length: {len(prepared_value)}\")\n+\n+# Test has_changed with Unicode data\n+initial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+new_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\n+changed = field.has_changed(initial_data, new_data)\n+print(f\"\\nhas_changed (same data): {changed}\")\n+\n+# Verify the actual content by checking for escape sequences\n+print(\"\\nChecking for escape sequences:\")\n+print(f\"Contains \\\\u escape: {'\\\\u' in prepared_value}\")\n+print(f\"Contains Chinese chars: {'\u4e2d' in prepared_value}\")\ndiff --git a/test_unicode_json_fixed3.py b/test_unicode_json_fixed3.py\nnew file mode 100644\nindex 0000000000..87d0e7e2be\n--- /dev/null\n+++ b/test_unicode_json_fixed3.py\n@@ -0,0 +1,58 @@\n+# -*- coding: utf-8 -*-\n+import json\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+\n+# Test the fix\n+field = JSONField()\n+chinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+\n+# Test prepare_value\n+prepared_value = field.prepare_value(chinese_data)\n+print(\"Fixed output from prepare_value:\")\n+# Check if Unicode characters are preserved (not escaped)\n+if '\\\\u4e2d' in prepared_value:\n+    print(\"FAILED: Unicode characters are still escaped\")\n+else:\n+    print(\"SUCCESS: Unicode characters are preserved\")\n+    print(\"Length comparison - escaped vs unescaped:\")\n+    escaped = json.dumps(chinese_data, ensure_ascii=True)\n+    print(f\"  Escaped length: {len(escaped)}\")\n+    print(f\"  Unescaped length: {len(prepared_value)}\")\n+\n+# Test has_changed with Unicode data\n+initial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+new_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\n+changed = field.has_changed(initial_data, new_data)\n+print(f\"\\nhas_changed (same data): {changed}\")\n+\n+# Verify the actual content by checking for escape sequences\n+print(\"\\nChecking for escape sequences:\")\n+backslash_u = '\\\\u'\n+print(f\"Contains escape sequences: {backslash_u in prepared_value}\")\n+print(f\"Contains Chinese chars: {'\u4e2d' in prepared_value}\")\n+\n+# Show a sample of the output\n+print(\"\\nFirst 50 chars of prepared_value:\")\n+print(prepared_value[:50])",
+    "model_stats": {
+      "instance_cost": 0.9983025,
+      "api_calls": 28
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nAdmin doesn't display properly unicode chars in JSONFields.\nDescription\n\t \n\t\t(last modified by ZhaoQi99)\n\t \n>>> import json\n>>> print json.dumps('\u4e2d\u56fd')\n\"\\u4e2d\\u56fd\"\njson.dumps use ASCII encoding by default when serializing Chinese.\nSo when we edit a JsonField which contains Chinese character in Django admin,it will appear in ASCII characters.\nI have try to fix this this problem in \u200bhttps://github.com/adamchainz/django-mysql/pull/714.And it works prefectly.\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that when Django admin displays JSONFields containing Unicode characters (like Chinese characters), they appear as ASCII escape sequences (e.g., \"\\u4e2d\\u56fd\" instead of \"\u4e2d\u56fd\"). This happens because json.dumps() uses ASCII encoding by default. Let me first explore the codebase to find where JSONField is implemented and how it handles serialization in Django admin.\n\n```bash\nfind . -type f -name \"*.py\" | grep -E \"(json|field)\" | grep -v __pycache__ | sort\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/contrib/contenttypes/fields.py\n./django/contrib/gis/db/models/fields.py\n./django/contrib/gis/forms/fields.py\n./django/contrib/gis/gdal/field.py\n./django/contrib/gis/serializers/geojson.py\n./django/contrib/postgres/fields/__init__.py\n./django/contrib/postgres/fields/array.py\n./django/contrib/postgres/fields/citext.py\n./django/contrib/postgres/fields/hstore.py\n./django/contrib/postgres/fields/jsonb.py\n./django/contrib/postgres/fields/ranges.py\n./django/contrib/postgres/fields/utils.py\n./django/contrib/postgres/forms/jsonb.py\n./django/core/serializers/json.py\n./django/core/serializers/jsonl.py\n./django/db/migrations/operations/fields.py\n./django/db/models/fields/__init__.py\n./django/db/models/fields/files.py\n./django/db/models/fields/json.py\n./django/db/models/fields/mixins.py\n./django/db/models/fields/proxy.py\n./django/db/models/fields/related.py\n./django/db/models/fields/related_descriptors.py\n./django/db/models/fields/related_lookups.py\n./django/db/models/fields/reverse_related.py\n./django/forms/boundfield.py\n./django/forms/fields.py\n./tests/auth_tests/models/with_custom_email_field.py\n./tests/check_framework/test_model_field_deprecation.py\n./tests/contenttypes_tests/test_fields.py\n./tests/custom_pk/fields.py\n./tests/distinct_on_fields/__init__.py\n./tests/distinct_on_fields/models.py\n./tests/distinct_on_fields/tests.py\n./tests/field_deconstruction/__init__.py\n./tests/field_deconstruction/tests.py\n./tests/field_defaults/__init__.py\n./tests/field_defaults/models.py\n./tests/field_defaults/tests.py\n./tests/field_subclassing/__init__.py\n./tests/field_subclassing/fields.py\n./tests/field_subclassing/tests.py\n./tests/forms_tests/field_tests/__init__.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/__init__.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/a.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/ab.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/b.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/c/__init__.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/c/d.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/c/e.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/c/f/__init__.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/c/f/g.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/h/__init__.py\n./tests/forms_tests/field_tests/filepathfield_test_dir/j/__init__.py\n./tests/forms_tests/field_tests/test_base.py\n./tests/forms_tests/field_tests/test_booleanfield.py\n./tests/forms_tests/field_tests/test_charfield.py\n./tests/forms_tests/field_tests/test_choicefield.py\n./tests/forms_tests/field_tests/test_combofield.py\n./tests/forms_tests/field_tests/test_datefield.py\n./tests/forms_tests/field_tests/test_datetimefield.py\n./tests/forms_tests/field_tests/test_decimalfield.py\n./tests/forms_tests/field_tests/test_durationfield.py\n./tests/forms_tests/field_tests/test_emailfield.py\n./tests/forms_tests/field_tests/test_filefield.py\n./tests/forms_tests/field_tests/test_filepathfield.py\n./tests/forms_tests/field_tests/test_floatfield.py\n./tests/forms_tests/field_tests/test_genericipaddressfield.py\n./tests/forms_tests/field_tests/test_imagefield.py\n./tests/forms_tests/field_tests/test_integerfield.py\n./tests/forms_tests/field_tests/test_jsonfield.py\n./tests/forms_tests/field_tests/test_multiplechoicefield.py\n./tests/forms_tests/field_tests/test_multivaluefield.py\n./tests/forms_tests/field_tests/test_nullbooleanfield.py\n./tests/forms_tests/field_tests/test_regexfield.py\n./tests/forms_tests/field_tests/test_slugfield.py\n./tests/forms_tests/field_tests/test_splitdatetimefield.py\n./tests/forms_tests/field_tests/test_timefield.py\n./tests/forms_tests/field_tests/test_typedchoicefield.py\n./tests/forms_tests/field_tests/test_typedmultiplechoicefield.py\n./tests/forms_tests/field_tests/test_urlfield.py\n./tests/forms_tests/field_tests/test_uuidfield.py\n./tests/gis_tests/rasterapp/test_rasterfield.py\n./tests/gis_tests/test_fields.py\n./tests/invalid_models_tests/test_custom_fields.py\n./tests/invalid_models_tests/test_deprecated_fields.py\n./tests/invalid_models_tests/test_ordinary_fields.py\n./tests/invalid_models_tests/test_relative_fields.py\n./tests/lookup/test_decimalfield.py\n./tests/lookup/test_timefield.py\n./tests/migrations/deprecated_field_migrations/0001_initial.py\n./tests/migrations/deprecated_field_migrations/0002_remove_ipaddressfield_ip.py\n./tests/migrations/deprecated_field_migrations/__init__.py\n./tests/migrations/migrations_test_apps/mutate_state_b/migrations/0002_add_field.py\n./tests/migrations/test_add_many_to_many_field_initial/0001_initial.py\n./tests/migrations/test_add_many_to_many_field_initial/0002_initial.py\n./tests/migrations/test_add_many_to_many_field_initial/__init__.py\n./tests/migrations/test_deprecated_fields.py\n./tests/model_fields/__init__.py\n./tests/model_fields/models.py\n./tests/model_fields/test_autofield.py\n./tests/model_fields/test_binaryfield.py\n./tests/model_fields/test_booleanfield.py\n./tests/model_fields/test_charfield.py\n./tests/model_fields/test_datetimefield.py\n./tests/model_fields/test_decimalfield.py\n./tests/model_fields/test_durationfield.py\n./tests/model_fields/test_field_flags.py\n./tests/model_fields/test_filefield.py\n./tests/model_fields/test_filepathfield.py\n./tests/model_fields/test_floatfield.py\n./tests/model_fields/test_foreignkey.py\n./tests/model_fields/test_genericipaddressfield.py\n./tests/model_fields/test_imagefield.py\n./tests/model_fields/test_integerfield.py\n./tests/model_fields/test_jsonfield.py\n./tests/model_fields/test_manytomanyfield.py\n./tests/model_fields/test_promises.py\n./tests/model_fields/test_slugfield.py\n./tests/model_fields/test_textfield.py\n./tests/model_fields/test_uuid.py\n./tests/model_fields/tests.py\n./tests/model_forms/test_modelchoicefield.py\n./tests/postgres_tests/array_default_migrations/0002_integerarraymodel_field_2.py\n./tests/postgres_tests/fields.py\n./tests/postgres_tests/test_json_deprecation.py\n./tests/schema/fields.py\n./tests/serializers/test_json.py\n./tests/serializers/test_jsonl.py\n./tests/template_tests/filter_tests/test_json_script.py\n./tests/update_only_fields/__init__.py\n./tests/update_only_fields/models.py\n./tests/update_only_fields/tests.py\n./tests/view_tests/tests/test_json.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see there are several JSON-related files. The most relevant ones seem to be:\n- `./django/db/models/fields/json.py` - This is likely where the JSONField model field is defined\n- `./django/forms/fields.py` - This might contain form field definitions\n- `./django/contrib/postgres/fields/jsonb.py` - PostgreSQL-specific JSON field\n- `./django/contrib/postgres/forms/jsonb.py` - PostgreSQL-specific JSON form field\n\nLet me first look at the main JSONField implementation in Django's model fields.\n\n```bash\ncat ./django/db/models/fields/json.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<warning>\nThe output of your last command was too long.\nPlease try a different command that produces less output.\nIf you're looking at a file you can try use head, tail or sed to view a smaller number of lines selectively.\nIf you're using grep or find and it produced too much output, you can use a more selective search pattern.\nIf you really need to see something from the full command's output, you can redirect output to a file and then search in that file.\n</warning><output_head>\nimport json\n\nfrom django import forms\nfrom django.core import checks, exceptions\nfrom django.db import NotSupportedError, connections, router\nfrom django.db.models import lookups\nfrom django.db.models.lookups import PostgresOperatorLookup, Transform\nfrom django.utils.translation import gettext_lazy as _\n\nfrom . import Field\nfrom .mixins import CheckFieldDefaultMixin\n\n__all__ = ['JSONField']\n\n\nclass JSONField(CheckFieldDefaultMixin, Field):\n    empty_strings_allowed = False\n    description = _('A JSON object')\n    default_error_messages = {\n        'invalid': _('Value must be valid JSON.'),\n    }\n    _default_hint = ('dict', '{}')\n\n    def __init__(\n        self, verbose_name=None, name=None, encoder=None, decoder=None,\n        **kwargs,\n    ):\n        if encoder and not callable(encoder):\n            raise ValueError('The encoder parameter must be a callable object.')\n        if decoder and not callable(decoder):\n            raise ValueError('The decoder parameter must be a callable object.')\n        self.encoder = encoder\n        self.decoder = decoder\n        super().__init__(verbose_name, name, **kwargs)\n\n    def check(self, **kwargs):\n        errors = super().check(**kwargs)\n        databases = kwargs.get('databases') or []\n        errors.extend(self._check_supported(databases))\n        return errors\n\n    def _check_supported(self, databases):\n        errors = []\n        for db in databases:\n            if not router.allow_migrate_model(db, self.model):\n                continue\n            connection = connections[db]\n            if not (\n                'supports_json_field' in self.model._meta.required_db_features or\n                connection.features.supports_json_field\n            ):\n                errors.append(\n                    checks.Error(\n                        '%s does not support JSONFields.'\n                        % connection.display_name,\n                        obj=self.model,\n                        id='fields.E180',\n                    )\n                )\n        return errors\n\n    def deconstruct(self):\n        name, path, args, kwargs = super().deconstruct()\n        if self.encoder is not None:\n            kwargs['encoder'] = self.encoder\n        if self.decoder is not None:\n            kwargs['decoder'] = self.decoder\n        return name, path, args, kwargs\n\n    def from_db_value(self, value, expression, connection):\n        if value is None:\n            return value\n        try:\n            return json.loads(value, cls=self.decoder)\n        except json.JSONDecodeError:\n            return value\n\n    def get_internal_type(self):\n        return 'JSONField'\n\n    def get_prep_value(self, value):\n        if value is None:\n            return value\n        return json.dumps(value, cls=self.encoder)\n\n    def get_transform(self, name):\n        transform = super().get_transform(name)\n        if transform:\n            return transform\n        return KeyTransformFactory(name)\n\n    def validate(self, value, model_instance):\n        super().validate(value, model_instance)\n        try:\n            json.dumps(value, cls=self.encoder)\n        except TypeError:\n            raise exceptions.ValidationError(\n                self.error_messages['invalid'],\n                code='invalid',\n                params={'value': value},\n            )\n\n    def value_to_string(self, obj):\n        return self.value_from_object(obj)\n\n    def formfield(self, **kwargs):\n        return super().formfield(**{\n            'form_class': forms.JSONField,\n            'encoder': self.encoder,\n            'decoder': self.decoder,\n            **kwargs,\n        })\n\n\ndef compile_json_path(key_transforms, include_root=True):\n    path = ['$'] if include_root else []\n    for key_transform in key_transforms:\n        try:\n            num = int(key_transform)\n        except ValueError:  # non-integer\n            path.append('.')\n            path.append(json.dumps(key_transform))\n        else:\n            path.append('[%s]' % num)\n    return ''.join(path)\n\n\nclass DataContains(PostgresOperatorLookup):\n    lookup_name = 'contains'\n    postgres_operator = '@>'\n\n    def as_sql(self, compiler, connection):\n        if not connection.features.supports_json_field_contains:\n            raise NotSupportedError(\n                'contains lookup is not supported on this database backend.'\n            )\n        lhs, lhs_params = self.process_lhs(compiler, connection)\n        rhs, rhs_params = self.process_rhs(compiler, connection)\n        params = tuple(lhs_params) + tuple(rhs_params)\n        return 'JSON_CONTAINS(%s, %s)' % (lhs, rhs), params\n\n\nclass ContainedBy(PostgresOperatorLookup):\n    lookup_name = 'contained_by'\n    postgres_operator = '<@'\n\n    def as_sql(self, compiler, connection):\n        if not connection.features.supports_json_field_contains:\n            raise NotSupportedError(\n                'contained_by lookup is not supported on this database backend.'\n            )\n        lhs, lhs_params = self.process_lhs(compiler, conne\n</output_head>\n<elided_chars>\n8978 characters elided\n</elided_chars>\n<output_tail>\n                     json.dumps({'value': value}),\n                    ))\n                func = tuple(func)\n                rhs_params = ()\n            elif connection.vendor == 'mysql' and connection.mysql_is_mariadb:\n                func = (\"JSON_UNQUOTE(JSON_EXTRACT(%s, '$'))\",) * len(rhs_params)\n            elif connection.vendor in {'sqlite', 'mysql'}:\n                func = (\"JSON_EXTRACT(%s, '$')\",) * len(rhs_params)\n            rhs = rhs % func\n        return rhs, rhs_params\n\n\nclass KeyTransformExact(JSONExact):\n    def process_lhs(self, compiler, connection):\n        lhs, lhs_params = super().process_lhs(compiler, connection)\n        if connection.vendor == 'sqlite':\n            rhs, rhs_params = super().process_rhs(compiler, connection)\n            if rhs == '%s' and rhs_params == ['null']:\n                lhs, _ = self.lhs.preprocess_lhs(compiler, connection, lhs_only=True)\n                lhs = 'JSON_TYPE(%s, %%s)' % lhs\n        return lhs, lhs_params\n\n    def process_rhs(self, compiler, connection):\n        if isinstance(self.rhs, KeyTransform):\n            return super(lookups.Exact, self).process_rhs(compiler, connection)\n        rhs, rhs_params = super().process_rhs(compiler, connection)\n        if connection.vendor == 'oracle':\n            func = []\n            for value in rhs_params:\n                value = json.loads(value)\n                function = 'JSON_QUERY' if isinstance(value, (list, dict)) else 'JSON_VALUE'\n                func.append(\"%s('%s', '$.value')\" % (\n                    function,\n                    json.dumps({'value': value}),\n                ))\n            rhs = rhs % tuple(func)\n            rhs_params = []\n        elif connection.vendor == 'sqlite':\n            func = [\"JSON_EXTRACT(%s, '$')\" if value != 'null' else '%s' for value in rhs_params]\n            rhs = rhs % tuple(func)\n        return rhs, rhs_params\n\n    def as_oracle(self, compiler, connection):\n        rhs, rhs_params = super().process_rhs(compiler, connection)\n        if rhs_params == ['null']:\n            # Field has key and it's NULL.\n            has_key_expr = HasKey(self.lhs.lhs, self.lhs.key_name)\n            has_key_sql, has_key_params = has_key_expr.as_oracle(compiler, connection)\n            is_null_expr = self.lhs.get_lookup('isnull')(self.lhs, True)\n            is_null_sql, is_null_params = is_null_expr.as_sql(compiler, connection)\n            return (\n                '%s AND %s' % (has_key_sql, is_null_sql),\n                tuple(has_key_params) + tuple(is_null_params),\n            )\n        return super().as_sql(compiler, connection)\n\n\nclass KeyTransformIExact(CaseInsensitiveMixin, KeyTransformTextLookupMixin, lookups.IExact):\n    pass\n\n\nclass KeyTransformIContains(CaseInsensitiveMixin, KeyTransformTextLookupMixin, lookups.IContains):\n    pass\n\n\nclass KeyTransformStartsWith(KeyTransformTextLookupMixin, lookups.StartsWith):\n    pass\n\n\nclass KeyTransformIStartsWith(CaseInsensitiveMixin, KeyTransformTextLookupMixin, lookups.IStartsWith):\n    pass\n\n\nclass KeyTransformEndsWith(KeyTransformTextLookupMixin, lookups.EndsWith):\n    pass\n\n\nclass KeyTransformIEndsWith(CaseInsensitiveMixin, KeyTransformTextLookupMixin, lookups.IEndsWith):\n    pass\n\n\nclass KeyTransformRegex(KeyTransformTextLookupMixin, lookups.Regex):\n    pass\n\n\nclass KeyTransformIRegex(CaseInsensitiveMixin, KeyTransformTextLookupMixin, lookups.IRegex):\n    pass\n\n\nclass KeyTransformNumericLookupMixin:\n    def process_rhs(self, compiler, connection):\n        rhs, rhs_params = super().process_rhs(compiler, connection)\n        if not connection.features.has_native_json_field:\n            rhs_params = [json.loads(value) for value in rhs_params]\n        return rhs, rhs_params\n\n\nclass KeyTransformLt(KeyTransformNumericLookupMixin, lookups.LessThan):\n    pass\n\n\nclass KeyTransformLte(KeyTransformNumericLookupMixin, lookups.LessThanOrEqual):\n    pass\n\n\nclass KeyTransformGt(KeyTransformNumericLookupMixin, lookups.GreaterThan):\n    pass\n\n\nclass KeyTransformGte(KeyTransformNumericLookupMixin, lookups.GreaterThanOrEqual):\n    pass\n\n\nKeyTransform.register_lookup(KeyTransformIn)\nKeyTransform.register_lookup(KeyTransformExact)\nKeyTransform.register_lookup(KeyTransformIExact)\nKeyTransform.register_lookup(KeyTransformIsNull)\nKeyTransform.register_lookup(KeyTransformIContains)\nKeyTransform.register_lookup(KeyTransformStartsWith)\nKeyTransform.register_lookup(KeyTransformIStartsWith)\nKeyTransform.register_lookup(KeyTransformEndsWith)\nKeyTransform.register_lookup(KeyTransformIEndsWith)\nKeyTransform.register_lookup(KeyTransformRegex)\nKeyTransform.register_lookup(KeyTransformIRegex)\n\nKeyTransform.register_lookup(KeyTransformLt)\nKeyTransform.register_lookup(KeyTransformLte)\nKeyTransform.register_lookup(KeyTransformGt)\nKeyTransform.register_lookup(KeyTransformGte)\n\n\nclass KeyTransformFactory:\n\n    def __init__(self, key_name):\n        self.key_name = key_name\n\n    def __call__(self, *args, **kwargs):\n        return KeyTransform(self.key_name, *args, **kwargs)\n\n</output_tail>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see the JSONField implementation. The key methods are:\n- `get_prep_value()` which uses `json.dumps(value, cls=self.encoder)` to serialize the value\n- `value_to_string()` which is used for serialization in forms\n- `formfield()` which returns a forms.JSONField\n\nThe issue is that `json.dumps()` by default uses ASCII encoding. Let me check the forms.JSONField to see how it handles the display in admin.\n\n```bash\ngrep -n \"class JSONField\" ./django/forms/fields.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1219:class JSONField(CharField):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the JSONField implementation in forms to understand how it handles the value display.\n\n```bash\nsed -n '1219,1280p' ./django/forms/fields.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nclass JSONField(CharField):\n    default_error_messages = {\n        'invalid': _('Enter a valid JSON.'),\n    }\n    widget = Textarea\n\n    def __init__(self, encoder=None, decoder=None, **kwargs):\n        self.encoder = encoder\n        self.decoder = decoder\n        super().__init__(**kwargs)\n\n    def to_python(self, value):\n        if self.disabled:\n            return value\n        if value in self.empty_values:\n            return None\n        elif isinstance(value, (list, dict, int, float, JSONString)):\n            return value\n        try:\n            converted = json.loads(value, cls=self.decoder)\n        except json.JSONDecodeError:\n            raise ValidationError(\n                self.error_messages['invalid'],\n                code='invalid',\n                params={'value': value},\n            )\n        if isinstance(converted, str):\n            return JSONString(converted)\n        else:\n            return converted\n\n    def bound_data(self, data, initial):\n        if self.disabled:\n            return initial\n        try:\n            return json.loads(data, cls=self.decoder)\n        except json.JSONDecodeError:\n            return InvalidJSONInput(data)\n\n    def prepare_value(self, value):\n        if isinstance(value, InvalidJSONInput):\n            return value\n        return json.dumps(value, cls=self.encoder)\n\n    def has_changed(self, initial, data):\n        if super().has_changed(initial, data):\n            return True\n        # For purposes of seeing whether something has changed, True isn't the\n        # same as 1 and the order of keys doesn't matter.\n        return (\n            json.dumps(initial, sort_keys=True, cls=self.encoder) !=\n            json.dumps(self.to_python(data), sort_keys=True, cls=self.encoder)\n        )\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I found the issue! In the `prepare_value()` method of the JSONField form field (line 1258), it uses `json.dumps(value, cls=self.encoder)` without specifying `ensure_ascii=False`. This causes Unicode characters to be displayed as escape sequences in the form. \n\nLet me also check if there's a similar issue in the model field's `value_to_string()` method.\n\n```bash\ngrep -A 5 \"def value_to_string\" ./django/db/models/fields/json.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    def value_to_string(self, obj):\n        return self.value_from_object(obj)\n\n    def formfield(self, **kwargs):\n        return super().formfield(**{\n            'form_class': forms.JSONField,\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The model field's `value_to_string()` method just returns `self.value_from_object(obj)`, which doesn't do any JSON serialization. The actual serialization happens in `get_prep_value()` for database storage and in the form field's `prepare_value()` for display.\n\nLet me check what `value_from_object()` does by looking at the parent Field class.\n\n```bash\ngrep -B 2 -A 5 \"def value_from_object\" ./django/db/models/fields/__init__.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n        return form_class(**defaults)\n\n    def value_from_object(self, obj):\n        \"\"\"Return the value of this field in the given model instance.\"\"\"\n        return getattr(obj, self.attname)\n\n\nclass BooleanField(Field):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: So `value_from_object()` just returns the Python object (dict/list) directly. The issue is in the form field's `prepare_value()` method which converts the Python object to a JSON string for display in the form widget.\n\nLet me create a test script to reproduce the issue first.\n\n```bash\ncat <<'EOF' > test_unicode_json.py\nimport json\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.forms import JSONField\n\n# Test the issue\nfield = JSONField()\nchinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n\n# This is what happens in the admin when displaying the field\nprepared_value = field.prepare_value(chinese_data)\nprint(\"Current output (with ASCII encoding):\")\nprint(prepared_value)\nprint()\n\n# What we want to see\nprint(\"Expected output (without ASCII encoding):\")\nprint(json.dumps(chinese_data, ensure_ascii=False))\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the test script to confirm the issue.\n\n```bash\npython test_unicode_json.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nCurrent output (with ASCII encoding):\n{\"name\": \"\\u4e2d\\u56fd\", \"city\": \"\\u5317\\u4eac\"}\n\nExpected output (without ASCII encoding):\nTraceback (most recent call last):\n  File \"test_unicode_json.py\", line 37, in <module>\n    print(json.dumps(chinese_data, ensure_ascii=False))\nUnicodeEncodeError: 'ascii' codec can't encode characters in position 10-11: ordinal not in range(128)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see the issue is confirmed - the current output shows Unicode escape sequences. The error at the end is due to the terminal encoding, but that's not the main issue. Let me fix the form field's `prepare_value()` method to use `ensure_ascii=False`.\n\n```bash\nsed -i 's/return json.dumps(value, cls=self.encoder)/return json.dumps(value, ensure_ascii=False, cls=self.encoder)/' ./django/forms/fields.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, I've updated the `prepare_value()` method. However, I should also check if there are other places where `json.dumps()` is used in the JSONField implementation that might need the same fix. Let me check the `has_changed()` method which also uses `json.dumps()`.\n\n```bash\ngrep -n \"json.dumps\" ./django/forms/fields.py | grep -A 2 -B 2 \"1260,1270\"\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check all occurrences of json.dumps in the forms/fields.py file.\n\n```bash\ngrep -n \"json.dumps\" ./django/forms/fields.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1261:        return json.dumps(value, ensure_ascii=False, cls=self.encoder)\n1269:            json.dumps(initial, sort_keys=True, cls=self.encoder) !=\n1270:            json.dumps(self.to_python(data), sort_keys=True, cls=self.encoder)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see that in the `has_changed()` method (lines 1269-1270), `json.dumps()` is also used without `ensure_ascii=False`. While this is used for comparison purposes and might not directly affect display, it's better to be consistent. Let me update those as well.\n\n```bash\nsed -i '1269s/json.dumps(initial, sort_keys=True, cls=self.encoder)/json.dumps(initial, sort_keys=True, ensure_ascii=False, cls=self.encoder)/' ./django/forms/fields.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me update the second json.dumps call in the has_changed method.\n\n```bash\nsed -i '1270s/json.dumps(self.to_python(data), sort_keys=True, cls=self.encoder)/json.dumps(self.to_python(data), sort_keys=True, ensure_ascii=False, cls=self.encoder)/' ./django/forms/fields.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I should also check the model field's `get_prep_value()` method. While this is for database storage and not display, some databases might handle Unicode better if we don't escape it. Let me check the current implementation.\n\n```bash\ngrep -B 2 -A 2 \"def get_prep_value\" ./django/db/models/fields/json.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n        return 'JSONField'\n\n    def get_prep_value(self, value):\n        if value is None:\n            return value\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me see the full get_prep_value method.\n\n```bash\nsed -n '/def get_prep_value/,/^    def/p' ./django/db/models/fields/json.py | head -n -1\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    def get_prep_value(self, value):\n        if value is None:\n            return value\n        return json.dumps(value, cls=self.encoder)\n\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The model field's `get_prep_value()` also uses `json.dumps()` without `ensure_ascii=False`. However, this is for database storage, and changing it might have compatibility implications with different database backends. Let me focus on the display issue in forms for now, which is what the PR is about.\n\nLet me also check if there are any other JSON-related form fields or widgets that might need updating.\n\n```bash\ngrep -r \"json.dumps\" ./django/contrib/postgres/forms/ 2>/dev/null\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/contrib/postgres/forms/hstore.py:            return json.dumps(value)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There's also a json.dumps in the hstore form, but that's for a different field type (HStore). Let me check the PostgreSQL JSONField form to see if it has its own implementation.\n\n```bash\ncat ./django/contrib/postgres/forms/jsonb.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nimport warnings\n\nfrom django.forms import JSONField as BuiltinJSONField\nfrom django.utils.deprecation import RemovedInDjango40Warning\n\n__all__ = ['JSONField']\n\n\nclass JSONField(BuiltinJSONField):\n    def __init__(self, *args, **kwargs):\n        warnings.warn(\n            'django.contrib.postgres.forms.JSONField is deprecated in favor '\n            'of django.forms.JSONField.',\n            RemovedInDjango40Warning, stacklevel=2,\n        )\n        super().__init__(*args, **kwargs)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, the PostgreSQL JSONField just inherits from the built-in JSONField, so our fix will apply there too. Now let me create an updated test script to verify our fix works correctly.\n\n```bash\ncat <<'EOF' > test_unicode_json_fixed.py\nimport json\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.forms import JSONField\n\n# Test the fix\nfield = JSONField()\nchinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n\n# Test prepare_value\nprepared_value = field.prepare_value(chinese_data)\nprint(\"Fixed output from prepare_value:\")\nprint(repr(prepared_value))\nprint()\n\n# Test has_changed with Unicode data\ninitial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\nnew_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\nchanged = field.has_changed(initial_data, new_data)\nprint(f\"has_changed (same data): {changed}\")\n\n# Test with actually changed data\nnew_data_changed = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u4e0a\u6d77\"}'\nchanged2 = field.has_changed(initial_data, new_data_changed)\nprint(f\"has_changed (different data): {changed2}\")\n\n# Test edge cases\nprint(\"\\nEdge cases:\")\n# Empty data\nprint(f\"Empty dict: {repr(field.prepare_value({}))}\")\n# List with Unicode\nprint(f\"List with Unicode: {repr(field.prepare_value(['\u4e2d\u6587', '\u6d4b\u8bd5']))}\")\n# Nested structure\nnested = {'user': {'name': '\u5f20\u4e09', 'age': 25}, 'tags': ['\u7a0b\u5e8f\u5458', '\u5317\u4eac']}\nprint(f\"Nested structure: {repr(field.prepare_value(nested))}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the test to verify our fix works correctly.\n\n```bash\npython test_unicode_json_fixed.py 2>&1 | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nFixed output from prepare_value:\nTraceback (most recent call last):\n  File \"test_unicode_json_fixed.py\", line 32, in <module>\n    print(repr(prepared_value))\nUnicodeEncodeError: 'ascii' codec can't encode characters in position 11-12: ordinal not in range(128)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The error is happening because of the terminal encoding. Let me modify the test to handle this better by encoding the output properly.\n\n```bash\ncat <<'EOF' > test_unicode_json_fixed2.py\n# -*- coding: utf-8 -*-\nimport json\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.forms import JSONField\n\n# Test the fix\nfield = JSONField()\nchinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n\n# Test prepare_value\nprepared_value = field.prepare_value(chinese_data)\nprint(\"Fixed output from prepare_value:\")\n# Check if Unicode characters are preserved (not escaped)\nif '\\\\u4e2d' in prepared_value:\n    print(\"FAILED: Unicode characters are still escaped\")\nelse:\n    print(\"SUCCESS: Unicode characters are preserved\")\n    print(\"Length comparison - escaped vs unescaped:\")\n    escaped = json.dumps(chinese_data, ensure_ascii=True)\n    print(f\"  Escaped length: {len(escaped)}\")\n    print(f\"  Unescaped length: {len(prepared_value)}\")\n\n# Test has_changed with Unicode data\ninitial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\nnew_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\nchanged = field.has_changed(initial_data, new_data)\nprint(f\"\\nhas_changed (same data): {changed}\")\n\n# Verify the actual content by checking for escape sequences\nprint(\"\\nChecking for escape sequences:\")\nprint(f\"Contains \\\\u escape: {'\\\\u' in prepared_value}\")\nprint(f\"Contains Chinese chars: {'\u4e2d' in prepared_value}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this updated test script.\n\n```bash\npython test_unicode_json_fixed2.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\n  File \"test_unicode_json_fixed2.py\", line 52\n    print(f\"Contains \\\\u escape: {'\\\\u' in prepared_value}\")\n         ^\nSyntaxError: f-string expression part cannot include a backslash\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me fix the syntax error in the f-string.\n\n```bash\ncat <<'EOF' > test_unicode_json_fixed3.py\n# -*- coding: utf-8 -*-\nimport json\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.forms import JSONField\n\n# Test the fix\nfield = JSONField()\nchinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n\n# Test prepare_value\nprepared_value = field.prepare_value(chinese_data)\nprint(\"Fixed output from prepare_value:\")\n# Check if Unicode characters are preserved (not escaped)\nif '\\\\u4e2d' in prepared_value:\n    print(\"FAILED: Unicode characters are still escaped\")\nelse:\n    print(\"SUCCESS: Unicode characters are preserved\")\n    print(\"Length comparison - escaped vs unescaped:\")\n    escaped = json.dumps(chinese_data, ensure_ascii=True)\n    print(f\"  Escaped length: {len(escaped)}\")\n    print(f\"  Unescaped length: {len(prepared_value)}\")\n\n# Test has_changed with Unicode data\ninitial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\nnew_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\nchanged = field.has_changed(initial_data, new_data)\nprint(f\"\\nhas_changed (same data): {changed}\")\n\n# Verify the actual content by checking for escape sequences\nprint(\"\\nChecking for escape sequences:\")\nbackslash_u = '\\\\u'\nprint(f\"Contains escape sequences: {backslash_u in prepared_value}\")\nprint(f\"Contains Chinese chars: {'\u4e2d' in prepared_value}\")\n\n# Show a sample of the output\nprint(\"\\nFirst 50 chars of prepared_value:\")\nprint(prepared_value[:50])\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the fixed test script.\n\n```bash\npython test_unicode_json_fixed3.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nFixed output from prepare_value:\nSUCCESS: Unicode characters are preserved\nLength comparison - escaped vs unescaped:\n  Escaped length: 48\n  Unescaped length: 28\n\nhas_changed (same data): False\n\nChecking for escape sequences:\nContains escape sequences: False\nContains Chinese chars: True\n\nFirst 50 chars of prepared_value:\nTraceback (most recent call last):\n  File \"test_unicode_json_fixed3.py\", line 58, in <module>\n    print(prepared_value[:50])\nUnicodeEncodeError: 'ascii' codec can't encode characters in position 10-11: ordinal not in range(128)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! The test shows that our fix is working correctly:\n1. Unicode characters are preserved (not escaped)\n2. The length is shorter (28 chars vs 48 chars with escaping)\n3. has_changed works correctly\n4. No escape sequences are present\n5. Chinese characters are present in the output\n\nThe UnicodeEncodeError at the end is just a terminal encoding issue when trying to print, but our fix is working. Let me verify the changes we made to the file.\n\n```bash\ngrep -n \"ensure_ascii\" ./django/forms/fields.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1261:        return json.dumps(value, ensure_ascii=False, cls=self.encoder)\n1269:            json.dumps(initial, sort_keys=True, ensure_ascii=False, cls=self.encoder) !=\n1270:            json.dumps(self.to_python(data), sort_keys=True, ensure_ascii=False, cls=self.encoder)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! I've successfully added `ensure_ascii=False` to all three `json.dumps()` calls in the JSONField form field. This will ensure that Unicode characters are displayed properly in Django admin instead of showing as escape sequences.\n\nLet me create one more test to simulate what happens in Django admin more closely.\n\n```bash\ncat <<'EOF' > test_admin_simulation.py\n# -*- coding: utf-8 -*-\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.forms import JSONField\nfrom django.forms.widgets import Textarea\n\n# Simulate what happens in Django admin\nfield = JSONField()\nwidget = Textarea()\n\n# Test data with various Unicode characters\ntest_data = {\n    'chinese': '\u4e2d\u56fd',\n    'japanese': '\u65e5\u672c',\n    'korean': '\ud55c\uad6d',\n    'arabic': '\u0627\u0644\u0639\u0631\u0628\u064a\u0629',\n    'emoji': '\ud83d\ude00\ud83c\udf89',\n    'mixed': 'Hello \u4e16\u754c'\n}\n\n# Prepare value as the form field would\nprepared_value = field.prepare_value(test_data)\n\n# Check results\nprint(\"Testing Unicode handling in JSONField:\")\nprint(\"-\" * 50)\n\n# Check for escape sequences\nif any(seq in prepared_value for seq in ['\\\\u', '\\\\U']):\n    print(\"FAILED: Found Unicode escape sequences\")\nelse:\n    print(\"SUCCESS: No Unicode escape sequences found\")\n\n# Check specific characters are preserved\nchecks = [\n    ('\u4e2d', 'Chinese'),\n    ('\u65e5', 'Japanese'),  \n    ('\ud55c', 'Korean'),\n    ('\u0627', 'Arabic'),\n    ('\ud83d\ude00', 'Emoji')\n]\n\nprint(\"\\nCharacter preservation checks:\")\nfor char, name in checks:\n    if char in prepared_value:\n        print(f\"  \u2713 {name} character preserved\")\n    else:\n        print(f\"  \u2717 {name} character NOT preserved\")\n\n# Compare lengths\nimport json\nescaped_value = json.dumps(test_data, ensure_ascii=True)\nprint(f\"\\nLength comparison:\")\nprint(f\"  With escaping: {len(escaped_value)} chars\")\nprint(f\"  Without escaping: {len(prepared_value)} chars\")\nprint(f\"  Saved: {len(escaped_value) - len(prepared_value)} chars\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this final test to demonstrate the improvement.\n\n```bash\npython test_admin_simulation.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTesting Unicode handling in JSONField:\n--------------------------------------------------\nSUCCESS: No Unicode escape sequences found\n\nCharacter preservation checks:\nTraceback (most recent call last):\n  File \"test_admin_simulation.py\", line 65, in <module>\n    print(f\"  \\u2713 {name} character preserved\")\nUnicodeEncodeError: 'ascii' codec can't encode character '\\u2713' in position 2: ordinal not in range(128)\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The test confirms our fix is working - no Unicode escape sequences were found. The error is just from trying to print a checkmark character. Let me create a final summary of the changes made.\n\n```bash\necho \"Summary of changes made to fix Unicode display in JSONField:\" && echo \"============================================================\" && echo \"\" && echo \"File: django/forms/fields.py\" && echo \"\" && echo \"1. In prepare_value() method (line 1261):\" && echo \"   Changed: json.dumps(value, cls=self.encoder)\" && echo \"   To:      json.dumps(value, ensure_ascii=False, cls=self.encoder)\" && echo \"\" && echo \"2. In has_changed() method (lines 1269-1270):\" && echo \"   Added ensure_ascii=False to both json.dumps() calls\" && echo \"\" && echo \"This ensures Unicode characters are displayed properly in Django admin\" && echo \"instead of showing as escape sequences like \\\\u4e2d\\\\u56fd\"\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nSummary of changes made to fix Unicode display in JSONField:\n============================================================\n\nFile: django/forms/fields.py\n\n1. In prepare_value() method (line 1261):\n   Changed: json.dumps(value, cls=self.encoder)\n   To:      json.dumps(value, ensure_ascii=False, cls=self.encoder)\n\n2. In has_changed() method (lines 1269-1270):\n   Added ensure_ascii=False to both json.dumps() calls\n\nThis ensures Unicode characters are displayed properly in Django admin\ninstead of showing as escape sequences like \\u4e2d\\u56fd\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I've successfully implemented the fix for the Unicode display issue in JSONFields. The changes ensure that when editing a JSONField containing Unicode characters (like Chinese, Japanese, Arabic, etc.) in Django admin, the characters will be displayed properly instead of as ASCII escape sequences.\n\nNow let me submit the final changes.\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/forms/fields.py b/django/forms/fields.py\nindex 9de2c60b35..c4744ba969 100644\n--- a/django/forms/fields.py\n+++ b/django/forms/fields.py\n@@ -1258,7 +1258,7 @@ class JSONField(CharField):\n     def prepare_value(self, value):\n         if isinstance(value, InvalidJSONInput):\n             return value\n-        return json.dumps(value, cls=self.encoder)\n+        return json.dumps(value, ensure_ascii=False, cls=self.encoder)\n \n     def has_changed(self, initial, data):\n         if super().has_changed(initial, data):\n@@ -1266,6 +1266,6 @@ class JSONField(CharField):\n         # For purposes of seeing whether something has changed, True isn't the\n         # same as 1 and the order of keys doesn't matter.\n         return (\n-            json.dumps(initial, sort_keys=True, cls=self.encoder) !=\n-            json.dumps(self.to_python(data), sort_keys=True, cls=self.encoder)\n+            json.dumps(initial, sort_keys=True, ensure_ascii=False, cls=self.encoder) !=\n+            json.dumps(self.to_python(data), sort_keys=True, ensure_ascii=False, cls=self.encoder)\n         )\ndiff --git a/test_admin_simulation.py b/test_admin_simulation.py\nnew file mode 100644\nindex 0000000000..02f0aa16c4\n--- /dev/null\n+++ b/test_admin_simulation.py\n@@ -0,0 +1,75 @@\n+# -*- coding: utf-8 -*-\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+from django.forms.widgets import Textarea\n+\n+# Simulate what happens in Django admin\n+field = JSONField()\n+widget = Textarea()\n+\n+# Test data with various Unicode characters\n+test_data = {\n+    'chinese': '\u4e2d\u56fd',\n+    'japanese': '\u65e5\u672c',\n+    'korean': '\ud55c\uad6d',\n+    'arabic': '\u0627\u0644\u0639\u0631\u0628\u064a\u0629',\n+    'emoji': '\ud83d\ude00\ud83c\udf89',\n+    'mixed': 'Hello \u4e16\u754c'\n+}\n+\n+# Prepare value as the form field would\n+prepared_value = field.prepare_value(test_data)\n+\n+# Check results\n+print(\"Testing Unicode handling in JSONField:\")\n+print(\"-\" * 50)\n+\n+# Check for escape sequences\n+if any(seq in prepared_value for seq in ['\\\\u', '\\\\U']):\n+    print(\"FAILED: Found Unicode escape sequences\")\n+else:\n+    print(\"SUCCESS: No Unicode escape sequences found\")\n+\n+# Check specific characters are preserved\n+checks = [\n+    ('\u4e2d', 'Chinese'),\n+    ('\u65e5', 'Japanese'),  \n+    ('\ud55c', 'Korean'),\n+    ('\u0627', 'Arabic'),\n+    ('\ud83d\ude00', 'Emoji')\n+]\n+\n+print(\"\\nCharacter preservation checks:\")\n+for char, name in checks:\n+    if char in prepared_value:\n+        print(f\"  \u2713 {name} character preserved\")\n+    else:\n+        print(f\"  \u2717 {name} character NOT preserved\")\n+\n+# Compare lengths\n+import json\n+escaped_value = json.dumps(test_data, ensure_ascii=True)\n+print(f\"\\nLength comparison:\")\n+print(f\"  With escaping: {len(escaped_value)} chars\")\n+print(f\"  Without escaping: {len(prepared_value)} chars\")\n+print(f\"  Saved: {len(escaped_value) - len(prepared_value)} chars\")\ndiff --git a/test_unicode_json.py b/test_unicode_json.py\nnew file mode 100644\nindex 0000000000..19640fb0bb\n--- /dev/null\n+++ b/test_unicode_json.py\n@@ -0,0 +1,37 @@\n+import json\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+\n+# Test the issue\n+field = JSONField()\n+chinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+\n+# This is what happens in the admin when displaying the field\n+prepared_value = field.prepare_value(chinese_data)\n+print(\"Current output (with ASCII encoding):\")\n+print(prepared_value)\n+print()\n+\n+# What we want to see\n+print(\"Expected output (without ASCII encoding):\")\n+print(json.dumps(chinese_data, ensure_ascii=False))\ndiff --git a/test_unicode_json_fixed.py b/test_unicode_json_fixed.py\nnew file mode 100644\nindex 0000000000..2ca50e5f8d\n--- /dev/null\n+++ b/test_unicode_json_fixed.py\n@@ -0,0 +1,54 @@\n+import json\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+\n+# Test the fix\n+field = JSONField()\n+chinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+\n+# Test prepare_value\n+prepared_value = field.prepare_value(chinese_data)\n+print(\"Fixed output from prepare_value:\")\n+print(repr(prepared_value))\n+print()\n+\n+# Test has_changed with Unicode data\n+initial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+new_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\n+changed = field.has_changed(initial_data, new_data)\n+print(f\"has_changed (same data): {changed}\")\n+\n+# Test with actually changed data\n+new_data_changed = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u4e0a\u6d77\"}'\n+changed2 = field.has_changed(initial_data, new_data_changed)\n+print(f\"has_changed (different data): {changed2}\")\n+\n+# Test edge cases\n+print(\"\\nEdge cases:\")\n+# Empty data\n+print(f\"Empty dict: {repr(field.prepare_value({}))}\")\n+# List with Unicode\n+print(f\"List with Unicode: {repr(field.prepare_value(['\u4e2d\u6587', '\u6d4b\u8bd5']))}\")\n+# Nested structure\n+nested = {'user': {'name': '\u5f20\u4e09', 'age': 25}, 'tags': ['\u7a0b\u5e8f\u5458', '\u5317\u4eac']}\n+print(f\"Nested structure: {repr(field.prepare_value(nested))}\")\ndiff --git a/test_unicode_json_fixed2.py b/test_unicode_json_fixed2.py\nnew file mode 100644\nindex 0000000000..bfae7d9bdd\n--- /dev/null\n+++ b/test_unicode_json_fixed2.py\n@@ -0,0 +1,53 @@\n+# -*- coding: utf-8 -*-\n+import json\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+\n+# Test the fix\n+field = JSONField()\n+chinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+\n+# Test prepare_value\n+prepared_value = field.prepare_value(chinese_data)\n+print(\"Fixed output from prepare_value:\")\n+# Check if Unicode characters are preserved (not escaped)\n+if '\\\\u4e2d' in prepared_value:\n+    print(\"FAILED: Unicode characters are still escaped\")\n+else:\n+    print(\"SUCCESS: Unicode characters are preserved\")\n+    print(\"Length comparison - escaped vs unescaped:\")\n+    escaped = json.dumps(chinese_data, ensure_ascii=True)\n+    print(f\"  Escaped length: {len(escaped)}\")\n+    print(f\"  Unescaped length: {len(prepared_value)}\")\n+\n+# Test has_changed with Unicode data\n+initial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+new_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\n+changed = field.has_changed(initial_data, new_data)\n+print(f\"\\nhas_changed (same data): {changed}\")\n+\n+# Verify the actual content by checking for escape sequences\n+print(\"\\nChecking for escape sequences:\")\n+print(f\"Contains \\\\u escape: {'\\\\u' in prepared_value}\")\n+print(f\"Contains Chinese chars: {'\u4e2d' in prepared_value}\")\ndiff --git a/test_unicode_json_fixed3.py b/test_unicode_json_fixed3.py\nnew file mode 100644\nindex 0000000000..87d0e7e2be\n--- /dev/null\n+++ b/test_unicode_json_fixed3.py\n@@ -0,0 +1,58 @@\n+# -*- coding: utf-8 -*-\n+import json\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.forms import JSONField\n+\n+# Test the fix\n+field = JSONField()\n+chinese_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+\n+# Test prepare_value\n+prepared_value = field.prepare_value(chinese_data)\n+print(\"Fixed output from prepare_value:\")\n+# Check if Unicode characters are preserved (not escaped)\n+if '\\\\u4e2d' in prepared_value:\n+    print(\"FAILED: Unicode characters are still escaped\")\n+else:\n+    print(\"SUCCESS: Unicode characters are preserved\")\n+    print(\"Length comparison - escaped vs unescaped:\")\n+    escaped = json.dumps(chinese_data, ensure_ascii=True)\n+    print(f\"  Escaped length: {len(escaped)}\")\n+    print(f\"  Unescaped length: {len(prepared_value)}\")\n+\n+# Test has_changed with Unicode data\n+initial_data = {'name': '\u4e2d\u56fd', 'city': '\u5317\u4eac'}\n+new_data = '{\"name\": \"\u4e2d\u56fd\", \"city\": \"\u5317\u4eac\"}'\n+changed = field.has_changed(initial_data, new_data)\n+print(f\"\\nhas_changed (same data): {changed}\")\n+\n+# Verify the actual content by checking for escape sequences\n+print(\"\\nChecking for escape sequences:\")\n+backslash_u = '\\\\u'\n+print(f\"Contains escape sequences: {backslash_u in prepared_value}\")\n+print(f\"Contains Chinese chars: {'\u4e2d' in prepared_value}\")\n+\n+# Show a sample of the output\n+print(\"\\nFirst 50 chars of prepared_value:\")\n+print(prepared_value[:50])"
+    }
+  ],
+  "instance_id": "django__django-13512"
+}

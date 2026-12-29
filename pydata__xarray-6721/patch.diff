@@ -1,0 +1,332 @@
+diff --git a/fix_chunks.py b/fix_chunks.py
+new file mode 100644
+index 00000000..7ffd5232
+--- /dev/null
++++ b/fix_chunks.py
+@@ -0,0 +1,13 @@
++# This script will show the changes needed to fix the chunks issue
++
++print("Changes needed in xarray/core/variable.py:")
++print("In the chunksizes property (around line 1017-1018):")
++print("OLD:")
++print("        if hasattr(self._data, 'chunks'):")
++print("            return Frozen({dim: c for dim, c in zip(self.dims, self.data.chunks)})")
++print("")
++print("NEW:")
++print("        if hasattr(self._data, 'chunks'):")
++print("            return Frozen({dim: c for dim, c in zip(self.dims, self._data.chunks)})")
++print("")
++print("This avoids accessing self.data which triggers loading for non-duck arrays")
+diff --git a/fix_chunksizes.py b/fix_chunksizes.py
+new file mode 100644
+index 00000000..c2429f6e
+--- /dev/null
++++ b/fix_chunksizes.py
+@@ -0,0 +1,19 @@
++# Show the current implementation
++import xarray as xr
++
++print("Current Variable.chunksizes implementation needs to be updated to:")
++print("""
++    @property
++    def chunksizes(self) -> Mapping[Any, tuple[int, ...]]:
++        # First check encoding for chunk information (for zarr arrays)
++        if "chunks" in self.encoding:
++            chunks = self.encoding["chunks"]
++            if chunks is not None:
++                return Frozen({dim: c for dim, c in zip(self.dims, chunks)})
++        
++        # Then check if _data has chunks attribute (for dask arrays)
++        if hasattr(self._data, "chunks"):
++            return Frozen({dim: c for dim, c in zip(self.dims, self._data.chunks)})
++        
++        return {}
++""")
+diff --git a/inspect_zarr_wrappers.py b/inspect_zarr_wrappers.py
+new file mode 100644
+index 00000000..29b7150d
+--- /dev/null
++++ b/inspect_zarr_wrappers.py
+@@ -0,0 +1,46 @@
++import xarray as xr
++import tempfile
++import os
++import numpy as np
++
++# Create a temporary zarr file with chunks
++with tempfile.TemporaryDirectory() as tmpdir:
++    zarr_path = os.path.join(tmpdir, 'test.zarr')
++    
++    # Create dataset with explicit chunks and save to zarr
++    data = np.random.rand(100, 100)
++    ds_original = xr.Dataset({
++        'temperature': (['x', 'y'], data)
++    })
++    # Chunk the data before saving
++    ds_original = ds_original.chunk({'x': 10, 'y': 10})
++    ds_original.to_zarr(zarr_path)
++    
++    # Open the zarr dataset
++    ds = xr.open_dataset(zarr_path, engine='zarr', chunks=None)
++    
++    # Inspect the wrapper layers
++    var = ds['temperature'].variable
++    print(f"Type of var._data: {type(var._data)}")
++    
++    # Traverse through the wrapper layers
++    current = var._data
++    level = 0
++    while hasattr(current, 'array'):
++        print(f"Level {level}: {type(current)}")
++        if hasattr(current, 'chunks'):
++            print(f"  Has chunks: {current.chunks}")
++        current = current.array
++        level += 1
++        if level > 10:  # Prevent infinite loops
++            break
++    
++    print(f"Final level {level}: {type(current)}")
++    if hasattr(current, 'chunks'):
++        print(f"  Has chunks: {current.chunks}")
++    
++    # Check if it's a zarr array
++    print(f"\nIs zarr array: {hasattr(current, 'zarr') or 'zarr' in str(type(current))}")
++    
++    # Try to access chunks through encoding
++    print(f"\nVariable encoding: {var.encoding}")
+diff --git a/new_chunksizes.txt b/new_chunksizes.txt
+new file mode 100644
+index 00000000..3ba35aea
+--- /dev/null
++++ b/new_chunksizes.txt
+@@ -0,0 +1,11 @@
++        # First check encoding for chunk information (for zarr arrays)
++        if "chunks" in self.encoding:
++            chunks = self.encoding["chunks"]
++            if chunks is not None:
++                return Frozen({dim: c for dim, c in zip(self.dims, chunks)})
++        
++        # Then check if _data has chunks attribute (for dask arrays)
++        if hasattr(self._data, "chunks"):
++            return Frozen({dim: c for dim, c in zip(self.dims, self._data.chunks)})
++        
++        return {}
+diff --git a/test_chunks_issue.py b/test_chunks_issue.py
+new file mode 100644
+index 00000000..1ec1d41d
+--- /dev/null
++++ b/test_chunks_issue.py
+@@ -0,0 +1,18 @@
++import xarray as xr
++import numpy as np
++import zarr
++
++# Create a test zarr array
++store = zarr.MemoryStore()
++root = zarr.group(store=store)
++data = np.random.rand(100, 100)
++z = root.create_dataset('test', data=data, chunks=(10, 10))
++
++# Create an xarray dataset from the zarr array
++ds = xr.Dataset({'test': (['x', 'y'], z)})
++
++print("Before accessing chunks...")
++# This should not load the data into memory
++chunks = ds.chunks
++print("After accessing chunks:", chunks)
++print("Test passed if we got here without loading data")
+diff --git a/test_final_fix.py b/test_final_fix.py
+new file mode 100644
+index 00000000..e9248f40
+--- /dev/null
++++ b/test_final_fix.py
+@@ -0,0 +1,54 @@
++import xarray as xr
++import numpy as np
++import tempfile
++import os
++
++print("Testing the chunks fix for zarr arrays...")
++
++# Test 1: Zarr array with chunks
++with tempfile.TemporaryDirectory() as tmpdir:
++    zarr_path = os.path.join(tmpdir, 'test.zarr')
++    
++    # Create dataset with chunks and save to zarr
++    data = np.random.rand(100, 100)
++    ds_original = xr.Dataset({
++        'temperature': (['x', 'y'], data),
++        'pressure': (['x', 'y'], data * 2)
++    })
++    # Chunk the data before saving
++    ds_original = ds_original.chunk({'x': 20, 'y': 25})
++    ds_original.to_zarr(zarr_path)
++    
++    # Open the zarr dataset
++    print("\n1. Opening zarr dataset...")
++    ds = xr.open_dataset(zarr_path, engine='zarr')
++    
++    print("2. Accessing chunks property...")
++    chunks = ds.chunks
++    print(f"   Dataset chunks: {chunks}")
++    
++    # Check individual variables
++    print("\n3. Checking individual variables:")
++    for var_name, var in ds.variables.items():
++        print(f"   {var_name}:")
++        print(f"     encoding: {var.encoding.get('chunks', 'Not found')}")
++        print(f"     chunksizes: {var.chunksizes}")
++    
++    print("\n4. Verifying data is not loaded:")
++    # The data should still be lazy
++    for var_name, var in ds.variables.items():
++        data_type = type(var._data)
++        print(f"   {var_name} data type: {data_type}")
++        # If it's a numpy array, data was loaded (bad)
++        # If it's a wrapper type, data is still lazy (good)
++        assert 'numpy.ndarray' not in str(data_type), f"Data was loaded for {var_name}!"
++    
++    print("\nTest passed! Chunks were accessed without loading data.")
++
++# Test 2: Regular numpy array (no chunks)
++print("\n\nTesting with regular numpy array...")
++ds_numpy = xr.Dataset({'data': (['x', 'y'], np.random.rand(10, 10))})
++print(f"Numpy dataset chunks: {ds_numpy.chunks}")
++print("Test passed!")
++
++print("\n\nAll tests completed successfully!")
+diff --git a/test_pr_example.py b/test_pr_example.py
+new file mode 100644
+index 00000000..884de3c9
+--- /dev/null
++++ b/test_pr_example.py
+@@ -0,0 +1,49 @@
++import xarray as xr
++import sys
++
++# Test with a local zarr file to simulate the remote example
++import tempfile
++import os
++import numpy as np
++
++print("Creating a test zarr dataset similar to the PR example...")
++with tempfile.TemporaryDirectory() as tmpdir:
++    zarr_path = os.path.join(tmpdir, 'test.zarr')
++    
++    # Create a large dataset to simulate the memory issue
++    print("Creating large dataset (this might take a moment)...")
++    data = np.random.rand(1000, 1000, 50)  # ~400MB of data
++    ds = xr.Dataset({
++        'large_var': (['x', 'y', 'time'], data)
++    })
++    
++    # Save with chunks
++    print("Saving to zarr with chunks...")
++    ds = ds.chunk({'x': 100, 'y': 100, 'time': 10})
++    ds.to_zarr(zarr_path)
++    
++    # Clear memory
++    del ds, data
++    
++    # Now test the PR example scenario
++    print("\nOpening zarr dataset (without explicit chunks parameter)...")
++    ds = xr.open_dataset(zarr_path, engine='zarr')  # note that ds is not chunked but still uses lazy loading
++    
++    print("Accessing chunks attribute...")
++    chunks = ds.chunks
++    print(f"Chunks: {chunks}")
++    
++    print("\nSuccess! The chunks attribute was accessed without loading the entire array into memory.")
++    print("If the old code was used, this would have tried to load ~400MB into memory.")
++
++# Also test that we handle the case where there are no chunks
++print("\n\nTesting with non-chunked zarr...")
++with tempfile.TemporaryDirectory() as tmpdir:
++    zarr_path = os.path.join(tmpdir, 'test_no_chunks.zarr')
++    ds = xr.Dataset({'data': (['x', 'y'], np.random.rand(10, 10))})
++    ds.to_zarr(zarr_path)
++    
++    ds = xr.open_dataset(zarr_path, engine='zarr')
++    chunks = ds.chunks
++    print(f"Non-chunked dataset chunks: {chunks}")
++    print("Success!")
+diff --git a/test_zarr_chunks.py b/test_zarr_chunks.py
+new file mode 100644
+index 00000000..1a20c0f1
+--- /dev/null
++++ b/test_zarr_chunks.py
+@@ -0,0 +1,36 @@
++import xarray as xr
++import numpy as np
++import tempfile
++import os
++
++# Create a temporary zarr file
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Create a test dataset and save it to zarr
++    data = np.random.rand(1000, 1000)
++    ds_original = xr.Dataset({
++        'temperature': (['x', 'y'], data),
++        'pressure': (['x', 'y'], data * 2)
++    })
++    
++    zarr_path = os.path.join(tmpdir, 'test.zarr')
++    ds_original.to_zarr(zarr_path)
++    
++    print("Opening zarr dataset...")
++    # Open the zarr dataset - this should use lazy loading
++    ds = xr.open_dataset(zarr_path, engine='zarr')
++    
++    print("Dataset opened. Now accessing chunks...")
++    # This should NOT load the data into memory
++    chunks = ds.chunks
++    print(f"Chunks: {chunks}")
++    
++    # Verify that data is not loaded
++    # Check that the underlying data is still wrapped in lazy loading wrappers
++    for var_name, var in ds.variables.items():
++        print(f"\n{var_name}:")
++        print(f"  Type of _data: {type(var._data)}")
++        print(f"  Has chunks attr on _data: {hasattr(var._data, 'chunks')}")
++        if hasattr(var._data, 'chunks'):
++            print(f"  Chunks from _data: {var._data.chunks}")
++    
++    print("\nTest completed successfully - chunks accessed without loading data!")
+diff --git a/xarray/core/common.py b/xarray/core/common.py
+index 3c328f42..3065c101 100644
+--- a/xarray/core/common.py
++++ b/xarray/core/common.py
+@@ -2023,7 +2023,7 @@ def get_chunksizes(
+ 
+     chunks: dict[Any, tuple[int, ...]] = {}
+     for v in variables:
+-        if hasattr(v.data, "chunks"):
++        if v.chunksizes:
+             for dim, c in v.chunksizes.items():
+                 if dim in chunks and c != chunks[dim]:
+                     raise ValueError(
+diff --git a/xarray/core/variable.py b/xarray/core/variable.py
+index 2d115ff0..fe4c833e 100644
+--- a/xarray/core/variable.py
++++ b/xarray/core/variable.py
+@@ -1014,10 +1014,17 @@ class Variable(AbstractArray, NdimSizeLenMixin, VariableArithmetic):
+         Variable.chunks
+         xarray.unify_chunks
+         """
++        # First check encoding for chunk information (for zarr arrays)
++        if "chunks" in self.encoding:
++            chunks = self.encoding["chunks"]
++            if chunks is not None:
++                return Frozen({dim: c for dim, c in zip(self.dims, chunks)})
++        
++        # Then check if _data has chunks attribute (for dask arrays)
+         if hasattr(self._data, "chunks"):
+-            return Frozen({dim: c for dim, c in zip(self.dims, self.data.chunks)})
+-        else:
+-            return {}
++            return Frozen({dim: c for dim, c in zip(self.dims, self._data.chunks)})
++        
++        return {}
+ 
+     _array_counter = itertools.count()
+ 

@@ -1,0 +1,128 @@
+diff --git a/sklearn/metrics/_ranking.py b/sklearn/metrics/_ranking.py
+index 0cdead923..61bb93a0a 100644
+--- a/sklearn/metrics/_ranking.py
++++ b/sklearn/metrics/_ranking.py
+@@ -1083,7 +1083,11 @@ def roc_curve(
+     # to make sure that the curve starts at (0, 0)
+     tps = np.r_[0, tps]
+     fps = np.r_[0, fps]
+-    thresholds = np.r_[thresholds[0] + 1, thresholds]
++    # When dealing with probability estimates, clip the extra threshold to 1
++    if len(thresholds) > 0 and thresholds.min() >= 0 and thresholds[0] <= 1:
++        thresholds = np.r_[min(thresholds[0] + 1, 1), thresholds]
++    else:
++        thresholds = np.r_[thresholds[0] + 1, thresholds]
+ 
+     if fps[-1] <= 0:
+         warnings.warn(
+diff --git a/test_edge_case_mixed.py b/test_edge_case_mixed.py
+new file mode 100644
+index 000000000..579f96388
+--- /dev/null
++++ b/test_edge_case_mixed.py
+@@ -0,0 +1,13 @@
++import numpy as np
++from sklearn.metrics import roc_curve
++
++# Test case with scores that cross 0 but stay below 1
++y_true = np.array([0, 1, 0, 1, 1, 0])
++y_score = np.array([-0.5, 0.3, -0.2, 0.8, 0.6, -0.1])
++
++fpr, tpr, thresholds = roc_curve(y_true, y_score)
++print("Mixed negative/positive scores (all < 1):")
++print(f"  y_score range: [{y_score.min():.2f}, {y_score.max():.2f}]")
++print(f"  thresholds: {thresholds}")
++print(f"  max threshold: {thresholds.max():.2f}")
++print(f"  Should be max_score + 1 = {y_score.max() + 1:.2f}")
+diff --git a/test_roc_curve_comprehensive.py b/test_roc_curve_comprehensive.py
+new file mode 100644
+index 000000000..fe494e2d3
+--- /dev/null
++++ b/test_roc_curve_comprehensive.py
+@@ -0,0 +1,54 @@
++import numpy as np
++from sklearn.metrics import roc_curve
++
++def test_various_cases():
++    print("Testing various cases for roc_curve threshold fix:\n")
++    
++    # Case 1: Probability estimates (0 to 1)
++    print("Case 1: Probability estimates")
++    rng = np.random.RandomState(42)
++    y_true = rng.randint(0, 2, size=10)
++    y_score = rng.rand(10)  # Values between 0 and 1
++    fpr, tpr, thresholds = roc_curve(y_true, y_score)
++    print(f"  Max score: {y_score.max():.4f}")
++    print(f"  Max threshold: {thresholds.max():.4f}")
++    print(f"  All thresholds <= 1: {(thresholds <= 1).all()}")
++    print()
++    
++    # Case 2: Decision function scores (can be > 1)
++    print("Case 2: Decision function scores (> 1)")
++    y_score2 = rng.randn(10) * 2 + 3  # Values centered around 3
++    fpr2, tpr2, thresholds2 = roc_curve(y_true, y_score2)
++    print(f"  Max score: {y_score2.max():.4f}")
++    print(f"  Max threshold: {thresholds2.max():.4f}")
++    print(f"  First threshold should be max_score + 1: {thresholds2[0]:.4f}")
++    print()
++    
++    # Case 3: Edge case - all scores are 1
++    print("Case 3: All scores are 1")
++    y_score3 = np.ones(10)
++    fpr3, tpr3, thresholds3 = roc_curve(y_true, y_score3)
++    print(f"  Max score: {y_score3.max():.4f}")
++    print(f"  Thresholds: {thresholds3}")
++    print(f"  All thresholds <= 1: {(thresholds3 <= 1).all()}")
++    print()
++    
++    # Case 4: Edge case - scores exactly at boundary
++    print("Case 4: Scores at boundary [0, 1]")
++    y_score4 = np.array([0, 0.5, 1, 0.3, 0.7, 1, 0, 0.9, 0.1, 0.6])
++    fpr4, tpr4, thresholds4 = roc_curve(y_true, y_score4)
++    print(f"  Max score: {y_score4.max():.4f}")
++    print(f"  Max threshold: {thresholds4.max():.4f}")
++    print(f"  All thresholds <= 1: {(thresholds4 <= 1).all()}")
++    print()
++    
++    # Case 5: Negative scores
++    print("Case 5: Negative scores")
++    y_score5 = rng.randn(10) - 2  # Negative values
++    fpr5, tpr5, thresholds5 = roc_curve(y_true, y_score5)
++    print(f"  Max score: {y_score5.max():.4f}")
++    print(f"  Max threshold: {thresholds5.max():.4f}")
++    print(f"  First threshold should be max_score + 1: {thresholds5[0]:.4f}")
++
++if __name__ == "__main__":
++    test_various_cases()
+diff --git a/test_roc_curve_issue.py b/test_roc_curve_issue.py
+new file mode 100644
+index 000000000..aa01fce8e
+--- /dev/null
++++ b/test_roc_curve_issue.py
+@@ -0,0 +1,26 @@
++import numpy as np
++from sklearn.metrics import roc_curve
++
++def test_roc_curve_with_probability_estimates():
++    rng = np.random.RandomState(42)
++    y_true = rng.randint(0, 2, size=10)
++    y_score = rng.rand(10)
++    fpr, tpr, thresholds = roc_curve(y_true, y_score)
++    
++    print("y_true:", y_true)
++    print("y_score:", y_score)
++    print("thresholds:", thresholds)
++    print("max threshold:", thresholds.max())
++    print("min threshold:", thresholds.min())
++    
++    # Check if all thresholds are between 0 and 1
++    valid_thresholds = np.logical_and(thresholds <= 1, thresholds >= 0).all()
++    print("All thresholds between 0 and 1:", valid_thresholds)
++    
++    if not valid_thresholds:
++        print("ISSUE: Found thresholds outside [0, 1] range!")
++        print("Thresholds > 1:", thresholds[thresholds > 1])
++        print("Thresholds < 0:", thresholds[thresholds < 0])
++
++if __name__ == "__main__":
++    test_roc_curve_with_probability_estimates()

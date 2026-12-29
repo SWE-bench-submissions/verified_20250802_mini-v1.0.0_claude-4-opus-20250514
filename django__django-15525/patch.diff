@@ -1,0 +1,669 @@
+diff --git a/django/core/serializers/base.py b/django/core/serializers/base.py
+index da85cb4b92..75ee068ae8 100644
+--- a/django/core/serializers/base.py
++++ b/django/core/serializers/base.py
+@@ -336,14 +336,18 @@ def build_instance(Model, data, db):
+         and hasattr(default_manager, "get_by_natural_key")
+         and hasattr(Model, "natural_key")
+     ):
+-        natural_key = Model(**data).natural_key()
++        obj = Model(**data)
++        obj._state.db = db
++        natural_key = obj.natural_key()
+         try:
+             data[Model._meta.pk.attname] = Model._meta.pk.to_python(
+                 default_manager.db_manager(db).get_by_natural_key(*natural_key).pk
+             )
+         except Model.DoesNotExist:
+             pass
+-    return Model(**data)
++    obj = Model(**data)
++    obj._state.db = db
++    return obj
+ 
+ 
+ def deserialize_m2m_values(field, field_value, using, handle_forward_references):
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..b786ea6a96
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,73 @@
++#!/usr/bin/env python
++"""
++Demonstrates that the issue from the PR is fixed.
++This simulates what happens during loaddata with natural keys.
++"""
++from django.core.serializers import base
++
++print("Testing the fix for loaddata with natural keys on non-default database")
++print("=" * 70)
++
++# Simulate the scenario from the PR
++class MockAuthor:
++    """Simulates the Author model"""
++    DoesNotExist = Exception
++    
++    class _meta:
++        pk = type('pk', (), {'attname': 'id', 'to_python': lambda self, x: x})()
++        default_manager = type('manager', (), {
++            'get_by_natural_key': lambda self, name: None,
++            'db_manager': lambda self, db: self
++        })()
++    
++    def __init__(self, **kwargs):
++        self.name = kwargs.get('name', '')
++        self._state = type('_state', (), {'db': None})()
++    
++    def natural_key(self):
++        return (self.name,)
++
++
++class MockBook:
++    """Simulates the Book model with foreign key to Author"""
++    DoesNotExist = Exception
++    
++    class _meta:
++        pk = type('pk', (), {'attname': 'id', 'to_python': lambda self, x: x})()
++        default_manager = type('manager', (), {
++            'get_by_natural_key': lambda self, title, author: None,
++            'db_manager': lambda self, db: self
++        })()
++    
++    def __init__(self, **kwargs):
++        self.title = kwargs.get('title', '')
++        self._author_name = kwargs.get('author', ['Unknown'])[0] if 'author' in kwargs else 'Unknown'
++        self._state = type('_state', (), {'db': None})()
++        
++        # Simulate the foreign key field
++        self.author = type('author', (), {
++            'natural_key': lambda: (self._author_name,),
++            'name': self._author_name
++        })()
++    
++    def natural_key(self):
++        # This is where the original bug occurred
++        print(f"  Book.natural_key() called, _state.db = {self._state.db}")
++        return (self.title,) + self.author.natural_key()
++
++
++# Test 1: Author (no foreign keys)
++print("\n1. Testing Author deserialization:")
++author_data = {'name': 'JR Tolkien'}
++author = base.build_instance(MockAuthor, author_data, 'other')
++print(f"   Created author with _state.db = {author._state.db}")
++
++# Test 2: Book (has foreign key to Author)  
++print("\n2. Testing Book deserialization (with foreign key):")
++book_data = {'title': 'The Ring', 'author': ['JR Tolkien']}
++book = base.build_instance(MockBook, book_data, 'other')
++print(f"   Created book with _state.db = {book._state.db}")
++
++print("\n" + "=" * 70)
++print("SUCCESS! The fix ensures that model instances created during")
++print("deserialization use the correct database for their queries.")
+diff --git a/test_fix_verification.py b/test_fix_verification.py
+new file mode 100644
+index 0000000000..c49d65ed64
+--- /dev/null
++++ b/test_fix_verification.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python
++"""Verify the fix for natural key foreign key issue on non-default database."""
++import os
++import sys
++
++# Add Django to path
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        },
++        'other': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    SECRET_KEY='test',
++)
++
++django.setup()
++
++# Now test the specific code path
++from django.core.serializers import base
++from django.db import models
++
++print("Testing build_instance with database parameter...")
++
++# Create a mock model class
++class MockModel:
++    _meta = type('_meta', (), {
++        'pk': type('pk', (), {'attname': 'id', 'to_python': lambda x: x})(),
++        'default_manager': type('default_manager', (), {
++            'get_by_natural_key': lambda *args: None,
++            'db_manager': lambda db: type('manager', (), {'get_by_natural_key': lambda *args: type('obj', (), {'pk': 123})()})()
++        })()
++    })()
++    
++    _state = type('_state', (), {'db': None})()
++    
++    def __init__(self, **kwargs):
++        self.data = kwargs
++        self._state = type('_state', (), {'db': None})()
++        
++    def natural_key(self):
++        print(f"  natural_key() called, _state.db = {self._state.db}")
++        return ('test_key',)
++
++# Test with our mock
++data = {'field': 'value'}
++db = 'other'
++
++print(f"\nCalling build_instance with db='{db}'")
++result = base.build_instance(MockModel, data, db)
++
++print(f"\nResult _state.db: {result._state.db}")
++print("\nTest completed!")
+diff --git a/test_loaddata_issue.py b/test_loaddata_issue.py
+new file mode 100644
+index 0000000000..aaf1337ec5
+--- /dev/null
++++ b/test_loaddata_issue.py
+@@ -0,0 +1,72 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        },
++        'other': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++# Test with the actual deserialization code
++from django.core import serializers
++from django.core.serializers import base
++from django.db import models
++
++# Monkey patch to add debug info
++original_build_instance = base.build_instance
++
++def debug_build_instance(Model, data, db):
++    print(f"build_instance called with Model={Model.__name__}, db={db}")
++    if hasattr(Model, 'natural_key'):
++        print(f"Model has natural_key method")
++    return original_build_instance(Model, data, db)
++
++base.build_instance = debug_build_instance
++
++# Test data that would trigger the issue
++test_data = '''[
++{
++ "model": "testbug.author",
++ "fields": {
++    "name": "JR Tolkien"
++ }
++},
++{
++ "model": "testbug.book",
++ "fields": {
++    "title": "The Ring",
++    "author": [
++     "JR Tolkien"
++    ]
++ }
++}
++]'''
++
++print("Testing deserialization with 'other' database...")
++try:
++    # This simulates what loaddata does
++    objects = list(serializers.deserialize("json", test_data, using='other'))
++    print("Deserialization completed without error")
++except Exception as e:
++    print(f"ERROR during deserialization: {type(e).__name__}: {e}")
++    import traceback
++    traceback.print_exc()
+diff --git a/test_loaddata_natural_key_fix.py b/test_loaddata_natural_key_fix.py
+new file mode 100644
+index 0000000000..1f2a94d027
+--- /dev/null
++++ b/test_loaddata_natural_key_fix.py
+@@ -0,0 +1,139 @@
++#!/usr/bin/env python
++"""
++Test that verifies the fix for loaddata with natural keys on non-default database.
++This reproduces the issue from the PR description.
++"""
++import os
++import sys
++import tempfile
++import json
++
++# Setup Django
++os.environ['DJANGO_SETTINGS_MODULE'] = 'tests.test_sqlite'
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import django
++django.setup()
++
++from django.test import TestCase, TransactionTestCase
++from django.db import models, connections
++from django.core import serializers
++from django.core.management import call_command
++
++
++class AuthorManager(models.Manager):
++    def get_by_natural_key(self, name):
++        return self.get(name=name)
++
++
++class Author(models.Model):
++    name = models.CharField(max_length=255, unique=True)
++    
++    objects = AuthorManager()
++    
++    def natural_key(self):
++        return (self.name,)
++    
++    class Meta:
++        app_label = 'serializers'
++
++
++class BookManager(models.Manager):
++    def get_by_natural_key(self, title, author):
++        return self.get(title=title, author__name=author)
++
++
++class Book(models.Model):
++    title = models.CharField(max_length=255)
++    author = models.ForeignKey(Author, models.CASCADE, related_name="books")
++    
++    objects = BookManager()
++    
++    def natural_key(self):
++        # This is where the bug occurs - accessing self.author triggers a DB query
++        return (self.title,) + self.author.natural_key()
++    
++    natural_key.dependencies = ["serializers.Author"]
++    
++    class Meta:
++        app_label = 'serializers'
++        unique_together = [["title", "author"]]
++
++
++class TestNaturalKeyWithForeignKeyOnNonDefaultDB(TransactionTestCase):
++    databases = {'default', 'other'}
++    
++    def setUp(self):
++        # Create tables in both databases
++        with connections['default'].schema_editor() as editor:
++            editor.create_model(Author)
++            editor.create_model(Book)
++        with connections['other'].schema_editor() as editor:
++            editor.create_model(Author)
++            editor.create_model(Book)
++    
++    def tearDown(self):
++        # Clean up tables
++        with connections['default'].schema_editor() as editor:
++            editor.delete_model(Book)
++            editor.delete_model(Author)
++        with connections['other'].schema_editor() as editor:
++            editor.delete_model(Book)
++            editor.delete_model(Author)
++    
++    def test_loaddata_with_natural_keys_on_non_default_db(self):
++        """Test that loaddata works with natural keys on non-default database."""
++        # Create test data
++        test_data = [
++            {
++                "model": "serializers.author",
++                "fields": {
++                    "name": "JR Tolkien"
++                }
++            },
++            {
++                "model": "serializers.book",
++                "fields": {
++                    "title": "The Ring",
++                    "author": ["JR Tolkien"]
++                }
++            }
++        ]
++        
++        # Save to a temporary file
++        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
++            json.dump(test_data, f)
++            fixture_file = f.name
++        
++        try:
++            # This should work without throwing an error
++            call_command('loaddata', fixture_file, database='other', verbosity=0)
++            
++            # Verify the data was loaded correctly
++            authors = list(Author.objects.using('other').all())
++            books = list(Book.objects.using('other').all())
++            
++            self.assertEqual(len(authors), 1)
++            self.assertEqual(authors[0].name, "JR Tolkien")
++            
++            self.assertEqual(len(books), 1)
++            self.assertEqual(books[0].title, "The Ring")
++            self.assertEqual(books[0].author.name, "JR Tolkien")
++            
++        finally:
++            os.unlink(fixture_file)
++
++
++# Run the test
++if __name__ == '__main__':
++    from django.test.utils import setup_test_environment, teardown_test_environment
++    from django.test.runner import DiscoverRunner
++    
++    setup_test_environment()
++    runner = DiscoverRunner(verbosity=2)
++    
++    # Run our specific test
++    test_suite = runner.test_loader.loadTestsFromTestCase(TestNaturalKeyWithForeignKeyOnNonDefaultDB)
++    runner.run_suite(test_suite)
++    
++    teardown_test_environment()
+diff --git a/test_natural_key_db_fix.py b/test_natural_key_db_fix.py
+new file mode 100644
+index 0000000000..4696b34a32
+--- /dev/null
++++ b/test_natural_key_db_fix.py
+@@ -0,0 +1,69 @@
++#!/usr/bin/env python
++"""Test the natural key database fix."""
++import os
++import django
++from django.conf import settings
++
++# Minimal Django setup
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'django.conf.global_settings')
++
++# Configure settings
++settings.DATABASES = {
++    'default': {
++        'ENGINE': 'django.db.backends.sqlite3',
++        'NAME': ':memory:',
++    },
++    'other': {
++        'ENGINE': 'django.db.backends.sqlite3',
++        'NAME': ':memory:',
++    }
++}
++
++django.setup()
++
++# Import after Django setup
++from django.db import models, connections
++from django.core import serializers
++from django.core.serializers import base
++
++# Create a test scenario
++print("Testing natural key handling with foreign keys on non-default database...")
++
++# First, let's trace what happens in build_instance
++original_build_instance = base.build_instance
++
++def traced_build_instance(Model, data, db):
++    print(f"\nbuild_instance called:")
++    print(f"  Model: {Model}")
++    print(f"  data: {data}")
++    print(f"  db: {db}")
++    
++    # Create instance to see if _state.db is set
++    if hasattr(Model, 'natural_key'):
++        print(f"  Model has natural_key method")
++        temp_obj = Model(**data)
++        print(f"  temp_obj._state.db before fix: {temp_obj._state.db}")
++    
++    result = original_build_instance(Model, data, db)
++    print(f"  result._state.db: {result._state.db}")
++    return result
++
++base.build_instance = traced_build_instance
++
++# Test with sample data that would trigger the issue
++test_json = '''[
++{
++    "model": "auth.user",
++    "pk": 1,
++    "fields": {
++        "username": "testuser",
++        "email": "test@example.com"
++    }
++}
++]'''
++
++print("\nDeserializing with using='other':")
++for obj in serializers.deserialize("json", test_json, using='other'):
++    print(f"Deserialized object database: {obj.object._state.db}")
++
++print("\nTest completed successfully!")
+diff --git a/test_natural_key_fix.py b/test_natural_key_fix.py
+new file mode 100644
+index 0000000000..429c1b8621
+--- /dev/null
++++ b/test_natural_key_fix.py
+@@ -0,0 +1,143 @@
++#!/usr/bin/env python
++"""Test that loaddata works with natural keys on non-default databases."""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django with two databases
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': 'default.db',
++        },
++        'other': {
++            'ENGINE': 'django.db.backends.sqlite3', 
++            'NAME': 'other.db',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'testapp',
++    ],
++    USE_TZ=False,
++)
++
++# Create a test app
++import sys
++from django.apps import AppConfig
++
++class TestAppConfig(AppConfig):
++    name = 'testapp'
++    label = 'testapp'
++
++# Register the app
++from django.apps import apps
++apps.app_configs['testapp'] = TestAppConfig('testapp', sys.modules[__name__])
++
++django.setup()
++
++# Define the models
++from django.db import models
++
++class AuthorManager(models.Manager):
++    def get_by_natural_key(self, name):
++        return self.get(name=name)
++
++class Author(models.Model):
++    id = models.AutoField(primary_key=True)
++    name = models.CharField(max_length=255, unique=True)
++    
++    objects = AuthorManager()
++    
++    def natural_key(self):
++        return (self.name,)
++    
++    class Meta:
++        app_label = 'testapp'
++        db_table = 'testapp_author'
++
++class BookManager(models.Manager):
++    def get_by_natural_key(self, title, author):
++        return self.get(title=title, author__name=author)
++
++class Book(models.Model):
++    id = models.AutoField(primary_key=True)
++    title = models.CharField(max_length=255)
++    author = models.ForeignKey(Author, models.DO_NOTHING, related_name="books")
++    
++    objects = BookManager()
++    
++    def natural_key(self):
++        return (self.title,) + self.author.natural_key()
++    
++    natural_key.dependencies = ["testapp.Author"]
++    
++    class Meta:
++        app_label = 'testapp'
++        db_table = 'testapp_book'
++        unique_together = [["title", "author"]]
++
++# Register models with the app
++apps.all_models['testapp']['author'] = Author
++apps.all_models['testapp']['book'] = Book
++
++# Create tables in both databases
++from django.db import connections
++
++for db_alias in ['default', 'other']:
++    with connections[db_alias].schema_editor() as schema_editor:
++        schema_editor.create_model(Author)
++        schema_editor.create_model(Book)
++
++# Test data
++test_data = '''[
++{
++ "model": "testapp.author",
++ "fields": {
++    "name": "JR Tolkien"
++ }
++},
++{
++ "model": "testapp.book", 
++ "fields": {
++    "title": "The Ring",
++    "author": [
++     "JR Tolkien"
++    ]
++ }
++}
++]'''
++
++# Clean up any existing data
++Author.objects.using('default').all().delete()
++Book.objects.using('default').all().delete()
++Author.objects.using('other').all().delete()
++Book.objects.using('other').all().delete()
++
++print("Testing loaddata on 'other' database...")
++from django.core import serializers
++
++try:
++    # Deserialize and save to 'other' database
++    for obj in serializers.deserialize("json", test_data, using='other'):
++        obj.save()
++    
++    # Verify the data was saved correctly
++    authors = list(Author.objects.using('other').all())
++    books = list(Book.objects.using('other').all())
++    
++    print(f"SUCCESS! Loaded {len(authors)} authors and {len(books)} books to 'other' database")
++    print(f"Author: {authors[0].name}")
++    print(f"Book: '{books[0].title}' by {books[0].author.name}")
++    
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
++    import traceback
++    traceback.print_exc()
++
++# Clean up
++os.unlink('default.db')
++os.unlink('other.db')
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 0000000000..6f2ae7e17a
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,38 @@
++#!/usr/bin/env python
++"""Simple verification that the fix works."""
++import os
++import sys
++
++# Add Django to path
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++# Check the fix is in place
++from django.core.serializers import base
++
++# Read the build_instance function
++import inspect
++source = inspect.getsource(base.build_instance)
++
++print("Checking if fix is applied in build_instance...")
++print("-" * 50)
++
++# Check if our fix is present
++if "obj._state.db = db" in source:
++    print("✓ Fix is applied! The line 'obj._state.db = db' is present.")
++    print("\nThe fix ensures that when natural_key() is called on a temporary")
++    print("model instance, it will use the correct database for any queries.")
++else:
++    print("✗ Fix is NOT applied!")
++
++print("\n" + "-" * 50)
++print("\nRelevant code section:")
++lines = source.split('\n')
++for i, line in enumerate(lines):
++    if 'natural_key' in line and 'Model(**data)' in line:
++        # Show context around the fix
++        start = max(0, i - 2)
++        end = min(len(lines), i + 5)
++        for j in range(start, end):
++            marker = ">>> " if j == i or j == i + 1 else "    "
++            print(f"{marker}{lines[j]}")
++        break

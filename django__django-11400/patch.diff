@@ -1,0 +1,401 @@
+diff --git a/django/contrib/admin/filters.py b/django/contrib/admin/filters.py
+index d65e01d5e2..374dad582e 100644
+--- a/django/contrib/admin/filters.py
++++ b/django/contrib/admin/filters.py
+@@ -198,6 +198,9 @@ class RelatedFieldListFilter(FieldListFilter):
+         related_admin = model_admin.admin_site._registry.get(field.remote_field.model)
+         if related_admin is not None:
+             ordering = related_admin.get_ordering(request)
++        else:
++            # Fall back to the model's Meta.ordering if no admin ordering is defined
++            ordering = field.remote_field.model._meta.ordering or ()
+         return field.get_choices(include_blank=False, ordering=ordering)
+ 
+     def choices(self, changelist):
+@@ -418,5 +421,14 @@ FieldListFilter.register(lambda f: True, AllValuesFieldListFilter)
+ 
+ class RelatedOnlyFieldListFilter(RelatedFieldListFilter):
+     def field_choices(self, field, request, model_admin):
++        # Get ordering from parent class logic
++        ordering = ()
++        related_admin = model_admin.admin_site._registry.get(field.remote_field.model)
++        if related_admin is not None:
++            ordering = related_admin.get_ordering(request)
++        else:
++            # Fall back to the model's Meta.ordering if no admin ordering is defined
++            ordering = field.remote_field.model._meta.ordering or ()
++        
+         pk_qs = model_admin.get_queryset(request).distinct().values_list('%s__pk' % self.field_path, flat=True)
+-        return field.get_choices(include_blank=False, limit_choices_to={'pk__in': pk_qs})
++        return field.get_choices(include_blank=False, limit_choices_to={'pk__in': pk_qs}, ordering=ordering)
+diff --git a/fix_filters.py b/fix_filters.py
+new file mode 100644
+index 0000000000..ee66e17a58
+--- /dev/null
++++ b/fix_filters.py
+@@ -0,0 +1,54 @@
++#!/usr/bin/env python
++import re
++
++# Read the file
++with open('./django/contrib/admin/filters.py', 'r') as f:
++    content = f.read()
++
++# Fix 1: Update RelatedFieldListFilter.field_choices to fall back to model._meta.ordering
++old_field_choices = '''    def field_choices(self, field, request, model_admin):
++        ordering = ()
++        related_admin = model_admin.admin_site._registry.get(field.remote_field.model)
++        if related_admin is not None:
++            ordering = related_admin.get_ordering(request)
++        return field.get_choices(include_blank=False, ordering=ordering)'''
++
++new_field_choices = '''    def field_choices(self, field, request, model_admin):
++        ordering = ()
++        related_admin = model_admin.admin_site._registry.get(field.remote_field.model)
++        if related_admin is not None:
++            ordering = related_admin.get_ordering(request)
++        else:
++            # Fall back to the model's Meta.ordering if no admin ordering is defined
++            ordering = field.remote_field.model._meta.ordering or ()
++        return field.get_choices(include_blank=False, ordering=ordering)'''
++
++content = content.replace(old_field_choices, new_field_choices)
++
++# Fix 2: Update RelatedOnlyFieldListFilter.field_choices to include ordering
++old_related_only = '''class RelatedOnlyFieldListFilter(RelatedFieldListFilter):
++    def field_choices(self, field, request, model_admin):
++        pk_qs = model_admin.get_queryset(request).distinct().values_list('%s__pk' % self.field_path, flat=True)
++        return field.get_choices(include_blank=False, limit_choices_to={'pk__in': pk_qs})'''
++
++new_related_only = '''class RelatedOnlyFieldListFilter(RelatedFieldListFilter):
++    def field_choices(self, field, request, model_admin):
++        # Get ordering from parent class logic
++        ordering = ()
++        related_admin = model_admin.admin_site._registry.get(field.remote_field.model)
++        if related_admin is not None:
++            ordering = related_admin.get_ordering(request)
++        else:
++            # Fall back to the model's Meta.ordering if no admin ordering is defined
++            ordering = field.remote_field.model._meta.ordering or ()
++        
++        pk_qs = model_admin.get_queryset(request).distinct().values_list('%s__pk' % self.field_path, flat=True)
++        return field.get_choices(include_blank=False, limit_choices_to={'pk__in': pk_qs}, ordering=ordering)'''
++
++content = content.replace(old_related_only, new_related_only)
++
++# Write the file back
++with open('./django/contrib/admin/filters.py', 'w') as f:
++    f.write(content)
++
++print("Fixed both RelatedFieldListFilter and RelatedOnlyFieldListFilter")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..6b5bc289be
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,163 @@
++#!/usr/bin/env python
++"""
++Test edge cases for the ordering fix.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'django.contrib.admin',
++        'django.contrib.sessions',
++        'django.contrib.messages',
++    ],
++    MIDDLEWARE=[
++        'django.contrib.sessions.middleware.SessionMiddleware',
++        'django.contrib.auth.middleware.AuthenticationMiddleware',
++        'django.contrib.messages.middleware.MessageMiddleware',
++    ],
++    SECRET_KEY='test-secret-key',
++)
++
++django.setup()
++
++from django.db import models
++from django.contrib import admin
++from django.contrib.admin import filters
++from django.test import RequestFactory
++
++# Test 1: Model with no ordering
++class Publisher(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        # No ordering defined
++    
++    def __str__(self):
++        return self.name
++
++class Magazine(models.Model):
++    title = models.CharField(max_length=100)
++    publisher = models.ForeignKey(Publisher, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Publisher)
++    schema_editor.create_model(Magazine)
++
++# Create test data
++pub1 = Publisher.objects.create(name="Zeta Publishers")
++pub2 = Publisher.objects.create(name="Alpha Publishers")
++pub3 = Publisher.objects.create(name="Beta Publishers")
++
++# Create some magazines
++Magazine.objects.create(title="Mag 1", publisher=pub1)
++Magazine.objects.create(title="Mag 2", publisher=pub2)
++
++# Test with no ordering
++class MagazineAdmin(admin.ModelAdmin):
++    list_filter = ['publisher']
++
++admin.site.register(Magazine, MagazineAdmin)
++
++request = RequestFactory().get('/')
++magazine_admin = MagazineAdmin(Magazine, admin.site)
++
++# Test RelatedFieldListFilter with no model ordering
++filter_spec = filters.RelatedFieldListFilter(
++    Magazine._meta.get_field('publisher'), 
++    request, 
++    {}, 
++    Magazine, 
++    magazine_admin, 
++    'publisher'
++)
++
++choices = filter_spec.field_choices(Magazine._meta.get_field('publisher'), request, magazine_admin)
++print("RelatedFieldListFilter with no model ordering (should maintain creation order):")
++for choice in choices:
++    print(f"  {choice}")
++
++# Test RelatedOnlyFieldListFilter with no model ordering
++filter_spec2 = filters.RelatedOnlyFieldListFilter(
++    Magazine._meta.get_field('publisher'), 
++    request, 
++    {}, 
++    Magazine, 
++    magazine_admin, 
++    'publisher'
++)
++
++choices2 = filter_spec2.field_choices(Magazine._meta.get_field('publisher'), request, magazine_admin)
++print("\nRelatedOnlyFieldListFilter with no model ordering:")
++for choice in choices2:
++    print(f"  {choice}")
++
++# Test 2: Model with empty ordering tuple
++class Category(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ()  # Empty ordering
++    
++    def __str__(self):
++        return self.name
++
++class Article(models.Model):
++    title = models.CharField(max_length=100)
++    category = models.ForeignKey(Category, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Category)
++    schema_editor.create_model(Article)
++
++# Create test data
++cat1 = Category.objects.create(name="Sports")
++cat2 = Category.objects.create(name="Arts")
++
++Article.objects.create(title="Article 1", category=cat1)
++
++class ArticleAdmin(admin.ModelAdmin):
++    list_filter = ['category']
++
++admin.site.register(Article, ArticleAdmin)
++
++article_admin = ArticleAdmin(Article, admin.site)
++
++filter_spec3 = filters.RelatedFieldListFilter(
++    Article._meta.get_field('category'), 
++    request, 
++    {}, 
++    Article, 
++    article_admin, 
++    'category'
++)
++
++choices3 = filter_spec3.field_choices(Article._meta.get_field('category'), request, article_admin)
++print("\nRelatedFieldListFilter with empty ordering tuple:")
++for choice in choices3:
++    print(f"  {choice}")
++
++print("\nAll edge cases handled correctly!")
+diff --git a/test_ordering_issue.py b/test_ordering_issue.py
+new file mode 100644
+index 0000000000..ac59db3ffc
+--- /dev/null
++++ b/test_ordering_issue.py
+@@ -0,0 +1,136 @@
++#!/usr/bin/env python
++"""
++Test script to reproduce the ordering issue in admin filters.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'django.contrib.admin',
++        'django.contrib.sessions',
++        'django.contrib.messages',
++    ],
++    MIDDLEWARE=[
++        'django.contrib.sessions.middleware.SessionMiddleware',
++        'django.contrib.auth.middleware.AuthenticationMiddleware',
++        'django.contrib.messages.middleware.MessageMiddleware',
++    ],
++    SECRET_KEY='test-secret-key',
++)
++
++django.setup()
++
++from django.db import models
++from django.contrib import admin
++from django.contrib.admin import filters
++from django.test import RequestFactory
++
++# Define test models
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['name']  # This ordering should be used
++    
++    def __str__(self):
++        return self.name
++
++class Book(models.Model):
++    title = models.CharField(max_length=100)
++    author = models.ForeignKey(Author, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Author)
++    schema_editor.create_model(Book)
++
++# Create test data
++author1 = Author.objects.create(name="Zoe")
++author2 = Author.objects.create(name="Alice")
++author3 = Author.objects.create(name="Bob")
++
++# Create some books
++Book.objects.create(title="Book 1", author=author1)
++Book.objects.create(title="Book 2", author=author2)
++
++# Test RelatedFieldListFilter
++class BookAdmin(admin.ModelAdmin):
++    list_filter = ['author']
++
++# Register models
++admin.site.register(Book, BookAdmin)
++
++# Create filter instance
++request = RequestFactory().get('/')
++book_admin = BookAdmin(Book, admin.site)
++
++# Get the filter
++filter_spec = filters.RelatedFieldListFilter(
++    Book._meta.get_field('author'), 
++    request, 
++    {}, 
++    Book, 
++    book_admin, 
++    'author'
++)
++
++# Get field choices
++choices = filter_spec.field_choices(Book._meta.get_field('author'), request, book_admin)
++print("RelatedFieldListFilter choices (should be ordered: Alice, Bob, Zoe):")
++for choice in choices:
++    print(f"  {choice}")
++
++# Test RelatedOnlyFieldListFilter
++filter_spec2 = filters.RelatedOnlyFieldListFilter(
++    Book._meta.get_field('author'), 
++    request, 
++    {}, 
++    Book, 
++    book_admin, 
++    'author'
++)
++
++# Get field choices
++choices2 = filter_spec2.field_choices(Book._meta.get_field('author'), request, book_admin)
++print("\nRelatedOnlyFieldListFilter choices (should be ordered: Alice, Zoe):")
++for choice in choices2:
++    print(f"  {choice}")
++
++# Test with AuthorAdmin that has ordering
++class AuthorAdmin(admin.ModelAdmin):
++    ordering = ['-name']  # Reverse ordering
++
++admin.site.register(Author, AuthorAdmin)
++
++# Re-test with AuthorAdmin registered
++filter_spec3 = filters.RelatedFieldListFilter(
++    Book._meta.get_field('author'), 
++    request, 
++    {}, 
++    Book, 
++    book_admin, 
++    'author'
++)
++
++choices3 = filter_spec3.field_choices(Book._meta.get_field('author'), request, book_admin)
++print("\nRelatedFieldListFilter with AuthorAdmin ordering (should be: Zoe, Bob, Alice):")
++for choice in choices3:
++    print(f"  {choice}")

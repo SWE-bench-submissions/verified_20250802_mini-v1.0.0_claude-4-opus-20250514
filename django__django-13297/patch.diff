@@ -1,0 +1,376 @@
+diff --git a/django/db/models/fields/__init__.py b/django/db/models/fields/__init__.py
+index 28374272f4..8975df8d48 100644
+--- a/django/db/models/fields/__init__.py
++++ b/django/db/models/fields/__init__.py
+@@ -804,8 +804,14 @@ class Field(RegisterLookupMixin):
+ 
+     def get_prep_value(self, value):
+         """Perform preliminary non-db specific value checks and conversions."""
++        from django.utils.functional import LazyObject, empty
+         if isinstance(value, Promise):
+             value = value._proxy____cast()
++        elif isinstance(value, LazyObject):
++            # Force evaluation of SimpleLazyObject and other LazyObject subclasses
++            if value._wrapped is empty:
++                value._setup()
++            value = value._wrapped
+         return value
+ 
+     def get_db_prep_value(self, value, connection, prepared=False):
+diff --git a/fix_lazy_object.py b/fix_lazy_object.py
+new file mode 100644
+index 0000000000..f610bdf21a
+--- /dev/null
++++ b/fix_lazy_object.py
+@@ -0,0 +1,33 @@
++import re
++
++# Read the file with proper encoding
++with open('django/db/models/fields/__init__.py', 'r', encoding='utf-8') as f:
++    content = f.read()
++
++# Find the get_prep_value method and modify it
++old_method = '''    def get_prep_value(self, value):
++        """Perform preliminary non-db specific value checks and conversions."""
++        if isinstance(value, Promise):
++            value = value._proxy____cast()
++        return value'''
++
++new_method = '''    def get_prep_value(self, value):
++        """Perform preliminary non-db specific value checks and conversions."""
++        from django.utils.functional import LazyObject
++        if isinstance(value, Promise):
++            value = value._proxy____cast()
++        elif isinstance(value, LazyObject):
++            # Force evaluation of SimpleLazyObject and other LazyObject subclasses
++            if value._wrapped is LazyObject.empty:
++                value._setup()
++            value = value._wrapped
++        return value'''
++
++# Replace the method
++content = content.replace(old_method, new_method)
++
++# Write back with proper encoding
++with open('django/db/models/fields/__init__.py', 'w', encoding='utf-8') as f:
++    f.write(content)
++
++print("Fixed get_prep_value method")
+diff --git a/fix_lazy_object2.py b/fix_lazy_object2.py
+new file mode 100644
+index 0000000000..86dc0fc6c8
+--- /dev/null
++++ b/fix_lazy_object2.py
+@@ -0,0 +1,47 @@
++# Read the file with proper encoding
++with open('django/db/models/fields/__init__.py', 'r', encoding='utf-8') as f:
++    lines = f.readlines()
++
++# Find the get_prep_value method and modify it
++in_method = False
++method_start = -1
++for i, line in enumerate(lines):
++    if 'def get_prep_value(self, value):' in line:
++        method_start = i
++        in_method = True
++    elif in_method and 'return value' in line:
++        # Insert the LazyObject handling before the return statement
++        indent = '        '
++        new_lines = [
++            f'{indent}from django.utils.functional import LazyObject\n',
++            f'{indent}if isinstance(value, Promise):\n',
++            f'{indent}    value = value._proxy____cast()\n',
++            f'{indent}elif isinstance(value, LazyObject):\n',
++            f'{indent}    # Force evaluation of SimpleLazyObject and other LazyObject subclasses\n',
++            f'{indent}    if value._wrapped is LazyObject.empty:\n',
++            f'{indent}        value._setup()\n',
++            f'{indent}    value = value._wrapped\n',
++            f'{indent}return value\n'
++        ]
++        
++        # Replace the lines from the if statement to the return
++        # Find where the if statement starts
++        if_start = -1
++        for j in range(method_start, i+1):
++            if 'if isinstance(value, Promise):' in lines[j]:
++                if_start = j
++                break
++        
++        if if_start != -1:
++            # Remove old lines and insert new ones
++            del lines[if_start:i+1]
++            for j, new_line in enumerate(new_lines):
++                lines.insert(if_start + j, new_line)
++        
++        break
++
++# Write back with proper encoding
++with open('django/db/models/fields/__init__.py', 'w', encoding='utf-8') as f:
++    f.writelines(lines)
++
++print("Fixed get_prep_value method")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..41ff818935
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,78 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    SECRET_KEY='test-secret-key',
++)
++
++django.setup()
++
++from django.db import models
++from django.views.generic import TemplateView
++from django.utils.functional import SimpleLazyObject
++
++# Create a simple model
++class Account(models.Model):
++    slug = models.SlugField(unique=True)
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Account)
++
++# Create a test account
++account = Account(slug='test-slug')
++account.save()
++
++# Simulate the TemplateView behavior
++class OfferView(TemplateView):
++    template_name = "offers/offer.html"
++    
++    def get_context_data(self, **kwargs):
++        offer_slug = kwargs.get("offer_slug", "")
++        print(f"Type of offer_slug: {type(offer_slug)}")
++        print(f"Is SimpleLazyObject: {isinstance(offer_slug, SimpleLazyObject)}")
++        
++        # This should fail with SimpleLazyObject
++        try:
++            offer = Account.objects.get(slug=offer_slug)
++            print("Success: Found account without conversion")
++        except Exception as e:
++            print(f"Error without conversion: {e}")
++            
++        # This should work with explicit string conversion
++        try:
++            offer = Account.objects.get(slug=str(offer_slug))
++            print("Success: Found account with str() conversion")
++        except Exception as e:
++            print(f"Error with conversion: {e}")
++            
++        return {"offer": offer, "offer_slug": offer_slug}
++
++# Test the issue
++view = OfferView()
++view.request = None  # Mock request
++
++# Simulate what happens in TemplateView.get()
++from django.views.generic.base import _wrap_url_kwargs_with_deprecation_warning
++url_kwargs = {'offer_slug': 'test-slug'}
++context_kwargs = _wrap_url_kwargs_with_deprecation_warning(url_kwargs)
++
++# Call get_context_data with wrapped kwargs
++view.get_context_data(**context_kwargs)
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..ddbd05907a
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,93 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    SECRET_KEY='test-secret-key',
++)
++
++django.setup()
++
++from django.db import models
++from django.views.generic import TemplateView
++from django.utils.functional import SimpleLazyObject
++
++# Create a simple model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    slug = models.SlugField(unique=True)
++    number = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Create test data
++TestModel.objects.create(name='Test 1', slug='test-1', number=1)
++TestModel.objects.create(name='Test 2', slug='test-2', number=2)
++
++# Test different field types with SimpleLazyObject
++print("Testing different field types with SimpleLazyObject:")
++
++# Test CharField/SlugField
++slug_lazy = SimpleLazyObject(lambda: 'test-1')
++try:
++    obj = TestModel.objects.get(slug=slug_lazy)
++    print(f"[PASS] SlugField lookup with SimpleLazyObject: {obj.name}")
++except Exception as e:
++    print(f"[FAIL] SlugField lookup failed: {e}")
++
++# Test IntegerField
++number_lazy = SimpleLazyObject(lambda: 2)
++try:
++    obj = TestModel.objects.get(number=number_lazy)
++    print(f"[PASS] IntegerField lookup with SimpleLazyObject: {obj.name}")
++except Exception as e:
++    print(f"[FAIL] IntegerField lookup failed: {e}")
++
++# Test filter() method
++try:
++    objs = TestModel.objects.filter(slug=slug_lazy)
++    print(f"[PASS] filter() with SimpleLazyObject: {objs.count()} objects found")
++except Exception as e:
++    print(f"[FAIL] filter() failed: {e}")
++
++# Test exclude() method
++try:
++    objs = TestModel.objects.exclude(slug=slug_lazy)
++    print(f"[PASS] exclude() with SimpleLazyObject: {objs.count()} objects found")
++except Exception as e:
++    print(f"[FAIL] exclude() failed: {e}")
++
++# Test __in lookup
++slugs_lazy = SimpleLazyObject(lambda: ['test-1', 'test-2'])
++try:
++    objs = TestModel.objects.filter(slug__in=slugs_lazy)
++    print(f"[PASS] __in lookup with SimpleLazyObject: {objs.count()} objects found")
++except Exception as e:
++    print(f"[FAIL] __in lookup failed: {e}")
++
++# Test that regular values still work
++try:
++    obj = TestModel.objects.get(slug='test-1')
++    print(f"[PASS] Regular string lookup still works: {obj.name}")
++except Exception as e:
++    print(f"[FAIL] Regular string lookup failed: {e}")
++
++print("\nAll tests completed!")
+diff --git a/test_pr_issue.py b/test_pr_issue.py
+new file mode 100644
+index 0000000000..61037eb0bf
+--- /dev/null
++++ b/test_pr_issue.py
+@@ -0,0 +1,76 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    SECRET_KEY='test-secret-key',
++    ROOT_URLCONF='test_urls',
++)
++
++django.setup()
++
++from django.db import models
++from django.views.generic import TemplateView
++from django.http import HttpResponse
++
++# Create the Account model from the PR
++class Account(models.Model):
++    slug = models.SlugField(unique=True)
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Account)
++
++# Create test account
++Account.objects.create(slug='test-offer', name='Test Offer')
++
++# Create the OfferView from the PR
++class OfferView(TemplateView):
++    template_name = "offers/offer.html"
++    
++    def get_context_data(self, **kwargs):
++        offer_slug = kwargs.get("offer_slug", "")
++        print(f"Type of offer_slug: {type(offer_slug)}")
++        
++        # This should now work without str() conversion
++        try:
++            offer = Account.objects.get(slug=offer_slug)
++            print(f"SUCCESS: Found offer '{offer.name}' without str() conversion!")
++            return {"offer": offer, "offer_slug": offer_slug}
++        except Exception as e:
++            print(f"FAILED: {e}")
++            raise
++
++# Simulate the URL pattern behavior
++from django.views.generic.base import _wrap_url_kwargs_with_deprecation_warning
++
++# Create view instance
++view = OfferView()
++view.request = type('Request', (), {'method': 'GET'})()
++
++# Simulate URL kwargs being wrapped (as happens in TemplateView.get())
++url_kwargs = {'offer_slug': 'test-offer'}
++wrapped_kwargs = _wrap_url_kwargs_with_deprecation_warning(url_kwargs)
++
++# Call get_context_data with wrapped kwargs (this is what fails in Django 3.1 without our fix)
++context = view.get_context_data(**wrapped_kwargs)
++
++print(f"\nContext successfully created: offer={context['offer'].name}")
++print("\nThe PR issue has been fixed! SimpleLazyObject values now work in database queries.")

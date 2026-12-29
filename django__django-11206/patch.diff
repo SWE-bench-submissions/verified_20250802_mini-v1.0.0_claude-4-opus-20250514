@@ -1,0 +1,222 @@
+diff --git a/django/utils/numberformat.py b/django/utils/numberformat.py
+index 88b35fc435..b52bf07dd6 100644
+--- a/django/utils/numberformat.py
++++ b/django/utils/numberformat.py
+@@ -30,7 +30,7 @@ def format(number, decimal_sep, decimal_pos=None, grouping=0, thousand_sep='',
+         # Format values with more than 200 digits (an arbitrary cutoff) using
+         # scientific notation to avoid high memory usage in {:f}'.format().
+         _, digits, exponent = number.as_tuple()
+-        if abs(exponent) + len(digits) > 200:
++        if abs(exponent) + len(digits) > 200 and (decimal_pos is None or exponent > 0):
+             number = '{:e}'.format(number)
+             coefficient, exponent = number.split('e')
+             # Format the coefficient.
+diff --git a/django/utils/numberformat.py.backup b/django/utils/numberformat.py.backup
+new file mode 100644
+index 0000000000..88b35fc435
+--- /dev/null
++++ b/django/utils/numberformat.py.backup
+@@ -0,0 +1,79 @@
++from decimal import Decimal
++
++from django.conf import settings
++from django.utils.safestring import mark_safe
++
++
++def format(number, decimal_sep, decimal_pos=None, grouping=0, thousand_sep='',
++           force_grouping=False, use_l10n=None):
++    """
++    Get a number (as a number or string), and return it as a string,
++    using formats defined as arguments:
++
++    * decimal_sep: Decimal separator symbol (for example ".")
++    * decimal_pos: Number of decimal positions
++    * grouping: Number of digits in every group limited by thousand separator.
++        For non-uniform digit grouping, it can be a sequence with the number
++        of digit group sizes following the format used by the Python locale
++        module in locale.localeconv() LC_NUMERIC grouping (e.g. (3, 2, 0)).
++    * thousand_sep: Thousand separator symbol (for example ",")
++    """
++    use_grouping = (use_l10n or (use_l10n is None and settings.USE_L10N)) and settings.USE_THOUSAND_SEPARATOR
++    use_grouping = use_grouping or force_grouping
++    use_grouping = use_grouping and grouping != 0
++    # Make the common case fast
++    if isinstance(number, int) and not use_grouping and not decimal_pos:
++        return mark_safe(number)
++    # sign
++    sign = ''
++    if isinstance(number, Decimal):
++        # Format values with more than 200 digits (an arbitrary cutoff) using
++        # scientific notation to avoid high memory usage in {:f}'.format().
++        _, digits, exponent = number.as_tuple()
++        if abs(exponent) + len(digits) > 200:
++            number = '{:e}'.format(number)
++            coefficient, exponent = number.split('e')
++            # Format the coefficient.
++            coefficient = format(
++                coefficient, decimal_sep, decimal_pos, grouping,
++                thousand_sep, force_grouping, use_l10n,
++            )
++            return '{}e{}'.format(coefficient, exponent)
++        else:
++            str_number = '{:f}'.format(number)
++    else:
++        str_number = str(number)
++    if str_number[0] == '-':
++        sign = '-'
++        str_number = str_number[1:]
++    # decimal part
++    if '.' in str_number:
++        int_part, dec_part = str_number.split('.')
++        if decimal_pos is not None:
++            dec_part = dec_part[:decimal_pos]
++    else:
++        int_part, dec_part = str_number, ''
++    if decimal_pos is not None:
++        dec_part = dec_part + ('0' * (decimal_pos - len(dec_part)))
++    dec_part = dec_part and decimal_sep + dec_part
++    # grouping
++    if use_grouping:
++        try:
++            # if grouping is a sequence
++            intervals = list(grouping)
++        except TypeError:
++            # grouping is a single value
++            intervals = [grouping, 0]
++        active_interval = intervals.pop(0)
++        int_part_gd = ''
++        cnt = 0
++        for digit in int_part[::-1]:
++            if cnt and cnt == active_interval:
++                if intervals:
++                    active_interval = intervals.pop(0) or active_interval
++                int_part_gd += thousand_sep[::-1]
++                cnt = 0
++            int_part_gd += digit
++            cnt += 1
++        int_part = int_part_gd[::-1]
++    return sign + int_part + dec_part
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..42baf0e70d
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,69 @@
++from decimal import Decimal
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    USE_L10N=False,
++    USE_THOUSAND_SEPARATOR=False,
++)
++
++from django.utils.numberformat import format as nformat
++
++print("=== Edge Case Tests ===")
++print()
++
++# Test without decimal_pos (should still use scientific notation for small numbers)
++print("Test 1: nformat(Decimal('1e-200'), '.') - no decimal_pos")
++result1 = nformat(Decimal('1e-200'), '.')
++print(f"Result: '{result1}'")
++print(f"Expected: Should use scientific notation")
++print()
++
++# Test with decimal_pos=0
++print("Test 2: nformat(Decimal('1e-200'), '.', decimal_pos=0)")
++result2 = nformat(Decimal('1e-200'), '.', decimal_pos=0)
++print(f"Result: '{result2}'")
++print(f"Expected: '0'")
++print()
++
++# Test with negative numbers
++print("Test 3: nformat(Decimal('-1e-200'), '.', decimal_pos=2)")
++result3 = nformat(Decimal('-1e-200'), '.', decimal_pos=2)
++print(f"Result: '{result3}'")
++print(f"Expected: '-0.00'")
++print()
++
++# Test with exactly 200 digits
++print("Test 4: nformat(Decimal('1e-199'), '.', decimal_pos=2)")
++result4 = nformat(Decimal('1e-199'), '.', decimal_pos=2)
++print(f"Result: '{result4}'")
++print(f"Expected: '0.00'")
++print()
++
++# Test with a number that has significant digits
++print("Test 5: nformat(Decimal('1.23456e-200'), '.', decimal_pos=5)")
++result5 = nformat(Decimal('1.23456e-200'), '.', decimal_pos=5)
++print(f"Result: '{result5}'")
++print(f"Expected: '0.00000'")
++print()
++
++# Test with large positive exponent (should still use scientific notation)
++print("Test 6: nformat(Decimal('1e300'), '.', decimal_pos=2)")
++result6 = nformat(Decimal('1e300'), '.', decimal_pos=2)
++print(f"Result: '{result6}'")
++print(f"Expected: Should use scientific notation")
++print()
++
++# Test with regular small decimal (not in exponential form)
++print("Test 7: nformat(Decimal('0.0001'), '.', decimal_pos=2)")
++result7 = nformat(Decimal('0.0001'), '.', decimal_pos=2)
++print(f"Result: '{result7}'")
++print(f"Expected: '0.00'")
++print()
++
++# Test with regular small decimal with more precision
++print("Test 8: nformat(Decimal('0.0001'), '.', decimal_pos=5)")
++result8 = nformat(Decimal('0.0001'), '.', decimal_pos=5)
++print(f"Result: '{result8}'")
++print(f"Expected: '0.00010'")
+diff --git a/test_numberformat.py b/test_numberformat.py
+new file mode 100644
+index 0000000000..165ec7088d
+--- /dev/null
++++ b/test_numberformat.py
+@@ -0,0 +1,43 @@
++from decimal import Decimal
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    USE_L10N=False,
++    USE_THOUSAND_SEPARATOR=False,
++)
++
++from django.utils.numberformat import format as nformat
++
++# Test cases from the PR description
++print("Test 1: nformat(Decimal('1e-199'), '.', decimal_pos=2)")
++result1 = nformat(Decimal('1e-199'), '.', decimal_pos=2)
++print(f"Result: '{result1}'")
++print(f"Expected: '0.00'")
++print()
++
++print("Test 2: nformat(Decimal('1e-200'), '.', decimal_pos=2)")
++result2 = nformat(Decimal('1e-200'), '.', decimal_pos=2)
++print(f"Result: '{result2}'")
++print(f"Expected: '0.00'")
++print()
++
++# Additional test cases
++print("Test 3: nformat(Decimal('1e-300'), '.', decimal_pos=5)")
++result3 = nformat(Decimal('1e-300'), '.', decimal_pos=5)
++print(f"Result: '{result3}'")
++print(f"Expected: '0.00000'")
++print()
++
++print("Test 4: nformat(Decimal('5e-201'), '.', decimal_pos=3)")
++result4 = nformat(Decimal('5e-201'), '.', decimal_pos=3)
++print(f"Result: '{result4}'")
++print(f"Expected: '0.000'")
++print()
++
++# Test with positive exponent (should still use scientific notation)
++print("Test 5: nformat(Decimal('1e200'), '.', decimal_pos=2)")
++result5 = nformat(Decimal('1e200'), '.', decimal_pos=2)
++print(f"Result: '{result5}'")
++print(f"Expected: Should use scientific notation")

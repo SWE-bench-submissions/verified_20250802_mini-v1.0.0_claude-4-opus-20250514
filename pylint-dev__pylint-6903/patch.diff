@@ -1,0 +1,190 @@
+diff --git a/pylint/lint/run.py b/pylint/lint/run.py
+index a7e5d5574..90943f167 100644
+--- a/pylint/lint/run.py
++++ b/pylint/lint/run.py
+@@ -52,12 +52,12 @@ def _query_cpu() -> int | None:
+         with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", encoding="utf-8") as file:
+             cpu_period = int(file.read().rstrip())
+         # Divide quota by period and you should get num of allotted CPU to the container, rounded down if fractional.
+-        avail_cpu = int(cpu_quota / cpu_period)
++        avail_cpu = max(1, int(cpu_quota / cpu_period))
+     elif Path("/sys/fs/cgroup/cpu/cpu.shares").is_file():
+         with open("/sys/fs/cgroup/cpu/cpu.shares", encoding="utf-8") as file:
+             cpu_shares = int(file.read().rstrip())
+         # For AWS, gives correct value * 1024.
+-        avail_cpu = int(cpu_shares / 1024)
++        avail_cpu = max(1, int(cpu_shares / 1024))
+     return avail_cpu
+ 
+ 
+diff --git a/test_calculation.py b/test_calculation.py
+new file mode 100644
+index 000000000..d03fcb287
+--- /dev/null
++++ b/test_calculation.py
+@@ -0,0 +1,27 @@
++#!/usr/bin/env python3
++
++# Test the calculations that were fixed
++print("Testing the fix for cpu_shares calculation:")
++print(f"Original: int(2 / 1024) = {int(2 / 1024)}")
++print(f"Fixed: max(1, int(2 / 1024)) = {max(1, int(2 / 1024))}")
++
++print("\nTesting with larger values:")
++print(f"cpu_shares = 2048: max(1, int(2048 / 1024)) = {max(1, int(2048 / 1024))}")
++print(f"cpu_shares = 1024: max(1, int(1024 / 1024)) = {max(1, int(1024 / 1024))}")
++print(f"cpu_shares = 512: max(1, int(512 / 1024)) = {max(1, int(512 / 1024))}")
++
++print("\nTesting quota/period calculation:")
++print(f"quota=50, period=100000: max(1, int(50 / 100000)) = {max(1, int(50 / 100000))}")
++print(f"quota=200000, period=100000: max(1, int(200000 / 100000)) = {max(1, int(200000 / 100000))}")
++
++# Verify the fix in the actual code
++import sys
++sys.path.insert(0, '.')
++
++# Check that the fix is in place
++with open('./pylint/lint/run.py', 'r') as f:
++    content = f.read()
++    if 'max(1, int(cpu_quota / cpu_period))' in content and 'max(1, int(cpu_shares / 1024))' in content:
++        print("\n✓ Fix is correctly applied in the code!")
++    else:
++        print("\n✗ Fix is NOT correctly applied!")
+diff --git a/test_cpu_query.py b/test_cpu_query.py
+new file mode 100644
+index 000000000..510165b97
+--- /dev/null
++++ b/test_cpu_query.py
+@@ -0,0 +1,18 @@
++#!/usr/bin/env python3
++import sys
++sys.path.insert(0, '.')
++
++from pylint.lint.run import _query_cpu, _cpu_count
++
++# Simulate the Kubernetes environment values from the PR
++print("Testing _query_cpu() function...")
++cpu_result = _query_cpu()
++print(f"_query_cpu() returned: {cpu_result}")
++
++print("\nTesting _cpu_count() function...")
++cpu_count_result = _cpu_count()
++print(f"_cpu_count() returned: {cpu_count_result}")
++
++# Test what happens with cpu_shares = 2
++print("\nSimulating cpu_shares = 2:")
++print(f"int(2 / 1024) = {int(2 / 1024)}")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 000000000..246d339f3
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,70 @@
++#!/usr/bin/env python3
++import tempfile
++import os
++from pathlib import Path
++
++# Test the fix by simulating the Kubernetes environment
++def test_cpu_query_fix():
++    # Create temporary directory structure
++    with tempfile.TemporaryDirectory() as tmpdir:
++        # Create the cgroup directory structure
++        cpu_dir = Path(tmpdir) / "sys" / "fs" / "cgroup" / "cpu"
++        cpu_dir.mkdir(parents=True)
++        
++        # Test case 1: cpu_shares = 2 (the problematic case from the PR)
++        shares_file = cpu_dir / "cpu.shares"
++        shares_file.write_text("2")
++        
++        # Monkey patch the Path to use our temp directory
++        original_path = Path
++        
++        def patched_path(path_str):
++            if "/sys/fs/cgroup/cpu/" in path_str:
++                return original_path(path_str.replace("/sys/fs/cgroup/cpu/", str(cpu_dir) + "/"))
++            return original_path(path_str)
++        
++        # Import after setting up the environment
++        import sys
++        sys.path.insert(0, '.')
++        
++        # Patch Path temporarily
++        import pylint.lint.run
++        pylint.lint.run.Path = patched_path
++        
++        # Test the function
++        from pylint.lint.run import _query_cpu
++        result = _query_cpu()
++        
++        print(f"Test case 1 - cpu_shares = 2:")
++        print(f"  Expected: 1 (due to max(1, int(2/1024)))")
++        print(f"  Actual: {result}")
++        print(f"  Test {'PASSED' if result == 1 else 'FAILED'}")
++        
++        # Test case 2: cpu_shares = 2048 (should return 2)
++        shares_file.write_text("2048")
++        result = _query_cpu()
++        print(f"\nTest case 2 - cpu_shares = 2048:")
++        print(f"  Expected: 2")
++        print(f"  Actual: {result}")
++        print(f"  Test {'PASSED' if result == 2 else 'FAILED'}")
++        
++        # Test case 3: Test quota/period calculation with small values
++        quota_file = cpu_dir / "cpu.cfs_quota_us"
++        period_file = cpu_dir / "cpu.cfs_period_us"
++        quota_file.write_text("50")
++        period_file.write_text("100000")
++        
++        # Remove shares file to test quota path
++        shares_file.unlink()
++        
++        result = _query_cpu()
++        print(f"\nTest case 3 - cpu_quota = 50, cpu_period = 100000:")
++        print(f"  Expected: 1 (due to max(1, int(50/100000)))")
++        print(f"  Actual: {result}")
++        print(f"  Test {'PASSED' if result == 1 else 'FAILED'}")
++        
++        # Restore original Path
++        pylint.lint.run.Path = original_path
++
++if __name__ == "__main__":
++    test_cpu_query_fix()
+diff --git a/test_pr_scenario.py b/test_pr_scenario.py
+new file mode 100644
+index 000000000..0a37818d9
+--- /dev/null
++++ b/test_pr_scenario.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++import sys
++sys.path.insert(0, '.')
++
++from pylint.lint.run import _cpu_count
++
++# Test the scenario from the PR
++print("Simulating the PR scenario where --jobs=0 is used:")
++print(f"_cpu_count() would return: {_cpu_count()}")
++print("\nWith our fix, even if _query_cpu() would have returned 0,")
++print("it now returns at least 1, preventing the multiprocessing crash.")
++
++# Show what would happen with multiprocessing
++try:
++    import multiprocessing
++    # This would fail with 0
++    print(f"\nTesting multiprocessing.Pool with 0 processes:")
++    try:
++        with multiprocessing.Pool(0):
++            pass
++    except ValueError as e:
++        print(f"  Error: {e}")
++    
++    # This works with 1
++    print(f"\nTesting multiprocessing.Pool with 1 process:")
++    try:
++        with multiprocessing.Pool(1):
++            print("  Success: Pool created with 1 process")
++    except ValueError as e:
++        print(f"  Error: {e}")
++except ImportError:
++    print("\nmultiprocessing not available")

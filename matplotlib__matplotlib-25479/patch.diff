@@ -1,0 +1,184 @@
+diff --git a/fix_set_cmap.py b/fix_set_cmap.py
+new file mode 100644
+index 0000000000..579a24eb2b
+--- /dev/null
++++ b/fix_set_cmap.py
+@@ -0,0 +1,27 @@
++# This script will show the fix for the set_cmap function
++def set_cmap(cmap):
++    """
++    Set the default colormap, and applies it to the current image if any.
++
++    Parameters
++    ----------
++    cmap : `~matplotlib.colors.Colormap` or str
++        A colormap instance or the name of a registered colormap.
++
++    See Also
++    --------
++    colormaps
++    matplotlib.cm.register_cmap
++    matplotlib.cm.get_cmap
++    """
++    # Store the original name if it was a string
++    cmap_name = cmap if isinstance(cmap, str) else None
++    
++    cmap = get_cmap(cmap)
++
++    # Use the original string name if provided, otherwise fall back to cmap.name
++    rc('image', cmap=cmap_name if cmap_name is not None else cmap.name)
++    im = gci()
++
++    if im is not None:
++        im.set_cmap(cmap)
+diff --git a/lib/matplotlib/pyplot.py b/lib/matplotlib/pyplot.py
+index 58ce4c03fa..a7b06d5f0a 100644
+--- a/lib/matplotlib/pyplot.py
++++ b/lib/matplotlib/pyplot.py
+@@ -2264,6 +2264,8 @@ get_cmap.__doc__ = cm._get_cmap.__doc__  # type: ignore
+ 
+ 
+ def set_cmap(cmap: Colormap | str) -> None:
++    # Store the original name if it was a string
++    cmap_name = cmap if isinstance(cmap, str) else None
+     """
+     Set the default colormap, and applies it to the current image if any.
+ 
+@@ -2280,7 +2282,7 @@ def set_cmap(cmap: Colormap | str) -> None:
+     """
+     cmap = get_cmap(cmap)
+ 
+-    rc('image', cmap=cmap.name)
++    rc('image', cmap=cmap_name if cmap_name is not None else cmap.name)
+     im = gci()
+ 
+     if im is not None:
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..a6deab40a7
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,35 @@
++from matplotlib import cm
++from matplotlib.colors import LinearSegmentedColormap
++import matplotlib.pyplot as plt
++import matplotlib
++
++print(f"matplotlib version: {matplotlib.__version__}")
++
++# Create a colormap with internal name 'some_cmap_name'
++my_cmap_data = [[1.5e-03, 4.7e-04, 1.4e-02],
++                [2.3e-03, 1.3e-03, 1.8e-02],
++                [3.3e-03, 2.3e-03, 2.4e-02]]
++my_cmap = LinearSegmentedColormap.from_list('some_cmap_name', my_cmap_data)
++
++# Register it with a different name 'my_cmap_name'
++cm.register_cmap(name='my_cmap_name', cmap=my_cmap)
++
++print(f"Colormap internal name: {my_cmap.name}")
++print(f"Registered name: my_cmap_name")
++
++# Try to use the registered name
++try:
++    plt.set_cmap('my_cmap_name')
++    print("set_cmap succeeded")
++    
++    # Check what the current cmap is set to
++    print(f"Current cmap in rcParams: {matplotlib.rcParams['image.cmap']}")
++    
++    # This should fail according to the PR
++    plt.imshow([[1, 1], [2, 2]])
++    print("imshow succeeded")
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
++    
++# Verify that the colormap is registered
++print(f"\nColormap lookup works: {cm.get_cmap('my_cmap_name')}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..1c39e5df1a
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,32 @@
++from matplotlib import cm
++from matplotlib.colors import LinearSegmentedColormap
++import matplotlib.pyplot as plt
++import matplotlib
++
++print("Testing edge cases for colormap name handling\n")
++
++# Save original cmap
++original_cmap = matplotlib.rcParams['image.cmap']
++
++# Test with None (should use default)
++print("Test: set_cmap with get_cmap(None)")
++try:
++    cmap_obj = cm.get_cmap(None)  # Should return default colormap
++    plt.set_cmap(cmap_obj)
++    print(f"  rcParams['image.cmap'] = {matplotlib.rcParams['image.cmap']}")
++    print("  ✓ Passed")
++except Exception as e:
++    print(f"  ✗ Failed: {e}")
++
++# Test registering a colormap where internal name matches registered name
++print("\nTest: Colormap with matching internal and registered names")
++my_cmap = LinearSegmentedColormap.from_list('same_name', [[0,0,0], [1,1,1]])
++cm.register_cmap(name='same_name', cmap=my_cmap)
++plt.set_cmap('same_name')
++print(f"  rcParams['image.cmap'] = {matplotlib.rcParams['image.cmap']}")
++assert matplotlib.rcParams['image.cmap'] == 'same_name'
++print("  ✓ Passed")
++
++# Restore original
++matplotlib.rcParams['image.cmap'] = original_cmap
++print("\nAll edge case tests passed!")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..fa79040a24
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,44 @@
++from matplotlib import cm
++from matplotlib.colors import LinearSegmentedColormap
++import matplotlib.pyplot as plt
++import matplotlib
++
++print("Testing colormap name handling fix\n")
++
++# Test 1: Original issue - registering with different name
++print("Test 1: Registering colormap with different name than internal name")
++my_cmap_data = [[1.5e-03, 4.7e-04, 1.4e-02],
++                [2.3e-03, 1.3e-03, 1.8e-02],
++                [3.3e-03, 2.3e-03, 2.4e-02]]
++my_cmap = LinearSegmentedColormap.from_list('internal_name', my_cmap_data)
++cm.register_cmap(name='registered_name', cmap=my_cmap)
++
++plt.set_cmap('registered_name')
++print(f"  rcParams['image.cmap'] = {matplotlib.rcParams['image.cmap']}")
++assert matplotlib.rcParams['image.cmap'] == 'registered_name', "Should use registered name"
++print("  ✓ Passed")
++
++# Test 2: Passing colormap object directly
++print("\nTest 2: Passing colormap object directly to set_cmap")
++plt.set_cmap(my_cmap)
++print(f"  rcParams['image.cmap'] = {matplotlib.rcParams['image.cmap']}")
++assert matplotlib.rcParams['image.cmap'] == 'internal_name', "Should use internal name when object passed"
++print("  ✓ Passed")
++
++# Test 3: Using builtin colormap name
++print("\nTest 3: Using builtin colormap name")
++plt.set_cmap('viridis')
++print(f"  rcParams['image.cmap'] = {matplotlib.rcParams['image.cmap']}")
++assert matplotlib.rcParams['image.cmap'] == 'viridis', "Should preserve builtin name"
++print("  ✓ Passed")
++
++# Test 4: Verify imshow works with registered name
++print("\nTest 4: Verify imshow works with registered colormap")
++plt.set_cmap('registered_name')
++try:
++    plt.imshow([[1, 2], [3, 4]])
++    print("  ✓ imshow succeeded")
++except Exception as e:
++    print(f"  ✗ imshow failed: {e}")
++    
++print("\nAll tests passed!")

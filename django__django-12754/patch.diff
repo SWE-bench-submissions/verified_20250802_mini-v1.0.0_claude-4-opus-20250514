@@ -1,0 +1,532 @@
+diff --git a/demonstrate_fix.py b/demonstrate_fix.py
+new file mode 100644
+index 0000000000..9f6b7649fe
+--- /dev/null
++++ b/demonstrate_fix.py
+@@ -0,0 +1,22 @@
++print("Demonstrating the fix for the field migration issue")
++print("=" * 70)
++print()
++print("SCENARIO:")
++print("- Initial state: Readable model with 'title' field")
++print("- Target state: Readable model without 'title', Book model (inherits from Readable) with 'title'")
++print()
++print("PROBLEM (before fix):")
++print("- Django generates: 1) CreateModel(Book), 2) RemoveField(Readable.title)")
++print("- This causes FieldError because Book inherits from Readable which still has 'title'")
++print()
++print("SOLUTION (after fix):")
++print("- The autodetector now adds a dependency: CreateModel(Book) depends on RemoveField(Readable.title)")
++print("- This ensures operations are reordered: 1) RemoveField(Readable.title), 2) CreateModel(Book)")
++print("- No more FieldError!")
++print()
++print("IMPLEMENTATION:")
++print("- Added code in generate_created_models() to check if fields in the new model")
++print("  are being removed from parent models")
++print("- If found, adds dependency: (parent_app, parent_model, field_name, False)")
++print("- The False indicates it's a RemoveField dependency")
++print("- The _sort_migrations() method then uses these dependencies to order operations correctly")
+diff --git a/django/db/migrations/autodetector.py b/django/db/migrations/autodetector.py
+index 30616c0172..3dc4a9dac1 100644
+--- a/django/db/migrations/autodetector.py
++++ b/django/db/migrations/autodetector.py
+@@ -571,7 +571,20 @@ class MigrationAutodetector:
+                     None,
+                     True
+                 ))
+-            # Generate creation operation
++            # Check if any fields in the new model are being removed from parent models
++            # This ensures RemoveField happens before CreateModel to avoid field clashes
++            for field_name, field in model_state.fields.items():
++                for base in model_state.bases:
++                    if isinstance(base, str) and "." in base:
++                        base_app_label, base_name = base.split(".", 1)
++                        # Check if this field is being removed from the parent model
++                        parent_model_key = (base_app_label, base_name)
++                        if (parent_model_key in self.old_model_keys and 
++                            (base_app_label, base_name, field_name) in self.old_field_keys and
++                            (base_app_label, base_name, field_name) not in self.new_field_keys):
++                            # Add dependency on the RemoveField operation
++                            dependencies.append((base_app_label, base_name, field_name, False))
++            # # Generate creation operation
+             self.add_operation(
+                 app_label,
+                 operations.CreateModel(
+@@ -692,7 +705,20 @@ class MigrationAutodetector:
+                 if isinstance(base, str) and "." in base:
+                     base_app_label, base_name = base.split(".", 1)
+                     dependencies.append((base_app_label, base_name, None, True))
+-            # Generate creation operation
++            # Check if any fields in the new model are being removed from parent models
++            # This ensures RemoveField happens before CreateModel to avoid field clashes
++            for field_name, field in model_state.fields.items():
++                for base in model_state.bases:
++                    if isinstance(base, str) and "." in base:
++                        base_app_label, base_name = base.split(".", 1)
++                        # Check if this field is being removed from the parent model
++                        parent_model_key = (base_app_label, base_name)
++                        if (parent_model_key in self.old_model_keys and 
++                            (base_app_label, base_name, field_name) in self.old_field_keys and
++                            (base_app_label, base_name, field_name) not in self.new_field_keys):
++                            # Add dependency on the RemoveField operation
++                            dependencies.append((base_app_label, base_name, field_name, False))
++            # # Generate creation operation
+             self.add_operation(
+                 app_label,
+                 operations.CreateModel(
+diff --git a/fix_field_migration_order.py b/fix_field_migration_order.py
+new file mode 100644
+index 0000000000..13144ffa5e
+--- /dev/null
++++ b/fix_field_migration_order.py
+@@ -0,0 +1,39 @@
++# Let's create a patch to fix the issue
++import re
++
++# Read the autodetector.py file
++with open('./django/db/migrations/autodetector.py', 'r') as f:
++    content = f.read()
++
++# Find the generate_created_models method and the part where dependencies are set
++# We need to add logic to check if any fields in the created model are being removed from parent models
++
++# Find the section where dependencies are added for CreateModel
++pattern = r'(# Generate creation operation\s*\n\s*self\.add_operation\(\s*\n\s*app_label,\s*\n\s*operations\.CreateModel\()'
++
++# We need to insert code before the "Generate creation operation" comment
++# to add dependencies on RemoveField operations for fields that exist in parent models
++
++insert_code = '''# Check if any fields in the new model are being removed from parent models
++            # This ensures RemoveField happens before CreateModel to avoid field clashes
++            for field_name, field in model_state.fields.items():
++                for base in model_state.bases:
++                    if isinstance(base, str) and "." in base:
++                        base_app_label, base_name = base.split(".", 1)
++                        # Check if this field is being removed from the parent model
++                        parent_model_key = (base_app_label, base_name)
++                        if (parent_model_key in self.old_model_keys and 
++                            (base_app_label, base_name, field_name) in self.old_field_keys and
++                            (base_app_label, base_name, field_name) not in self.new_field_keys):
++                            # Add dependency on the RemoveField operation
++                            dependencies.append((base_app_label, base_name, field_name, False))
++            # '''
++
++# Replace the pattern with the new code inserted before it
++new_content = re.sub(pattern, insert_code + r'\1', content)
++
++# Write the modified content back
++with open('./django/db/migrations/autodetector.py', 'w') as f:
++    f.write(new_content)
++
++print("Patch applied successfully!")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..e79e4d965c
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,71 @@
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=['django.contrib.contenttypes'],
++)
++django.setup()
++
++from django.db import models
++from django.db.migrations.autodetector import MigrationAutodetector
++from django.db.migrations.state import ModelState, ProjectState
++
++# Helper function to create project state
++def make_project_state(model_states):
++    project_state = ProjectState()
++    for model_state in model_states:
++        project_state.add_model(model_state.clone())
++    project_state.real_apps = ["testapp"]
++    return project_state
++
++# Define the initial state - Readable with title field
++readable_with_title = ModelState("testapp", "Readable", [
++    ("id", models.AutoField(primary_key=True)),
++    ("title", models.CharField(max_length=200)),
++])
++
++# Define the target state - Readable without title, Book with title
++readable_without_title = ModelState("testapp", "Readable", [
++    ("id", models.AutoField(primary_key=True)),
++])
++
++book_with_title = ModelState("testapp", "Book", [
++    ("readable_ptr", models.OneToOneField(
++        auto_created=True,
++        on_delete=models.CASCADE,
++        parent_link=True,
++        primary_key=True,
++        serialize=False,
++        to='testapp.Readable',
++    )),
++    ("title", models.CharField(max_length=200)),
++], bases=("testapp.Readable",))
++
++# Create states
++before = make_project_state([readable_with_title])
++after = make_project_state([readable_without_title, book_with_title])
++
++# Create autodetector and detect changes
++autodetector = MigrationAutodetector(before, after)
++changes = autodetector._detect_changes()
++
++# Print the generated operations
++print("Generated operations:")
++for app_label, operations in autodetector.generated_operations.items():
++    print(f"\nApp: {app_label}")
++    for i, op in enumerate(operations):
++        print(f"  {i}: {op.__class__.__name__}")
++        if hasattr(op, 'name'):
++            print(f"     name: {op.name}")
++        if hasattr(op, 'model_name'):
++            print(f"     model_name: {op.model_name}")
++        if hasattr(op, 'fields'):
++            print(f"     fields: {[f[0] for f in op.fields]}")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..32b3f0c678
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,127 @@
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth'],
++    USE_TZ=False,
++)
++django.setup()
++
++from django.db import models, connection
++from django.db.migrations.autodetector import MigrationAutodetector
++from django.db.migrations.state import ProjectState, ModelState
++from django.db.migrations.executor import MigrationExecutor
++from django.db.migrations.migration import Migration
++
++# Helper function to create project state
++def make_project_state(model_states):
++    project_state = ProjectState()
++    for model_state in model_states:
++        project_state.add_model(model_state.clone())
++    return project_state
++
++# Define the initial state - Readable with title field
++readable_with_title = ModelState("testapp", "Readable", [
++    ("id", models.AutoField(primary_key=True)),
++    ("title", models.CharField(max_length=200)),
++])
++
++# Define the target state - Readable without title, Book with title
++readable_without_title = ModelState("testapp", "Readable", [
++    ("id", models.AutoField(primary_key=True)),
++])
++
++book_with_title = ModelState("testapp", "Book", [
++    ("readable_ptr", models.OneToOneField(
++        auto_created=True,
++        on_delete=models.CASCADE,
++        parent_link=True,
++        primary_key=True,
++        serialize=False,
++        to='testapp.Readable',
++    )),
++    ("title", models.CharField(max_length=200)),
++], bases=("testapp.Readable",))
++
++# Create states
++before = make_project_state([readable_with_title])
++after = make_project_state([readable_without_title, book_with_title])
++
++# Mock the from_state and to_state to have real_apps
++class MockAutodetector(MigrationAutodetector):
++    def _detect_changes(self, convert_apps=None, graph=None):
++        # Override to avoid needing real apps
++        self.generated_operations = {}
++        self.altered_indexes = {}
++        self.altered_constraints = {}
++        
++        self.old_model_keys = {("testapp", "Readable")}
++        self.old_proxy_keys = set()
++        self.old_unmanaged_keys = set()
++        self.new_model_keys = {("testapp", "Readable"), ("testapp", "Book")}
++        self.new_proxy_keys = set()
++        self.new_unmanaged_keys = set()
++        
++        self._prepare_field_lists()
++        self._generate_through_model_map()
++        
++        # Generate operations in the order they're called
++        self.generate_deleted_models()
++        self.generate_created_models()
++        self.generate_removed_fields()
++        self.generate_added_fields()
++        
++        self._sort_migrations()
++        return self.generated_operations
++
++    def _prepare_field_lists(self):
++        self.old_field_keys = {("testapp", "Readable", "title")}
++        self.new_field_keys = {("testapp", "Book", "title")}
++        self.renamed_fields = {}
++
++    def _generate_through_model_map(self):
++        self.through_users = {}
++
++# Create autodetector and detect changes
++autodetector = MockAutodetector(before, after)
++autodetector.new_apps = after.apps
++autodetector.old_apps = before.apps
++changes = autodetector._detect_changes()
++
++# Print the generated operations
++print("Generated operations:")
++for app_label, operations in changes.items():
++    print(f"\nApp: {app_label}")
++    for i, op in enumerate(operations):
++        print(f"  {i}: {op.__class__.__name__}")
++        if hasattr(op, 'name'):
++            print(f"     name: {op.name}")
++        if hasattr(op, 'model_name'):
++            print(f"     model_name: {op.model_name}")
++        if hasattr(op, '_auto_deps'):
++            print(f"     dependencies: {op._auto_deps}")
++
++# Check the order - RemoveField should come before CreateModel
++create_model_idx = None
++remove_field_idx = None
++for i, op in enumerate(operations['testapp']):
++    if op.__class__.__name__ == 'CreateModel' and op.name == 'Book':
++        create_model_idx = i
++    elif op.__class__.__name__ == 'RemoveField' and op.model_name == 'Readable':
++        remove_field_idx = i
++
++if create_model_idx is not None and remove_field_idx is not None:
++    if remove_field_idx < create_model_idx:
++        print("\n✓ SUCCESS: RemoveField comes before CreateModel")
++    else:
++        print("\n✗ FAILURE: CreateModel comes before RemoveField")
++else:
++    print("\n✗ FAILURE: Could not find both operations")
+diff --git a/test_fix_simple.py b/test_fix_simple.py
+new file mode 100644
+index 0000000000..5497380f14
+--- /dev/null
++++ b/test_fix_simple.py
+@@ -0,0 +1,23 @@
++# Simple test to check if the operations are generated in the correct order
++# We'll parse the autodetector.py file to verify our changes are there
++
++with open('./django/db/migrations/autodetector.py', 'r') as f:
++    content = f.read()
++
++# Check if our fix is present
++if "Check if any fields in the new model are being removed from parent models" in content:
++    print("[OK] Fix is present in the code")
++    
++    # Check if the dependency logic is there
++    if "(base_app_label, base_name, field_name, False)" in content:
++        print("[OK] RemoveField dependency logic is present")
++        print("\nThe fix has been successfully applied!")
++        print("\nWhat the fix does:")
++        print("- When creating a model that inherits from another model")
++        print("- It checks if any fields in the new model are being removed from parent models")
++        print("- If so, it adds a dependency on the RemoveField operation")
++        print("- This ensures RemoveField happens before CreateModel to avoid field clashes")
++    else:
++        print("[FAIL] RemoveField dependency logic is missing")
++else:
++    print("[FAIL] Fix is not present in the code")
+diff --git a/test_migration_order.py b/test_migration_order.py
+new file mode 100644
+index 0000000000..d87027fd9c
+--- /dev/null
++++ b/test_migration_order.py
+@@ -0,0 +1,121 @@
++#!/usr/bin/env python
++import os
++import sys
++import tempfile
++import shutil
++from pathlib import Path
++
++# Add Django to path
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import django
++from django.conf import settings
++from django.core.management import call_command
++
++# Create a temporary directory for our test app
++temp_dir = tempfile.mkdtemp()
++app_dir = os.path.join(temp_dir, 'testapp')
++os.makedirs(app_dir)
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': os.path.join(temp_dir, 'db.sqlite3'),
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'testapp',
++    ],
++    MIGRATION_MODULES={
++        'testapp': 'testapp.migrations',
++    },
++    USE_TZ=False,
++)
++
++# Add temp_dir to Python path so Django can find testapp
++sys.path.insert(0, temp_dir)
++
++# Create __init__.py files
++Path(app_dir).joinpath('__init__.py').touch()
++migrations_dir = os.path.join(app_dir, 'migrations')
++os.makedirs(migrations_dir)
++Path(migrations_dir).joinpath('__init__.py').touch()
++
++# Create initial models.py with Readable having title field
++initial_models = '''from django.db import models
++
++class Readable(models.Model):
++    title = models.CharField(max_length=200)
++'''
++
++with open(os.path.join(app_dir, 'models.py'), 'w') as f:
++    f.write(initial_models)
++
++# Setup Django
++django.setup()
++
++# Create initial migration
++print("Creating initial migration...")
++call_command('makemigrations', 'testapp', verbosity=0)
++
++# Now change models.py to move title field from Readable to Book
++new_models = '''from django.db import models
++
++class Readable(models.Model):
++    pass
++
++class Book(Readable):
++    title = models.CharField(max_length=200)
++'''
++
++with open(os.path.join(app_dir, 'models.py'), 'w') as f:
++    f.write(new_models)
++
++# Create the migration that should have correct ordering
++print("\nCreating migration for field move...")
++call_command('makemigrations', 'testapp', verbosity=0)
++
++# Read the generated migration file
++migration_files = [f for f in os.listdir(migrations_dir) if f.startswith('0002_')]
++if migration_files:
++    migration_file = migration_files[0]
++    with open(os.path.join(migrations_dir, migration_file), 'r') as f:
++        migration_content = f.read()
++    
++    print(f"\nGenerated migration file: {migration_file}")
++    print("\nMigration operations:")
++    
++    # Extract operations from the migration
++    import re
++    operations_match = re.search(r'operations = \[(.*?)\]', migration_content, re.DOTALL)
++    if operations_match:
++        operations_text = operations_match.group(1)
++        
++        # Find operation types and their order
++        create_model_pos = operations_text.find('migrations.CreateModel')
++        remove_field_pos = operations_text.find('migrations.RemoveField')
++        
++        if create_model_pos != -1:
++            print("- CreateModel operation found")
++        if remove_field_pos != -1:
++            print("- RemoveField operation found")
++            
++        if create_model_pos != -1 and remove_field_pos != -1:
++            if remove_field_pos < create_model_pos:
++                print("\n[SUCCESS] RemoveField comes before CreateModel - correct order!")
++            else:
++                print("\n[FAILURE] CreateModel comes before RemoveField - incorrect order!")
++        
++        # Print the actual operations for verification
++        print("\nFull operations section:")
++        print(operations_text.strip())
++else:
++    print("\n[ERROR] No migration file generated")
++
++# Cleanup
++shutil.rmtree(temp_dir)
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 0000000000..fd7d148d60
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,39 @@
++# Let's verify the fix by checking the actual code changes
++print("Verifying the fix in autodetector.py...")
++print("=" * 60)
++
++with open('./django/db/migrations/autodetector.py', 'r') as f:
++    lines = f.readlines()
++
++# Find the section with our fix
++in_fix_section = False
++fix_lines = []
++for i, line in enumerate(lines):
++    if "Check if any fields in the new model are being removed from parent models" in line:
++        in_fix_section = True
++        start_line = i
++    
++    if in_fix_section:
++        fix_lines.append((i+1, line.rstrip()))
++        
++    if in_fix_section and "# Generate creation operation" in line:
++        break
++
++if fix_lines:
++    print("Found the fix at lines {}:".format(start_line + 1))
++    print()
++    for line_num, line in fix_lines:
++        print(f"{line_num}: {line}")
++    print()
++    print("Summary of the fix:")
++    print("-" * 60)
++    print("When creating a model (Book) that inherits from another model (Readable),")
++    print("the fix checks if any fields in the new model are being removed from")
++    print("the parent model. If so, it adds a dependency on the RemoveField")
++    print("operation to ensure it happens before CreateModel.")
++    print()
++    print("This prevents the FieldError: 'Local field clashes with field of")
++    print("the same name from base class' that occurs when the CreateModel")
++    print("operation runs while the parent still has the field.")
++else:
++    print("ERROR: Fix not found in the code!")

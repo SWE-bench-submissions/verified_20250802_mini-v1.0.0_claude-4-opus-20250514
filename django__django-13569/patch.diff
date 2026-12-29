@@ -1,0 +1,442 @@
+diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py
+index 04e430a42e..653c3d28b6 100644
+--- a/django/db/models/sql/compiler.py
++++ b/django/db/models/sql/compiler.py
+@@ -129,7 +129,15 @@ class SQLCompiler:
+             # Skip References to the select clause, as all expressions in the
+             # select clause are already part of the group by.
+             if not is_ref:
+-                expressions.extend(expr.get_group_by_cols())
++                expressions.extend([
++                    exp for exp in expr.get_group_by_cols()
++                    if not isinstance(exp, Random)
++                ])
++            if not is_ref:
++                expressions.extend([
++                    exp for exp in expr.get_group_by_cols()
++                    if not isinstance(exp, Random)
++                ])
+         having_group_by = self.having.get_group_by_cols() if self.having else ()
+         for expr in having_group_by:
+             expressions.append(expr)
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..671e153b60
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,84 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        '__main__',  # This allows models defined in this script
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Count
++
++# Define models
++class Thing(models.Model):
++    class Meta:
++        app_label = '__main__'
++
++class Related(models.Model):
++    thing = models.ForeignKey(Thing, on_delete=models.CASCADE, related_name='related')
++    
++    class Meta:
++        app_label = '__main__'
++
++# Create tables
++from django.core.management import call_command
++from django.db import connection
++
++# Create the tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Thing)
++    schema_editor.create_model(Related)
++
++# Create test data
++t = Thing.objects.create()
++rs = [Related.objects.create(thing=t) for _ in range(2)]
++
++# Test queries
++print("1. Normal aggregation with order_by('rc'):")
++try:
++    result1 = Thing.objects.annotate(rc=Count('related')).order_by('rc').values('id', 'rc')
++    print(list(result1))
++    print("SQL:", result1.query)
++except Exception as e:
++    print("Error:", e)
++print()
++
++print("2. Aggregation with order_by('related'):")
++try:
++    result2 = Thing.objects.annotate(rc=Count('related')).order_by('related').values('id', 'rc')
++    print(list(result2))
++    print("SQL:", result2.query)
++except Exception as e:
++    print("Error:", e)
++print()
++
++print("3. Aggregation with order_by('?') - PROBLEMATIC:")
++try:
++    result3 = Thing.objects.annotate(rc=Count('related')).order_by('?').values('id', 'rc')
++    print(list(result3))
++    print("SQL:", result3.query)
++    
++    # Check if RANDOM() is in GROUP BY
++    sql_str = str(result3.query)
++    if 'GROUP BY' in sql_str and 'RANDOM()' in sql_str:
++        print("ERROR: RANDOM() is incorrectly included in GROUP BY clause!")
++    else:
++        print("OK: RANDOM() is not in GROUP BY clause")
++except Exception as e:
++    print("Error:", e)
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..d2b4b2490f
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,95 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        '__main__',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Count, Sum, Avg, Max, Min
++from django.db.models.functions import Random
++
++# Define models
++class Thing(models.Model):
++    name = models.CharField(max_length=100, default='')
++    value = models.IntegerField(default=0)
++    
++    class Meta:
++        app_label = '__main__'
++
++class Related(models.Model):
++    thing = models.ForeignKey(Thing, on_delete=models.CASCADE, related_name='related')
++    amount = models.IntegerField(default=1)
++    
++    class Meta:
++        app_label = '__main__'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Thing)
++    schema_editor.create_model(Related)
++
++# Create test data
++t1 = Thing.objects.create(name='Thing1', value=10)
++t2 = Thing.objects.create(name='Thing2', value=20)
++
++Related.objects.create(thing=t1, amount=5)
++Related.objects.create(thing=t1, amount=10)
++Related.objects.create(thing=t2, amount=15)
++
++print("Test 1: Count with order_by('?')")
++result = Thing.objects.annotate(rc=Count('related')).order_by('?').values('id', 'name', 'rc')
++for item in result:
++    print(f"  {item}")
++print()
++
++print("Test 2: Sum with order_by('?')")
++result = Thing.objects.annotate(total=Sum('related__amount')).order_by('?').values('id', 'name', 'total')
++for item in result:
++    print(f"  {item}")
++print()
++
++print("Test 3: Multiple aggregations with order_by('?')")
++result = Thing.objects.annotate(
++    rc=Count('related'),
++    total=Sum('related__amount'),
++    avg_amount=Avg('related__amount')
++).order_by('?').values('id', 'name', 'rc', 'total', 'avg_amount')
++for item in result:
++    print(f"  {item}")
++print()
++
++print("Test 4: Combining order_by('?') with other order_by fields")
++result = Thing.objects.annotate(rc=Count('related')).order_by('name', '?').values('id', 'name', 'rc')
++for item in result:
++    print(f"  {item}")
++print()
++
++print("Test 5: Using Random() directly in annotation (should still work)")
++try:
++    result = Thing.objects.annotate(
++        rc=Count('related'),
++        rand_val=Random()
++    ).values('id', 'name', 'rc', 'rand_val')
++    for item in result:
++        print(f"  {item}")
++except Exception as e:
++    print(f"  Error: {e}")
+diff --git a/test_order_by_random_fix.py b/test_order_by_random_fix.py
+new file mode 100644
+index 0000000000..3fe7edba79
+--- /dev/null
++++ b/test_order_by_random_fix.py
+@@ -0,0 +1,114 @@
++#!/usr/bin/env python
++"""
++Test that order_by('?') doesn't break aggregation GROUP BY.
++This test verifies the fix for the issue where RANDOM() was incorrectly
++included in the GROUP BY clause when using order_by('?').
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Add the tests directory to the path
++sys.path.insert(0, '/testbed/tests')
++
++# Configure Django
++os.environ['DJANGO_SETTINGS_MODULE'] = 'test_sqlite'
++django.setup()
++
++from django.db import connection
++from django.db.models import Count
++from aggregation.models import Author, Book, Publisher
++
++# Create test data
++print("Creating test data...")
++publisher = Publisher.objects.create(name="Test Publisher", num_awards=5)
++author1 = Author.objects.create(name="Author 1", age=30)
++author2 = Author.objects.create(name="Author 2", age=40)
++
++# Author 1 writes 2 books
++book1 = Book.objects.create(
++    isbn="123456789",
++    name="Book 1",
++    pages=100,
++    rating=4.5,
++    price=10.00,
++    publisher=publisher,
++    contact=author1,
++    pubdate="2023-01-01"
++)
++book1.authors.add(author1)
++
++book2 = Book.objects.create(
++    isbn="987654321", 
++    name="Book 2",
++    pages=200,
++    rating=3.5,
++    price=20.00,
++    publisher=publisher,
++    contact=author1,
++    pubdate="2023-02-01"
++)
++book2.authors.add(author1)
++
++# Author 2 writes 1 book
++book3 = Book.objects.create(
++    isbn="555555555",
++    name="Book 3", 
++    pages=150,
++    rating=4.0,
++    price=15.00,
++    publisher=publisher,
++    contact=author2,
++    pubdate="2023-03-01"
++)
++book3.authors.add(author2)
++
++print("\nTest 1: Count aggregation WITHOUT order_by('?')")
++result_normal = list(Author.objects.annotate(
++    book_count=Count('book')
++).order_by('name').values('name', 'book_count'))
++print("Result:", result_normal)
++
++print("\nTest 2: Count aggregation WITH order_by('?')")
++result_random = list(Author.objects.annotate(
++    book_count=Count('book')
++).order_by('?').values('name', 'book_count'))
++# Sort for comparison
++result_random.sort(key=lambda x: x['name'])
++print("Result (sorted):", result_random)
++
++print("\nTest 3: Checking the SQL query")
++qs = Author.objects.annotate(book_count=Count('book')).order_by('?')
++sql = str(qs.query)
++print("SQL:", sql)
++
++# Check if RANDOM() is in GROUP BY
++if 'GROUP BY' in sql and ('RANDOM()' in sql or 'RAND()' in sql):
++    # Check if it's only in ORDER BY, not in GROUP BY
++    group_by_part = sql.split('GROUP BY')[1].split('ORDER BY')[0]
++    if 'RAND' in group_by_part:
++        print("\n❌ FAIL: RANDOM()/RAND() found in GROUP BY clause!")
++        print("GROUP BY part:", group_by_part)
++    else:
++        print("\n✅ PASS: RANDOM()/RAND() is not in GROUP BY clause")
++else:
++    print("\n✅ PASS: Query structure looks correct")
++
++# Verify results
++print("\nVerifying results...")
++if result_normal[0]['book_count'] == 2 and result_normal[1]['book_count'] == 1:
++    print("✅ Normal query: Correct counts")
++else:
++    print("❌ Normal query: Incorrect counts")
++
++result_random.sort(key=lambda x: x['name'])  # Ensure sorted
++if result_random[0]['book_count'] == 2 and result_random[1]['book_count'] == 1:
++    print("✅ Random query: Correct counts (fix is working!)")
++else:
++    print("❌ Random query: Incorrect counts (fix may not be working)")
++    
++# Clean up
++Author.objects.all().delete()
++Book.objects.all().delete()
++Publisher.objects.all().delete()
+diff --git a/test_random_order_aggregation.py b/test_random_order_aggregation.py
+new file mode 100644
+index 0000000000..7985ccde9a
+--- /dev/null
++++ b/test_random_order_aggregation.py
+@@ -0,0 +1,104 @@
++"""Test that order_by('?') doesn't break aggregation GROUP BY"""
++import os
++import django
++from django.conf import settings
++from django.test import TestCase
++
++# Configure Django for testing
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'tests.test_sqlite')
++
++import django
++django.setup()
++
++from django.db import models
++from django.db.models import Count, Sum, Avg
++from aggregation.models import Author, Book, Publisher
++
++class RandomOrderAggregationTest(TestCase):
++    @classmethod
++    def setUpTestData(cls):
++        # Create test data
++        cls.publisher = Publisher.objects.create(name="Test Publisher", num_awards=5)
++        cls.author1 = Author.objects.create(name="Author 1", age=30)
++        cls.author2 = Author.objects.create(name="Author 2", age=40)
++        
++        cls.book1 = Book.objects.create(
++            isbn="1234567890",
++            name="Book 1",
++            pages=100,
++            rating=4.5,
++            price=10.00,
++            publisher=cls.publisher,
++            pubdate="2023-01-01"
++        )
++        cls.book1.authors.add(cls.author1, cls.author2)
++        
++        cls.book2 = Book.objects.create(
++            isbn="0987654321", 
++            name="Book 2",
++            pages=200,
++            rating=3.5,
++            price=20.00,
++            publisher=cls.publisher,
++            pubdate="2023-02-01"
++        )
++        cls.book2.authors.add(cls.author1)
++
++    def test_count_with_random_order(self):
++        """Test that order_by('?') doesn't break Count aggregation"""
++        # Without random order
++        result_normal = list(Author.objects.annotate(
++            book_count=Count('book')
++        ).order_by('name').values('name', 'book_count'))
++        
++        # With random order
++        result_random = list(Author.objects.annotate(
++            book_count=Count('book')
++        ).order_by('?').values('name', 'book_count'))
++        
++        # Sort both results by name for comparison
++        result_normal.sort(key=lambda x: x['name'])
++        result_random.sort(key=lambda x: x['name'])
++        
++        # The aggregation results should be the same regardless of order_by('?')
++        self.assertEqual(result_normal, result_random)
++        self.assertEqual(result_normal[0]['book_count'], 2)  # Author 1 has 2 books
++        self.assertEqual(result_normal[1]['book_count'], 1)  # Author 2 has 1 book
++
++    def test_sum_with_random_order(self):
++        """Test that order_by('?') doesn't break Sum aggregation"""
++        # Without random order
++        result_normal = list(Publisher.objects.annotate(
++            total_pages=Sum('book__pages')
++        ).values('name', 'total_pages'))
++        
++        # With random order
++        result_random = list(Publisher.objects.annotate(
++            total_pages=Sum('book__pages')
++        ).order_by('?').values('name', 'total_pages'))
++        
++        # The aggregation results should be the same
++        self.assertEqual(result_normal[0]['total_pages'], 300)  # 100 + 200
++        self.assertEqual(result_random[0]['total_pages'], 300)
++
++    def test_multiple_aggregations_with_random_order(self):
++        """Test multiple aggregations with order_by('?')"""
++        result = list(Publisher.objects.annotate(
++            book_count=Count('book'),
++            avg_rating=Avg('book__rating'),
++            total_price=Sum('book__price')
++        ).order_by('?').values('name', 'book_count', 'avg_rating', 'total_price'))
++        
++        self.assertEqual(len(result), 1)
++        self.assertEqual(result[0]['book_count'], 2)
++        self.assertEqual(result[0]['avg_rating'], 4.0)  # (4.5 + 3.5) / 2
++        self.assertEqual(result[0]['total_price'], 30.0)  # 10 + 20
++
++if __name__ == '__main__':
++    # Run the test
++    from django.test.utils import get_runner
++    from django.conf import settings
++    
++    TestRunner = get_runner(settings)
++    test_runner = TestRunner(verbosity=2, interactive=False)
++    failures = test_runner.run_tests(['__main__.RandomOrderAggregationTest'])

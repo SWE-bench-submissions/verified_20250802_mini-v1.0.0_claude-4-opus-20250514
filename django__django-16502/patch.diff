@@ -1,0 +1,377 @@
+diff --git a/django/core/servers/basehttp.py b/django/core/servers/basehttp.py
+index fef5532e58..c7f2f82ee8 100644
+--- a/django/core/servers/basehttp.py
++++ b/django/core/servers/basehttp.py
+@@ -128,6 +128,29 @@ class ServerHandler(simple_server.ServerHandler):
+             LimitedStream(stdin, content_length), stdout, stderr, environ, **kwargs
+         )
+ 
++    def finish_response(self):
++        """Send any iterable data, then close self and the iterable
++
++        For HEAD requests, we skip sending the response body.
++        """
++        try:
++            if self.environ.get("REQUEST_METHOD") != "HEAD":
++                if not self.result_is_file() or not self.sendfile():
++                    for data in self.result:
++                        self.write(data)
++            self.finish_content()
++        except:
++            # Call close() on the iterable returned by the WSGI application
++            # in case of an exception.
++            if hasattr(self.result, "close"):
++                self.result.close()
++            raise
++        else:
++            # We only call close() when no exception is raised, because it
++            # will set status, result, headers, and environ fields to None.
++            # See bpo-29183 for more details.
++            self.close()
++
+     def cleanup_headers(self):
+         super().cleanup_headers()
+         # HTTP/1.1 requires support for persistent connections. Send 'close' if
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..90e292e038
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,92 @@
++#!/usr/bin/env python
++"""
++Test script to demonstrate the HEAD request fix.
++This reproduces the exact scenario from the PR description.
++"""
++import subprocess
++import time
++import sys
++import os
++
++# Create a minimal Django project structure
++os.makedirs('testproject', exist_ok=True)
++
++# Create settings.py
++with open('testproject/settings.py', 'w') as f:
++    f.write('''
++DEBUG = True
++SECRET_KEY = 'test-key'
++ROOT_URLCONF = 'testproject.urls'
++ALLOWED_HOSTS = ['*']
++''')
++
++# Create urls.py with default Django welcome page
++with open('testproject/urls.py', 'w') as f:
++    f.write('''
++from django.urls import path
++from django.http import HttpResponse
++
++def index(request):
++    # Simulate Django's default welcome page
++    return HttpResponse("""<!DOCTYPE html>
++<html lang="en"><head>
++ <meta http-equiv="content-type" content="text/html; charset=utf-8">
++ <meta name="robots" content="NONE,NOARCHIVE"><title>Welcome to Django</title>
++</head>
++<body>
++<h1>Welcome to Django</h1>
++</body>
++</html>""")
++
++urlpatterns = [
++    path('', index),
++]
++''')
++
++# Create __init__.py
++with open('testproject/__init__.py', 'w') as f:
++    f.write('')
++
++# Create manage.py
++with open('manage.py', 'w') as f:
++    f.write('''#!/usr/bin/env python
++import os
++import sys
++
++if __name__ == '__main__':
++    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'testproject.settings')
++    from django.core.management import execute_from_command_line
++    execute_from_command_line(sys.argv)
++''')
++
++os.chmod('manage.py', 0o755)
++
++print("Starting Django development server...")
++server = subprocess.Popen([sys.executable, 'manage.py', 'runserver', '--noreload'],
++                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++
++time.sleep(2)
++
++try:
++    print("\nTesting HEAD request with curl...")
++    result = subprocess.run(['curl', '-iX', 'HEAD', 'http://127.0.0.1:8000/'],
++                          capture_output=True, text=True)
++    
++    print("Response:")
++    print(result.stdout)
++    
++    # Check if body is present
++    if '<html' in result.stdout or 'Welcome to Django' in result.stdout:
++        print("❌ FAIL: Response body was returned for HEAD request")
++    else:
++        print("✅ SUCCESS: No response body for HEAD request (RFC 2616 compliant)")
++        
++finally:
++    server.terminate()
++    server.wait()
++    
++    # Cleanup
++    import shutil
++    shutil.rmtree('testproject', ignore_errors=True)
++    if os.path.exists('manage.py'):
++        os.remove('manage.py')
+diff --git a/manage.py b/manage.py
+new file mode 100755
+index 0000000000..bae5351ec2
+--- /dev/null
++++ b/manage.py
+@@ -0,0 +1,8 @@
++#!/usr/bin/env python
++import os
++import sys
++
++if __name__ == '__main__':
++    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'testproject.settings')
++    from django.core.management import execute_from_command_line
++    execute_from_command_line(sys.argv)
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..7466573e04
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,97 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.http import HttpResponse, FileResponse, JsonResponse
++from django.urls import path
++import tempfile
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    ROOT_URLCONF=__name__,
++    MIDDLEWARE=[
++        'django.middleware.common.CommonMiddleware',
++    ],
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++# Create a temporary file for testing
++with tempfile.NamedTemporaryFile(mode='w', delete=False) as f:
++    f.write("This is file content that should not appear in HEAD requests")
++    temp_file_path = f.name
++
++# Define views
++def text_view(request):
++    return HttpResponse("Text response body")
++
++def json_view(request):
++    return JsonResponse({"message": "JSON response body"})
++
++def file_view(request):
++    return FileResponse(open(temp_file_path, 'rb'))
++
++def empty_view(request):
++    return HttpResponse("")
++
++def error_view(request):
++    raise Exception("Test error")
++
++# URL patterns
++urlpatterns = [
++    path('text/', text_view),
++    path('json/', json_view),
++    path('file/', file_view),
++    path('empty/', empty_view),
++    path('error/', error_view),
++]
++
++if __name__ == '__main__':
++    import subprocess
++    import time
++    import requests
++    
++    # Start the server
++    server_process = subprocess.Popen([sys.executable, __file__, 'runserver', '--noreload'],
++                                      stdout=subprocess.PIPE,
++                                      stderr=subprocess.PIPE)
++    time.sleep(2)
++    
++    try:
++        # Test different response types
++        endpoints = ['/text/', '/json/', '/file/', '/empty/']
++        
++        for endpoint in endpoints:
++            print(f"\nTesting {endpoint}...")
++            
++            # HEAD request
++            head_resp = requests.head(f'http://127.0.0.1:8000{endpoint}')
++            print(f"  HEAD: Status={head_resp.status_code}, Body length={len(head_resp.content)}")
++            
++            # GET request
++            get_resp = requests.get(f'http://127.0.0.1:8000{endpoint}')
++            print(f"  GET:  Status={get_resp.status_code}, Body length={len(get_resp.content)}")
++            
++            # Verify HEAD has no body
++            if len(head_resp.content) == 0:
++                print(f"  ✓ HEAD request has no body")
++            else:
++                print(f"  ✗ HEAD request has body!")
++                
++    finally:
++        server_process.terminate()
++        server_process.wait()
++        os.unlink(temp_file_path)
++    
++    sys.exit(0)
++    
++# This part runs when started as a Django server
++from django.core.management import execute_from_command_line
++execute_from_command_line(sys.argv)
+diff --git a/test_head_fix.py b/test_head_fix.py
+new file mode 100644
+index 0000000000..3763fe510b
+--- /dev/null
++++ b/test_head_fix.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python
++import subprocess
++import time
++import requests
++import sys
++
++# Start the test server
++print("Starting test server...")
++server_process = subprocess.Popen([sys.executable, 'test_head_request.py'], 
++                                  stdout=subprocess.PIPE, 
++                                  stderr=subprocess.PIPE)
++
++# Give the server time to start
++time.sleep(2)
++
++try:
++    # Test HEAD request
++    print("\nTesting HEAD request...")
++    head_response = requests.head('http://127.0.0.1:8000/')
++    print(f"HEAD Status Code: {head_response.status_code}")
++    print(f"HEAD Headers: {dict(head_response.headers)}")
++    print(f"HEAD Content Length: {len(head_response.content)}")
++    print(f"HEAD Content: {head_response.content}")
++    
++    # Test GET request to ensure normal requests still work
++    print("\nTesting GET request...")
++    get_response = requests.get('http://127.0.0.1:8000/')
++    print(f"GET Status Code: {get_response.status_code}")
++    print(f"GET Content Length: {len(get_response.content)}")
++    print(f"GET Content (first 50 chars): {get_response.content[:50]}")
++    
++    # Verify HEAD has no body but GET does
++    if len(head_response.content) == 0 and len(get_response.content) > 0:
++        print("\n✓ SUCCESS: HEAD request has no body, GET request has body")
++    else:
++        print("\n✗ FAILURE: HEAD request should have no body")
++        
++finally:
++    # Clean up
++    server_process.terminate()
++    server_process.wait()
+diff --git a/test_head_request.py b/test_head_request.py
+new file mode 100644
+index 0000000000..c55337f406
+--- /dev/null
++++ b/test_head_request.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.http import HttpResponse
++from django.urls import path
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    ROOT_URLCONF=__name__,
++    MIDDLEWARE=[
++        'django.middleware.common.CommonMiddleware',
++    ],
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++# Define a simple view
++def test_view(request):
++    return HttpResponse("This is the response body that should not appear in HEAD requests")
++
++# URL patterns
++urlpatterns = [
++    path('', test_view),
++]
++
++if __name__ == '__main__':
++    from django.core.management import execute_from_command_line
++    execute_from_command_line(['manage.py', 'runserver', '--noreload'])
+diff --git a/testproject/__init__.py b/testproject/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/testproject/settings.py b/testproject/settings.py
+new file mode 100644
+index 0000000000..3335112239
+--- /dev/null
++++ b/testproject/settings.py
+@@ -0,0 +1,5 @@
++
++DEBUG = True
++SECRET_KEY = 'test-key'
++ROOT_URLCONF = 'testproject.urls'
++ALLOWED_HOSTS = ['*']
+diff --git a/testproject/urls.py b/testproject/urls.py
+new file mode 100644
+index 0000000000..0230a134b7
+--- /dev/null
++++ b/testproject/urls.py
+@@ -0,0 +1,19 @@
++
++from django.urls import path
++from django.http import HttpResponse
++
++def index(request):
++    # Simulate Django's default welcome page
++    return HttpResponse("""<!DOCTYPE html>
++<html lang="en"><head>
++ <meta http-equiv="content-type" content="text/html; charset=utf-8">
++ <meta name="robots" content="NONE,NOARCHIVE"><title>Welcome to Django</title>
++</head>
++<body>
++<h1>Welcome to Django</h1>
++</body>
++</html>""")
++
++urlpatterns = [
++    path('', index),
++]

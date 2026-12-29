@@ -1,0 +1,1036 @@
+diff --git a/django/db/models/constraints.py b/django/db/models/constraints.py
+index 075ecee1be..c3ced6eaf2 100644
+--- a/django/db/models/constraints.py
++++ b/django/db/models/constraints.py
+@@ -19,10 +19,11 @@ __all__ = ["BaseConstraint", "CheckConstraint", "Deferrable", "UniqueConstraint"
+ class BaseConstraint:
+     default_violation_error_message = _("Constraint “%(name)s” is violated.")
+     violation_error_message = None
++    violation_error_code = None
+ 
+     # RemovedInDjango60Warning: When the deprecation ends, replace with:
+     # def __init__(self, *, name, violation_error_message=None):
+-    def __init__(self, *args, name=None, violation_error_message=None):
++    def __init__(self, *args, name=None, violation_error_message=None, violation_error_code=None):
+         # RemovedInDjango60Warning.
+         if name is None and not args:
+             raise TypeError(
+@@ -34,6 +35,7 @@ class BaseConstraint:
+             self.violation_error_message = violation_error_message
+         else:
+             self.violation_error_message = self.default_violation_error_message
++        self.violation_error_code = violation_error_code
+         # RemovedInDjango60Warning.
+         if args:
+             warnings.warn(
+@@ -42,7 +44,7 @@ class BaseConstraint:
+                 RemovedInDjango60Warning,
+                 stacklevel=2,
+             )
+-            for arg, attr in zip(args, ["name", "violation_error_message"]):
++            for arg, attr in zip(args, ["name", "violation_error_message", "violation_error_code"]):
+                 if arg:
+                     setattr(self, attr, arg)
+ 
+@@ -65,6 +67,9 @@ class BaseConstraint:
+     def get_violation_error_message(self):
+         return self.violation_error_message % {"name": self.name}
+ 
++    def get_violation_error_code(self):
++        return self.violation_error_code
++
+     def deconstruct(self):
+         path = "%s.%s" % (self.__class__.__module__, self.__class__.__name__)
+         path = path.replace("django.db.models.constraints", "django.db.models")
+@@ -74,6 +79,8 @@ class BaseConstraint:
+             and self.violation_error_message != self.default_violation_error_message
+         ):
+             kwargs["violation_error_message"] = self.violation_error_message
++        if self.violation_error_code is not None:
++            kwargs["violation_error_code"] = self.violation_error_code
+         return (path, (), kwargs)
+ 
+     def clone(self):
+@@ -82,13 +89,13 @@ class BaseConstraint:
+ 
+ 
+ class CheckConstraint(BaseConstraint):
+-    def __init__(self, *, check, name, violation_error_message=None):
++    def __init__(self, *, check, name, violation_error_message=None, violation_error_code=None):
+         self.check = check
+         if not getattr(check, "conditional", False):
+             raise TypeError(
+                 "CheckConstraint.check must be a Q instance or boolean expression."
+             )
+-        super().__init__(name=name, violation_error_message=violation_error_message)
++        super().__init__(name=name, violation_error_message=violation_error_message, violation_error_code=violation_error_code)
+ 
+     def _get_check_sql(self, model, schema_editor):
+         query = Query(model=model, alias_cols=False)
+@@ -112,7 +119,7 @@ class CheckConstraint(BaseConstraint):
+         against = instance._get_field_value_map(meta=model._meta, exclude=exclude)
+         try:
+             if not Q(self.check).check(against, using=using):
+-                raise ValidationError(self.get_violation_error_message())
++                raise ValidationError(self.get_violation_error_message(), code=self.get_violation_error_code())
+         except FieldError:
+             pass
+ 
+@@ -164,6 +171,7 @@ class UniqueConstraint(BaseConstraint):
+         include=None,
+         opclasses=(),
+         violation_error_message=None,
++        violation_error_code=None,
+     ):
+         if not name:
+             raise ValueError("A unique constraint must be named.")
+@@ -213,7 +221,7 @@ class UniqueConstraint(BaseConstraint):
+             F(expression) if isinstance(expression, str) else expression
+             for expression in expressions
+         )
+-        super().__init__(name=name, violation_error_message=violation_error_message)
++        super().__init__(name=name, violation_error_message=violation_error_message, violation_error_code=violation_error_code)
+ 
+     @property
+     def contains_expressions(self):
+@@ -385,7 +393,7 @@ class UniqueConstraint(BaseConstraint):
+         if not self.condition:
+             if queryset.exists():
+                 if self.expressions:
+-                    raise ValidationError(self.get_violation_error_message())
++                    raise ValidationError(self.get_violation_error_message(), code=self.get_violation_error_code())
+                 # When fields are defined, use the unique_error_message() for
+                 # backward compatibility.
+                 for model, constraints in instance.get_constraints():
+@@ -400,6 +408,6 @@ class UniqueConstraint(BaseConstraint):
+                 if (self.condition & Exists(queryset.filter(self.condition))).check(
+                     against, using=using
+                 ):
+-                    raise ValidationError(self.get_violation_error_message())
++                    raise ValidationError(self.get_violation_error_message(), code=self.get_violation_error_code())
+             except FieldError:
+                 pass
+diff --git a/django/db/models/constraints.py.backup b/django/db/models/constraints.py.backup
+new file mode 100644
+index 0000000000..075ecee1be
+--- /dev/null
++++ b/django/db/models/constraints.py.backup
+@@ -0,0 +1,405 @@
++import warnings
++from enum import Enum
++from types import NoneType
++
++from django.core.exceptions import FieldError, ValidationError
++from django.db import connections
++from django.db.models.expressions import Exists, ExpressionList, F, OrderBy
++from django.db.models.indexes import IndexExpression
++from django.db.models.lookups import Exact
++from django.db.models.query_utils import Q
++from django.db.models.sql.query import Query
++from django.db.utils import DEFAULT_DB_ALIAS
++from django.utils.deprecation import RemovedInDjango60Warning
++from django.utils.translation import gettext_lazy as _
++
++__all__ = ["BaseConstraint", "CheckConstraint", "Deferrable", "UniqueConstraint"]
++
++
++class BaseConstraint:
++    default_violation_error_message = _("Constraint “%(name)s” is violated.")
++    violation_error_message = None
++
++    # RemovedInDjango60Warning: When the deprecation ends, replace with:
++    # def __init__(self, *, name, violation_error_message=None):
++    def __init__(self, *args, name=None, violation_error_message=None):
++        # RemovedInDjango60Warning.
++        if name is None and not args:
++            raise TypeError(
++                f"{self.__class__.__name__}.__init__() missing 1 required keyword-only "
++                f"argument: 'name'"
++            )
++        self.name = name
++        if violation_error_message is not None:
++            self.violation_error_message = violation_error_message
++        else:
++            self.violation_error_message = self.default_violation_error_message
++        # RemovedInDjango60Warning.
++        if args:
++            warnings.warn(
++                f"Passing positional arguments to {self.__class__.__name__} is "
++                f"deprecated.",
++                RemovedInDjango60Warning,
++                stacklevel=2,
++            )
++            for arg, attr in zip(args, ["name", "violation_error_message"]):
++                if arg:
++                    setattr(self, attr, arg)
++
++    @property
++    def contains_expressions(self):
++        return False
++
++    def constraint_sql(self, model, schema_editor):
++        raise NotImplementedError("This method must be implemented by a subclass.")
++
++    def create_sql(self, model, schema_editor):
++        raise NotImplementedError("This method must be implemented by a subclass.")
++
++    def remove_sql(self, model, schema_editor):
++        raise NotImplementedError("This method must be implemented by a subclass.")
++
++    def validate(self, model, instance, exclude=None, using=DEFAULT_DB_ALIAS):
++        raise NotImplementedError("This method must be implemented by a subclass.")
++
++    def get_violation_error_message(self):
++        return self.violation_error_message % {"name": self.name}
++
++    def deconstruct(self):
++        path = "%s.%s" % (self.__class__.__module__, self.__class__.__name__)
++        path = path.replace("django.db.models.constraints", "django.db.models")
++        kwargs = {"name": self.name}
++        if (
++            self.violation_error_message is not None
++            and self.violation_error_message != self.default_violation_error_message
++        ):
++            kwargs["violation_error_message"] = self.violation_error_message
++        return (path, (), kwargs)
++
++    def clone(self):
++        _, args, kwargs = self.deconstruct()
++        return self.__class__(*args, **kwargs)
++
++
++class CheckConstraint(BaseConstraint):
++    def __init__(self, *, check, name, violation_error_message=None):
++        self.check = check
++        if not getattr(check, "conditional", False):
++            raise TypeError(
++                "CheckConstraint.check must be a Q instance or boolean expression."
++            )
++        super().__init__(name=name, violation_error_message=violation_error_message)
++
++    def _get_check_sql(self, model, schema_editor):
++        query = Query(model=model, alias_cols=False)
++        where = query.build_where(self.check)
++        compiler = query.get_compiler(connection=schema_editor.connection)
++        sql, params = where.as_sql(compiler, schema_editor.connection)
++        return sql % tuple(schema_editor.quote_value(p) for p in params)
++
++    def constraint_sql(self, model, schema_editor):
++        check = self._get_check_sql(model, schema_editor)
++        return schema_editor._check_sql(self.name, check)
++
++    def create_sql(self, model, schema_editor):
++        check = self._get_check_sql(model, schema_editor)
++        return schema_editor._create_check_sql(model, self.name, check)
++
++    def remove_sql(self, model, schema_editor):
++        return schema_editor._delete_check_sql(model, self.name)
++
++    def validate(self, model, instance, exclude=None, using=DEFAULT_DB_ALIAS):
++        against = instance._get_field_value_map(meta=model._meta, exclude=exclude)
++        try:
++            if not Q(self.check).check(against, using=using):
++                raise ValidationError(self.get_violation_error_message())
++        except FieldError:
++            pass
++
++    def __repr__(self):
++        return "<%s: check=%s name=%s%s>" % (
++            self.__class__.__qualname__,
++            self.check,
++            repr(self.name),
++            (
++                ""
++                if self.violation_error_message is None
++                or self.violation_error_message == self.default_violation_error_message
++                else " violation_error_message=%r" % self.violation_error_message
++            ),
++        )
++
++    def __eq__(self, other):
++        if isinstance(other, CheckConstraint):
++            return (
++                self.name == other.name
++                and self.check == other.check
++                and self.violation_error_message == other.violation_error_message
++            )
++        return super().__eq__(other)
++
++    def deconstruct(self):
++        path, args, kwargs = super().deconstruct()
++        kwargs["check"] = self.check
++        return path, args, kwargs
++
++
++class Deferrable(Enum):
++    DEFERRED = "deferred"
++    IMMEDIATE = "immediate"
++
++    # A similar format was proposed for Python 3.10.
++    def __repr__(self):
++        return f"{self.__class__.__qualname__}.{self._name_}"
++
++
++class UniqueConstraint(BaseConstraint):
++    def __init__(
++        self,
++        *expressions,
++        fields=(),
++        name=None,
++        condition=None,
++        deferrable=None,
++        include=None,
++        opclasses=(),
++        violation_error_message=None,
++    ):
++        if not name:
++            raise ValueError("A unique constraint must be named.")
++        if not expressions and not fields:
++            raise ValueError(
++                "At least one field or expression is required to define a "
++                "unique constraint."
++            )
++        if expressions and fields:
++            raise ValueError(
++                "UniqueConstraint.fields and expressions are mutually exclusive."
++            )
++        if not isinstance(condition, (NoneType, Q)):
++            raise ValueError("UniqueConstraint.condition must be a Q instance.")
++        if condition and deferrable:
++            raise ValueError("UniqueConstraint with conditions cannot be deferred.")
++        if include and deferrable:
++            raise ValueError("UniqueConstraint with include fields cannot be deferred.")
++        if opclasses and deferrable:
++            raise ValueError("UniqueConstraint with opclasses cannot be deferred.")
++        if expressions and deferrable:
++            raise ValueError("UniqueConstraint with expressions cannot be deferred.")
++        if expressions and opclasses:
++            raise ValueError(
++                "UniqueConstraint.opclasses cannot be used with expressions. "
++                "Use django.contrib.postgres.indexes.OpClass() instead."
++            )
++        if not isinstance(deferrable, (NoneType, Deferrable)):
++            raise ValueError(
++                "UniqueConstraint.deferrable must be a Deferrable instance."
++            )
++        if not isinstance(include, (NoneType, list, tuple)):
++            raise ValueError("UniqueConstraint.include must be a list or tuple.")
++        if not isinstance(opclasses, (list, tuple)):
++            raise ValueError("UniqueConstraint.opclasses must be a list or tuple.")
++        if opclasses and len(fields) != len(opclasses):
++            raise ValueError(
++                "UniqueConstraint.fields and UniqueConstraint.opclasses must "
++                "have the same number of elements."
++            )
++        self.fields = tuple(fields)
++        self.condition = condition
++        self.deferrable = deferrable
++        self.include = tuple(include) if include else ()
++        self.opclasses = opclasses
++        self.expressions = tuple(
++            F(expression) if isinstance(expression, str) else expression
++            for expression in expressions
++        )
++        super().__init__(name=name, violation_error_message=violation_error_message)
++
++    @property
++    def contains_expressions(self):
++        return bool(self.expressions)
++
++    def _get_condition_sql(self, model, schema_editor):
++        if self.condition is None:
++            return None
++        query = Query(model=model, alias_cols=False)
++        where = query.build_where(self.condition)
++        compiler = query.get_compiler(connection=schema_editor.connection)
++        sql, params = where.as_sql(compiler, schema_editor.connection)
++        return sql % tuple(schema_editor.quote_value(p) for p in params)
++
++    def _get_index_expressions(self, model, schema_editor):
++        if not self.expressions:
++            return None
++        index_expressions = []
++        for expression in self.expressions:
++            index_expression = IndexExpression(expression)
++            index_expression.set_wrapper_classes(schema_editor.connection)
++            index_expressions.append(index_expression)
++        return ExpressionList(*index_expressions).resolve_expression(
++            Query(model, alias_cols=False),
++        )
++
++    def constraint_sql(self, model, schema_editor):
++        fields = [model._meta.get_field(field_name) for field_name in self.fields]
++        include = [
++            model._meta.get_field(field_name).column for field_name in self.include
++        ]
++        condition = self._get_condition_sql(model, schema_editor)
++        expressions = self._get_index_expressions(model, schema_editor)
++        return schema_editor._unique_sql(
++            model,
++            fields,
++            self.name,
++            condition=condition,
++            deferrable=self.deferrable,
++            include=include,
++            opclasses=self.opclasses,
++            expressions=expressions,
++        )
++
++    def create_sql(self, model, schema_editor):
++        fields = [model._meta.get_field(field_name) for field_name in self.fields]
++        include = [
++            model._meta.get_field(field_name).column for field_name in self.include
++        ]
++        condition = self._get_condition_sql(model, schema_editor)
++        expressions = self._get_index_expressions(model, schema_editor)
++        return schema_editor._create_unique_sql(
++            model,
++            fields,
++            self.name,
++            condition=condition,
++            deferrable=self.deferrable,
++            include=include,
++            opclasses=self.opclasses,
++            expressions=expressions,
++        )
++
++    def remove_sql(self, model, schema_editor):
++        condition = self._get_condition_sql(model, schema_editor)
++        include = [
++            model._meta.get_field(field_name).column for field_name in self.include
++        ]
++        expressions = self._get_index_expressions(model, schema_editor)
++        return schema_editor._delete_unique_sql(
++            model,
++            self.name,
++            condition=condition,
++            deferrable=self.deferrable,
++            include=include,
++            opclasses=self.opclasses,
++            expressions=expressions,
++        )
++
++    def __repr__(self):
++        return "<%s:%s%s%s%s%s%s%s%s>" % (
++            self.__class__.__qualname__,
++            "" if not self.fields else " fields=%s" % repr(self.fields),
++            "" if not self.expressions else " expressions=%s" % repr(self.expressions),
++            " name=%s" % repr(self.name),
++            "" if self.condition is None else " condition=%s" % self.condition,
++            "" if self.deferrable is None else " deferrable=%r" % self.deferrable,
++            "" if not self.include else " include=%s" % repr(self.include),
++            "" if not self.opclasses else " opclasses=%s" % repr(self.opclasses),
++            (
++                ""
++                if self.violation_error_message is None
++                or self.violation_error_message == self.default_violation_error_message
++                else " violation_error_message=%r" % self.violation_error_message
++            ),
++        )
++
++    def __eq__(self, other):
++        if isinstance(other, UniqueConstraint):
++            return (
++                self.name == other.name
++                and self.fields == other.fields
++                and self.condition == other.condition
++                and self.deferrable == other.deferrable
++                and self.include == other.include
++                and self.opclasses == other.opclasses
++                and self.expressions == other.expressions
++                and self.violation_error_message == other.violation_error_message
++            )
++        return super().__eq__(other)
++
++    def deconstruct(self):
++        path, args, kwargs = super().deconstruct()
++        if self.fields:
++            kwargs["fields"] = self.fields
++        if self.condition:
++            kwargs["condition"] = self.condition
++        if self.deferrable:
++            kwargs["deferrable"] = self.deferrable
++        if self.include:
++            kwargs["include"] = self.include
++        if self.opclasses:
++            kwargs["opclasses"] = self.opclasses
++        return path, self.expressions, kwargs
++
++    def validate(self, model, instance, exclude=None, using=DEFAULT_DB_ALIAS):
++        queryset = model._default_manager.using(using)
++        if self.fields:
++            lookup_kwargs = {}
++            for field_name in self.fields:
++                if exclude and field_name in exclude:
++                    return
++                field = model._meta.get_field(field_name)
++                lookup_value = getattr(instance, field.attname)
++                if lookup_value is None or (
++                    lookup_value == ""
++                    and connections[using].features.interprets_empty_strings_as_nulls
++                ):
++                    # A composite constraint containing NULL value cannot cause
++                    # a violation since NULL != NULL in SQL.
++                    return
++                lookup_kwargs[field.name] = lookup_value
++            queryset = queryset.filter(**lookup_kwargs)
++        else:
++            # Ignore constraints with excluded fields.
++            if exclude:
++                for expression in self.expressions:
++                    if hasattr(expression, "flatten"):
++                        for expr in expression.flatten():
++                            if isinstance(expr, F) and expr.name in exclude:
++                                return
++                    elif isinstance(expression, F) and expression.name in exclude:
++                        return
++            replacements = {
++                F(field): value
++                for field, value in instance._get_field_value_map(
++                    meta=model._meta, exclude=exclude
++                ).items()
++            }
++            expressions = []
++            for expr in self.expressions:
++                # Ignore ordering.
++                if isinstance(expr, OrderBy):
++                    expr = expr.expression
++                expressions.append(Exact(expr, expr.replace_expressions(replacements)))
++            queryset = queryset.filter(*expressions)
++        model_class_pk = instance._get_pk_val(model._meta)
++        if not instance._state.adding and model_class_pk is not None:
++            queryset = queryset.exclude(pk=model_class_pk)
++        if not self.condition:
++            if queryset.exists():
++                if self.expressions:
++                    raise ValidationError(self.get_violation_error_message())
++                # When fields are defined, use the unique_error_message() for
++                # backward compatibility.
++                for model, constraints in instance.get_constraints():
++                    for constraint in constraints:
++                        if constraint is self:
++                            raise ValidationError(
++                                instance.unique_error_message(model, self.fields)
++                            )
++        else:
++            against = instance._get_field_value_map(meta=model._meta, exclude=exclude)
++            try:
++                if (self.condition & Exists(queryset.filter(self.condition))).check(
++                    against, using=using
++                ):
++                    raise ValidationError(self.get_violation_error_message())
++            except FieldError:
++                pass
+diff --git a/test_backward_compatibility.py b/test_backward_compatibility.py
+new file mode 100644
+index 0000000000..09bb03b4eb
+--- /dev/null
++++ b/test_backward_compatibility.py
+@@ -0,0 +1,76 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Q, CheckConstraint, UniqueConstraint
++from django.core.exceptions import ValidationError
++
++print("=== Testing backward compatibility ===\n")
++
++# Test 1: Existing code without violation_error_code should work
++print("1. Testing existing CheckConstraint usage (no violation_error_code):")
++try:
++    constraint = CheckConstraint(
++        check=Q(age__gte=18),
++        name='age_check',
++        violation_error_message='Must be 18 or older'
++    )
++    print("   ✓ CheckConstraint created successfully without violation_error_code")
++    assert constraint.violation_error_code is None
++    print("   ✓ violation_error_code defaults to None")
++except Exception as e:
++    print(f"   ✗ Error: {e}")
++
++# Test 2: Existing UniqueConstraint usage
++print("\n2. Testing existing UniqueConstraint usage (no violation_error_code):")
++try:
++    constraint = UniqueConstraint(
++        fields=['email'],
++        name='unique_email',
++        violation_error_message='Email must be unique'
++    )
++    print("   ✓ UniqueConstraint created successfully without violation_error_code")
++    assert constraint.violation_error_code is None
++    print("   ✓ violation_error_code defaults to None")
++except Exception as e:
++    print(f"   ✗ Error: {e}")
++
++# Test 3: Deconstruct doesn't include violation_error_code when not set
++print("\n3. Testing deconstruct backward compatibility:")
++constraint = CheckConstraint(
++    check=Q(value__gte=0),
++    name='test',
++    violation_error_message='Test'
++)
++path, args, kwargs = constraint.deconstruct()
++assert 'violation_error_code' not in kwargs
++print("   ✓ deconstruct doesn't include violation_error_code when not set")
++
++# Test 4: get_violation_error_message still works
++print("\n4. Testing get_violation_error_message still works:")
++msg = constraint.get_violation_error_message()
++assert msg == 'Test'
++print("   ✓ get_violation_error_message works as before")
++
++print("\n=== All backward compatibility tests passed! ===")
+diff --git a/test_comprehensive_constraint_code.py b/test_comprehensive_constraint_code.py
+new file mode 100644
+index 0000000000..b49a023077
+--- /dev/null
++++ b/test_comprehensive_constraint_code.py
+@@ -0,0 +1,129 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Q, CheckConstraint, UniqueConstraint
++from django.core.exceptions import ValidationError
++
++print("=== Testing BaseConstraint violation_error_code functionality ===\n")
++
++# Test 1: CheckConstraint with custom error code
++print("1. Testing CheckConstraint with custom error code:")
++class TestModel1(models.Model):
++    age = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            CheckConstraint(
++                check=Q(age__gte=18),
++                name='age_gte_18',
++                violation_error_message='Age must be at least 18',
++                violation_error_code='age_too_young'
++            )
++        ]
++
++instance1 = TestModel1(age=15)
++try:
++    constraint = TestModel1._meta.constraints[0]
++    constraint.validate(TestModel1, instance1)
++except ValidationError as e:
++    print(f"   ✓ ValidationError raised with code: '{e.code}'")
++    assert e.code == 'age_too_young', f"Expected 'age_too_young', got '{e.code}'"
++
++# Test 2: CheckConstraint without custom error code
++print("\n2. Testing CheckConstraint without custom error code:")
++class TestModel2(models.Model):
++    value = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            CheckConstraint(
++                check=Q(value__gte=0),
++                name='positive_value',
++                violation_error_message='Value must be positive'
++            )
++        ]
++
++instance2 = TestModel2(value=-5)
++try:
++    constraint = TestModel2._meta.constraints[0]
++    constraint.validate(TestModel2, instance2)
++except ValidationError as e:
++    print(f"   ✓ ValidationError raised with code: '{e.code}'")
++    assert e.code is None, f"Expected None, got '{e.code}'"
++
++# Test 3: Test deconstruct/reconstruct preserves violation_error_code
++print("\n3. Testing deconstruct/reconstruct preserves violation_error_code:")
++constraint = CheckConstraint(
++    check=Q(age__gte=21),
++    name='age_check',
++    violation_error_message='Must be 21 or older',
++    violation_error_code='underage'
++)
++path, args, kwargs = constraint.deconstruct()
++print(f"   Deconstructed kwargs: {kwargs}")
++assert 'violation_error_code' in kwargs, "violation_error_code not in deconstructed kwargs"
++assert kwargs['violation_error_code'] == 'underage', f"Expected 'underage', got '{kwargs['violation_error_code']}'"
++
++# Reconstruct
++reconstructed = CheckConstraint(**kwargs, check=Q(age__gte=21))
++assert reconstructed.violation_error_code == 'underage', "violation_error_code not preserved after reconstruction"
++print("   ✓ violation_error_code preserved through deconstruct/reconstruct")
++
++# Test 4: Test clone preserves violation_error_code
++print("\n4. Testing clone preserves violation_error_code:")
++cloned = constraint.clone()
++assert cloned.violation_error_code == 'underage', "violation_error_code not preserved after clone"
++print("   ✓ violation_error_code preserved through clone")
++
++# Test 5: Test get_violation_error_code method
++print("\n5. Testing get_violation_error_code method:")
++assert constraint.get_violation_error_code() == 'underage', "get_violation_error_code() returned wrong value"
++print("   ✓ get_violation_error_code() returns correct value")
++
++# Test 6: UniqueConstraint with expressions and custom error code
++print("\n6. Testing UniqueConstraint with expressions and custom error code:")
++class TestModel3(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            UniqueConstraint(
++                models.F('name'),
++                name='unique_name_expr',
++                violation_error_message='Name must be unique',
++                violation_error_code='duplicate_name'
++            )
++        ]
++
++# Note: We can't easily test UniqueConstraint validation without a real database,
++# but we can verify the constraint was created with the correct attributes
++constraint = TestModel3._meta.constraints[0]
++assert constraint.violation_error_code == 'duplicate_name', "UniqueConstraint didn't store violation_error_code"
++print("   ✓ UniqueConstraint created with correct violation_error_code")
++
++print("\n=== All tests passed! ===")
+diff --git a/test_constraint_code.py b/test_constraint_code.py
+new file mode 100644
+index 0000000000..831836e7d7
+--- /dev/null
++++ b/test_constraint_code.py
+@@ -0,0 +1,54 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Q, CheckConstraint
++from django.core.exceptions import ValidationError
++
++# Create a test model
++class TestModel(models.Model):
++    age = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            CheckConstraint(
++                check=Q(age__gte=18),
++                name='age_gte_18',
++                violation_error_message='Age must be at least 18'
++            )
++        ]
++
++# Test the current behavior
++print("Testing current behavior...")
++instance = TestModel(age=15)
++try:
++    # Get the constraint
++    constraint = TestModel._meta.constraints[0]
++    constraint.validate(TestModel, instance)
++except ValidationError as e:
++    print(f"ValidationError raised: {e}")
++    print(f"Error message: {e.message if hasattr(e, 'message') else e}")
++    print(f"Error code: {e.code if hasattr(e, 'code') else 'None'}")
++    print("Current behavior: ValidationError has no custom code")
+diff --git a/test_constraint_code_updated.py b/test_constraint_code_updated.py
+new file mode 100644
+index 0000000000..2b0c3ece4c
+--- /dev/null
++++ b/test_constraint_code_updated.py
+@@ -0,0 +1,94 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Q, CheckConstraint, UniqueConstraint
++from django.core.exceptions import ValidationError
++
++# Test 1: CheckConstraint with custom error code
++class TestModel1(models.Model):
++    age = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            CheckConstraint(
++                check=Q(age__gte=18),
++                name='age_gte_18',
++                violation_error_message='Age must be at least 18',
++                violation_error_code='age_too_young'
++            )
++        ]
++
++# Test 2: UniqueConstraint with custom error code
++class TestModel2(models.Model):
++    email = models.EmailField()
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            UniqueConstraint(
++                fields=['email'],
++                name='unique_email',
++                violation_error_message='Email must be unique',
++                violation_error_code='duplicate_email'
++            )
++        ]
++
++print("Testing CheckConstraint with custom error code...")
++instance1 = TestModel1(age=15)
++try:
++    constraint = TestModel1._meta.constraints[0]
++    constraint.validate(TestModel1, instance1)
++except ValidationError as e:
++    print(f"ValidationError raised: {e}")
++    print(f"Error message: {e.message if hasattr(e, 'message') else e}")
++    print(f"Error code: {e.code if hasattr(e, 'code') else 'None'}")
++    print(f"Expected code: 'age_too_young', Got: '{e.code if hasattr(e, 'code') else 'None'}'")
++
++print("\nTesting constraint without custom error code...")
++class TestModel3(models.Model):
++    value = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            CheckConstraint(
++                check=Q(value__gte=0),
++                name='positive_value',
++                violation_error_message='Value must be positive'
++                # No violation_error_code specified
++            )
++        ]
++
++instance3 = TestModel3(value=-5)
++try:
++    constraint = TestModel3._meta.constraints[0]
++    constraint.validate(TestModel3, instance3)
++except ValidationError as e:
++    print(f"ValidationError raised: {e}")
++    print(f"Error code: {e.code if hasattr(e, 'code') else 'None'}")
++    print(f"Expected code: None, Got: '{e.code if hasattr(e, 'code') else 'None'}'")
++
++print("\nAll tests completed!")
+diff --git a/test_final_constraint_code.py b/test_final_constraint_code.py
+new file mode 100644
+index 0000000000..81c52ceece
+--- /dev/null
++++ b/test_final_constraint_code.py
+@@ -0,0 +1,130 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Q, CheckConstraint, UniqueConstraint
++from django.core.exceptions import ValidationError
++
++print("=== Testing BaseConstraint violation_error_code functionality ===\n")
++
++# Test 1: CheckConstraint with custom error code
++print("1. Testing CheckConstraint with custom error code:")
++class TestModel1(models.Model):
++    age = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            CheckConstraint(
++                check=Q(age__gte=18),
++                name='age_gte_18',
++                violation_error_message='Age must be at least 18',
++                violation_error_code='age_too_young'
++            )
++        ]
++
++instance1 = TestModel1(age=15)
++try:
++    constraint = TestModel1._meta.constraints[0]
++    constraint.validate(TestModel1, instance1)
++except ValidationError as e:
++    print(f"   ✓ ValidationError raised with code: '{e.code}'")
++    assert e.code == 'age_too_young', f"Expected 'age_too_young', got '{e.code}'"
++
++# Test 2: CheckConstraint without custom error code
++print("\n2. Testing CheckConstraint without custom error code:")
++class TestModel2(models.Model):
++    value = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        constraints = [
++            CheckConstraint(
++                check=Q(value__gte=0),
++                name='positive_value',
++                violation_error_message='Value must be positive'
++            )
++        ]
++
++instance2 = TestModel2(value=-5)
++try:
++    constraint = TestModel2._meta.constraints[0]
++    constraint.validate(TestModel2, instance2)
++except ValidationError as e:
++    print(f"   ✓ ValidationError raised with code: '{e.code}'")
++    assert e.code is None, f"Expected None, got '{e.code}'"
++
++# Test 3: Test deconstruct preserves violation_error_code
++print("\n3. Testing deconstruct preserves violation_error_code:")
++constraint = CheckConstraint(
++    check=Q(age__gte=21),
++    name='age_check',
++    violation_error_message='Must be 21 or older',
++    violation_error_code='underage'
++)
++path, args, kwargs = constraint.deconstruct()
++assert 'violation_error_code' in kwargs, "violation_error_code not in deconstructed kwargs"
++assert kwargs['violation_error_code'] == 'underage', f"Expected 'underage', got '{kwargs['violation_error_code']}'"
++print("   ✓ violation_error_code preserved in deconstruct")
++
++# Test 4: Test clone preserves violation_error_code
++print("\n4. Testing clone preserves violation_error_code:")
++cloned = constraint.clone()
++assert cloned.violation_error_code == 'underage', "violation_error_code not preserved after clone"
++print("   ✓ violation_error_code preserved through clone")
++
++# Test 5: Test get_violation_error_code method
++print("\n5. Testing get_violation_error_code method:")
++assert constraint.get_violation_error_code() == 'underage', "get_violation_error_code() returned wrong value"
++print("   ✓ get_violation_error_code() returns correct value")
++
++# Test 6: UniqueConstraint with custom error code
++print("\n6. Testing UniqueConstraint with custom error code:")
++unique_constraint = UniqueConstraint(
++    fields=['email'],
++    name='unique_email',
++    violation_error_message='Email must be unique',
++    violation_error_code='duplicate_email'
++)
++assert unique_constraint.violation_error_code == 'duplicate_email', "UniqueConstraint didn't store violation_error_code"
++assert unique_constraint.get_violation_error_code() == 'duplicate_email', "get_violation_error_code() failed for UniqueConstraint"
++
++# Test deconstruct for UniqueConstraint
++path, args, kwargs = unique_constraint.deconstruct()
++assert 'violation_error_code' in kwargs, "violation_error_code not in UniqueConstraint deconstructed kwargs"
++assert kwargs['violation_error_code'] == 'duplicate_email', "Wrong violation_error_code in deconstructed kwargs"
++print("   ✓ UniqueConstraint works correctly with violation_error_code")
++
++# Test 7: Default behavior when violation_error_code is not in deconstruct
++print("\n7. Testing deconstruct doesn't include violation_error_code when None:")
++constraint_no_code = CheckConstraint(
++    check=Q(value__gte=0),
++    name='test_constraint',
++    violation_error_message='Test message'
++)
++path, args, kwargs = constraint_no_code.deconstruct()
++assert 'violation_error_code' not in kwargs, "violation_error_code should not be in kwargs when None"
++print("   ✓ deconstruct correctly excludes violation_error_code when None")
++
++print("\n=== All tests passed! ===")

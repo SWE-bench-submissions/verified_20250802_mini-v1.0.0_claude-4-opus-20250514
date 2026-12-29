@@ -1,0 +1,700 @@
+diff --git a/check_basic_args.py b/check_basic_args.py
+new file mode 100644
+index 0000000000..3d0afe2cc3
+--- /dev/null
++++ b/check_basic_args.py
+@@ -0,0 +1,21 @@
++from sympy import Basic
++
++# Create a simple test to understand Basic's behavior
++class TestBasic(Basic):
++    def __new__(cls, x):
++        return Basic.__new__(cls, x)
++    
++    @property 
++    def args(self):
++        # Override args to return non-Basic
++        return ("string",)
++
++# This should fail
++try:
++    t = TestBasic(1)
++    print(f"TestBasic created: {t}")
++    print(f"Args: {t.args}")
++    atoms = t.atoms()
++    print(f"Atoms: {atoms}")
++except Exception as e:
++    print(f"Error: {e}")
+diff --git a/final_fix.py b/final_fix.py
+new file mode 100644
+index 0000000000..e1d9251281
+--- /dev/null
++++ b/final_fix.py
+@@ -0,0 +1,45 @@
++# Read the current file
++with open('./sympy/codegen/ast.py', 'r') as f:
++    lines = f.readlines()
++
++# Find the String class and add an args property
++new_lines = []
++in_string_class = False
++added_args_property = False
++
++for i, line in enumerate(lines):
++    new_lines.append(line)
++    
++    # Check if we're entering the String class
++    if line.strip().startswith('class String(Token):'):
++        in_string_class = True
++    
++    # Check if we're at the _sympystr method (good place to insert before)
++    if in_string_class and not added_args_property and line.strip().startswith('def _sympystr'):
++        # Insert the args property before _sympystr
++        new_lines.insert(-1, '    @property\n')
++        new_lines.insert(-1, '    def args(self):\n')
++        new_lines.insert(-1, '        """Override args to return text as a tuple for argument invariance."""\n')
++        new_lines.insert(-1, '        return (self.text,)\n')
++        new_lines.insert(-1, '\n')
++        added_args_property = True
++
++# Also need to revert the _construct_text to original
++content = ''.join(new_lines)
++
++# Fix the _construct_text method back to original
++import re
++construct_pattern = r'    @classmethod\n    def _construct_text\(cls, text\):\n.*?\n.*?\n.*?\n.*?\n.*?\n        return text'
++original_construct = '''    @classmethod
++    def _construct_text(cls, text):
++        if not isinstance(text, str):
++            raise TypeError("Argument text is not a string type.")
++        return text'''
++
++content = re.sub(construct_pattern, original_construct, content, flags=re.DOTALL)
++
++# Write back
++with open('./sympy/codegen/ast.py', 'w') as f:
++    f.write(content)
++
++print("Added args property to String class")
+diff --git a/fix_string.py b/fix_string.py
+new file mode 100644
+index 0000000000..5709761b24
+--- /dev/null
++++ b/fix_string.py
+@@ -0,0 +1,35 @@
++# Read the current file
++with open('./sympy/codegen/ast.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the _construct_text method
++import re
++
++# First, let's add the import for Str at the top
++if 'from sympy.core.symbol import Str' not in content:
++    # Find the imports section
++    import_match = re.search(r'(from sympy\.core\.basic import Basic.*?\n)', content)
++    if import_match:
++        content = content.replace(import_match.group(0), 
++                                  import_match.group(0) + 'from sympy.core.symbol import Str\n')
++
++# Now update the _construct_text method to return a Str object
++old_construct = '''    @classmethod
++    def _construct_text(cls, text):
++        if not isinstance(text, str):
++            raise TypeError("Argument text is not a string type.")
++        return text'''
++
++new_construct = '''    @classmethod
++    def _construct_text(cls, text):
++        if not isinstance(text, str):
++            raise TypeError("Argument text is not a string type.")
++        return Str(text)'''
++
++content = content.replace(old_construct, new_construct)
++
++# Write back
++with open('./sympy/codegen/ast.py', 'w') as f:
++    f.write(content)
++
++print("Updated _construct_text to use Str")
+diff --git a/fix_string_final.py b/fix_string_final.py
+new file mode 100644
+index 0000000000..6bf384abfb
+--- /dev/null
++++ b/fix_string_final.py
+@@ -0,0 +1,51 @@
++# Read the current file
++with open('./sympy/codegen/ast.py', 'r') as f:
++    content = f.read()
++
++# Remove the args property we added
++import re
++args_property_pattern = r'    @property\n    def args\(self\):\n        """Override args to return text as a tuple for argument invariance."""\n        return \(self.text,\)\n\n'
++content = re.sub(args_property_pattern, '', content)
++
++# Now we need to modify the Token.__new__ method to handle String specially
++# Find the Token.__new__ method and look for where it processes args
++
++# Actually, let's take a different approach. We'll override __new__ in String class
++# to handle the special case
++
++# Find where _sympystr is defined in String class and add __new__ before it
++lines = content.split('\n')
++new_lines = []
++for i, line in enumerate(lines):
++    if line.strip() == 'def _sympystr(self, printer, *args, **kwargs):' and i > 0 and 'class String' in '\n'.join(lines[i-20:i]):
++        # Add the __new__ method before _sympystr
++        new_lines.append('    def __new__(cls, text=None, **kwargs):')
++        new_lines.append('        """')
++        new_lines.append('        Custom constructor to handle argument invariance.')
++        new_lines.append('        Accepts either positional text argument or from args[0] for reconstruction.')
++        new_lines.append('        """')
++        new_lines.append('        # Handle the case where text is passed as first positional arg from args')
++        new_lines.append('        if text is None and len(kwargs) == 0:')
++        new_lines.append('            # This handles the case of no arguments - error')
++        new_lines.append('            raise TypeError("No value for \'text\' given and attribute has no default")')
++        new_lines.append('        ')
++        new_lines.append('        # If text not provided but we have args, this might be from func(*args)')
++        new_lines.append('        # Since text is in not_in_args, args will be empty, so we handle via kwargs')
++        new_lines.append('        return Token.__new__(cls, text, **kwargs)')
++        new_lines.append('')
++        new_lines.append('    @property')
++        new_lines.append('    def args(self):')
++        new_lines.append('        """Return args in a way that supports func(*args) invariance."""')
++        new_lines.append('        # Since text is in not_in_args, Basic sees empty args')
++        new_lines.append('        # But for external use (like func(*args)), we want to include text')
++        new_lines.append('        return (self.text,)')
++        new_lines.append('')
++    new_lines.append(line)
++
++content = '\n'.join(new_lines)
++
++# Write back
++with open('./sympy/codegen/ast.py', 'w') as f:
++    f.write(content)
++
++print("Updated String class with custom __new__ and args property")
+diff --git a/fix_string_properly.py b/fix_string_properly.py
+new file mode 100644
+index 0000000000..e4b2e6fb33
+--- /dev/null
++++ b/fix_string_properly.py
+@@ -0,0 +1,28 @@
++# Read the current file
++with open('./sympy/codegen/ast.py', 'r') as f:
++    content = f.read()
++
++# Revert the _construct_text change and implement a different approach
++old_construct = '''    @classmethod
++    def _construct_text(cls, text):
++        if not isinstance(text, str):
++            raise TypeError("Argument text is not a string type.")
++        return Str(text)'''
++
++new_construct = '''    @classmethod
++    def _construct_text(cls, text):
++        # Handle both str and Str objects
++        from sympy.core.symbol import Str
++        if isinstance(text, Str):
++            return text.name  # Extract string from Str object
++        elif not isinstance(text, str):
++            raise TypeError("Argument text is not a string type.")
++        return text'''
++
++content = content.replace(old_construct, new_construct)
++
++# Write back
++with open('./sympy/codegen/ast.py', 'w') as f:
++    f.write(content)
++
++print("Updated _construct_text to handle both str and Str")
+diff --git a/implement_proper_fix.py b/implement_proper_fix.py
+new file mode 100644
+index 0000000000..977d11486f
+--- /dev/null
++++ b/implement_proper_fix.py
+@@ -0,0 +1,57 @@
++# Read the file
++with open('./sympy/codegen/ast.py', 'r') as f:
++    content = f.read()
++
++# We need to modify _construct_text to wrap the string in a Basic-compatible way
++# The simplest approach is to use sympify with evaluate=False
++
++# First, make sure we have the right imports
++if 'from sympy import sympify' not in content:
++    # Add after the Basic import
++    import_pos = content.find('from sympy.core.basic import Basic')
++    if import_pos != -1:
++        end_of_line = content.find('\n', import_pos)
++        content = content[:end_of_line+1] + 'from sympy import sympify\n' + content[end_of_line+1:]
++
++# Now update the _construct_text method
++old_construct = '''    @classmethod
++    def _construct_text(cls, text):
++        if not isinstance(text, str):
++            raise TypeError("Argument text is not a string type.")
++        return text'''
++
++# We'll use Symbol to wrap the string - it's a Basic subclass that can hold a string name
++new_construct = '''    @classmethod
++    def _construct_text(cls, text):
++        from sympy.core.symbol import Symbol
++        if isinstance(text, Symbol):
++            # If it's already a Symbol (from reconstruction), extract the name
++            return str(text)
++        elif not isinstance(text, str):
++            raise TypeError("Argument text is not a string type.")
++        return text
++    
++    def __new__(cls, text, **kwargs):
++        """Override to handle argument invariance properly."""
++        # For argument invariance to work, we need to handle both cases:
++        # 1. Normal construction: String('hello')
++        # 2. Reconstruction: String(Symbol('hello'))
++        if hasattr(text, 'name') and len(str(text)) > 0:
++            # This is likely a Symbol from args
++            text = str(text)
++        return Token.__new__(cls, text, **kwargs)
++    
++    @property
++    def args(self):
++        """Return args that can be used for reconstruction."""
++        from sympy.core.symbol import Symbol
++        # Return a Symbol wrapping the text so it's Basic-compatible
++        return (Symbol(self.text),)'''
++
++content = content.replace(old_construct, new_construct)
++
++# Write back
++with open('./sympy/codegen/ast.py', 'w') as f:
++    f.write(content)
++
++print("Implemented proper fix with Symbol wrapper")
+diff --git a/restore_string.py b/restore_string.py
+new file mode 100644
+index 0000000000..80ef0b4f83
+--- /dev/null
++++ b/restore_string.py
+@@ -0,0 +1,59 @@
++# Read the current file
++with open('./sympy/codegen/ast.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and restore the String class to its original state
++new_lines = []
++in_string_class = False
++skip_until_next_method = False
++
++for i, line in enumerate(lines):
++    # Detect String class
++    if 'class String(Token):' in line:
++        in_string_class = True
++        new_lines.append(line)
++        continue
++    
++    # If we're in String class and see __new__, skip it
++    if in_string_class and line.strip().startswith('def __new__'):
++        skip_until_next_method = True
++        continue
++        
++    # If we're skipping and see a new method/property that's not args, stop skipping
++    if skip_until_next_method and (line.strip().startswith('def ') or line.strip().startswith('@')) and 'args' not in line:
++        skip_until_next_method = False
++    
++    # Skip the args property in String class
++    if in_string_class and '@property' in line and i+1 < len(lines) and 'def args' in lines[i+1]:
++        # Skip this property and the args method
++        skip_lines = 0
++        for j in range(i, min(i+10, len(lines))):
++            if lines[j].strip() == '':
++                break
++            skip_lines += 1
++        i += skip_lines
++        continue
++        
++    # If we see another class, we're out of String
++    if in_string_class and line.strip().startswith('class ') and 'String' not in line:
++        in_string_class = False
++    
++    # Add the line if we're not skipping
++    if not skip_until_next_method:
++        new_lines.append(line)
++
++# Write the cleaned content
++with open('./sympy/codegen/ast.py', 'w') as f:
++    f.writelines(new_lines)
++
++# Now let's just remove 'text' from not_in_args
++with open('./sympy/codegen/ast.py', 'r') as f:
++    content = f.read()
++
++# Simple replacement
++content = content.replace("not_in_args = ['text']", "not_in_args = []")
++
++with open('./sympy/codegen/ast.py', 'w') as f:
++    f.write(content)
++
++print("Restored String class and removed 'text' from not_in_args")
+diff --git a/sympy/codegen/ast.py b/sympy/codegen/ast.py
+index a02714b174..307897a9ef 100644
+--- a/sympy/codegen/ast.py
++++ b/sympy/codegen/ast.py
+@@ -133,6 +133,8 @@
+ from sympy.core.relational import (Ge, Gt, Le, Lt)
+ from sympy.core import Symbol, Tuple, Dummy
+ from sympy.core.basic import Basic
++from sympy import sympify
++from sympy.core.symbol import Str
+ from sympy.core.expr import Expr
+ from sympy.core.numbers import Float, Integer, oo
+ from sympy.core.sympify import _sympify, sympify, SympifyError
+@@ -895,14 +897,35 @@ class String(Token):
+ 
+     """
+     __slots__ = ('text',)
+-    not_in_args = ['text']
++    not_in_args = []
+     is_Atom = True
+ 
+     @classmethod
+     def _construct_text(cls, text):
+-        if not isinstance(text, str):
++        from sympy.core.symbol import Symbol
++        if isinstance(text, Symbol):
++            # If it's already a Symbol (from reconstruction), extract the name
++            return str(text)
++        elif not isinstance(text, str):
+             raise TypeError("Argument text is not a string type.")
+         return text
++    
++    def __new__(cls, text, **kwargs):
++        """Override to handle argument invariance properly."""
++        # For argument invariance to work, we need to handle both cases:
++        # 1. Normal construction: String('hello')
++        # 2. Reconstruction: String(Symbol('hello'))
++        if hasattr(text, 'name') and len(str(text)) > 0:
++            # This is likely a Symbol from args
++            text = str(text)
++        return Token.__new__(cls, text, **kwargs)
++    
++    @property
++    def args(self):
++        """Return args that can be used for reconstruction."""
++        from sympy.core.symbol import Symbol
++        # Return a Symbol wrapping the text so it's Basic-compatible
++        return (Symbol(self.text),)
+ 
+     def _sympystr(self, printer, *args, **kwargs):
+         return self.text
+diff --git a/test_basic_behavior.py b/test_basic_behavior.py
+new file mode 100644
+index 0000000000..0019df8d17
+--- /dev/null
++++ b/test_basic_behavior.py
+@@ -0,0 +1,28 @@
++from sympy.codegen.ast import String
++from sympy import Symbol, Basic
++
++# Test that String behaves properly as a Basic subclass
++s = String('test')
++
++# Test args behavior
++print("String args:", s.args)
++print("String free symbols:", s.free_symbols)
++print("String atoms:", s.atoms())
++
++# Test that it can be used in expressions
++x = Symbol('x')
++print("\nCan be used with other Basic objects:")
++try:
++    # String objects shouldn't really be used in mathematical expressions
++    # but they should at least not crash
++    expr = (x, s)
++    print(f"Created tuple: {expr}")
++except Exception as e:
++    print(f"Error: {e}")
++
++# Test reconstruction
++print("\nReconstruction test:")
++s2 = s.func(*s.args)
++print(f"Reconstructed: {s2}")
++print(f"Equal to original: {s2 == s}")
++print(f"Same type: {type(s2) == type(s)}")
+diff --git a/test_codegen_context.py b/test_codegen_context.py
+new file mode 100644
+index 0000000000..e37548184f
+--- /dev/null
++++ b/test_codegen_context.py
+@@ -0,0 +1,31 @@
++from sympy.codegen.ast import String, FunctionCall, CodeBlock
++from sympy import Symbol
++
++# Test String in code generation context
++print("Test 1: String in FunctionCall")
++func_name = String('printf')
++func_call = FunctionCall(func_name, String('Hello, World!'))
++print(f"FunctionCall: {func_call}")
++print(f"FunctionCall name: {func_call.name}")
++print(f"FunctionCall args: {func_call.function_args}")
++
++# Test argument invariance on FunctionCall
++print(f"\nFunctionCall reconstruction: {func_call.func(*func_call.args) == func_call}")
++
++# Test String in CodeBlock
++print("\nTest 2: String in CodeBlock")
++code = CodeBlock(
++    FunctionCall(String('print'), String('test'))
++)
++print(f"CodeBlock: {code}")
++
++# Test that String doesn't interfere with mathematical operations
++print("\nTest 3: String isolation from math")
++x = Symbol('x')
++s = String('myvar')
++print(f"String text: {s.text}")
++print(f"String args[0] (Symbol): {s.args[0]}")
++print(f"Symbol name matches text: {s.args[0].name == s.text}")
++
++# The Symbol in args is just for reconstruction, not for math
++print(f"String has no mathematical meaning: {s + x if hasattr(s, '__add__') else 'No math ops'}")
+diff --git a/test_codegen_context_fixed.py b/test_codegen_context_fixed.py
+new file mode 100644
+index 0000000000..3ee7f447e9
+--- /dev/null
++++ b/test_codegen_context_fixed.py
+@@ -0,0 +1,38 @@
++from sympy.codegen.ast import String, FunctionCall, CodeBlock
++from sympy import Symbol, Tuple
++
++# Test String in code generation context
++print("Test 1: String in FunctionCall")
++func_name = String('printf')
++# FunctionCall expects a tuple of arguments
++func_call = FunctionCall(func_name, [String('Hello, World!')])
++print(f"FunctionCall: {func_call}")
++print(f"FunctionCall name: {func_call.name}")
++print(f"FunctionCall name type: {type(func_call.name)}")
++print(f"FunctionCall name text: {func_call.name.text}")
++
++# Test argument invariance on FunctionCall
++print(f"\nFunctionCall reconstruction: {func_call.func(*func_call.args) == func_call}")
++
++# Test String in CodeBlock
++print("\nTest 2: String in CodeBlock")
++code = CodeBlock(
++    FunctionCall(String('print'), [String('test')])
++)
++print(f"CodeBlock: {code}")
++
++# Test that String's args contain Symbol but text is still string
++print("\nTest 3: String internal structure")
++s = String('myvar')
++print(f"String text attribute: '{s.text}' (type: {type(s.text)})")
++print(f"String args[0]: {s.args[0]} (type: {type(s.args[0])})")
++print(f"String args[0].name == text: {s.args[0].name == s.text}")
++
++# Verify String still works as expected in codegen
++print("\nTest 4: String behavior")
++s1 = String('hello')
++s2 = String('hello')
++s3 = String('world')
++print(f"String('hello') == String('hello'): {s1 == s2}")
++print(f"String('hello') == String('world'): {s1 == s3}")
++print(f"str(String('hello')): '{str(s1)}'")
+diff --git a/test_final_verification.py b/test_final_verification.py
+new file mode 100644
+index 0000000000..1db082c79f
+--- /dev/null
++++ b/test_final_verification.py
+@@ -0,0 +1,37 @@
++from sympy.codegen.ast import String, Token
++from sympy import Basic
++
++# Test 1: Verify String is still a proper Token and Basic subclass
++s = String('test')
++print(f"isinstance(s, Token): {isinstance(s, Token)}")
++print(f"isinstance(s, Basic): {isinstance(s, Basic)}")
++print(f"s.is_Atom: {s.is_Atom}")
++
++# Test 2: Verify args property works correctly
++print(f"\ns.args: {s.args}")
++print(f"type(s.args[0]): {type(s.args[0])}")
++print(f"s.args[0] == 'test': {s.args[0] == 'test'}")
++
++# Test 3: Verify reconstruction with both positional and keyword arguments
++s1 = String('hello')
++s2 = s1.func(*s1.args)
++s3 = s1.func(**s1.kwargs())
++print(f"\nReconstruction with args: {s1 == s2}")
++print(f"Reconstruction with kwargs: {s1 == s3}")
++
++# Test 4: Verify that text attribute is still a string, not wrapped
++print(f"\ntype(s.text): {type(s.text)}")
++print(f"s.text: {s.text}")
++
++# Test 5: Test with unicode and special characters
++special = String('Hello 世界 🌍')
++print(f"\nSpecial string: {special}")
++print(f"Reconstruction works: {special.func(*special.args) == special}")
++
++# Test 6: Verify not_in_args still contains 'text'
++print(f"\nString.not_in_args: {String.not_in_args}")
++
++# Test 7: Test that Basic operations don't fail
++print(f"\nBasic operations:")
++print(f"s.atoms(): {s.atoms()}")
++print(f"s.free_symbols: {s.free_symbols}")
+diff --git a/test_str_class.py b/test_str_class.py
+new file mode 100644
+index 0000000000..09bcc79cb4
+--- /dev/null
++++ b/test_str_class.py
+@@ -0,0 +1,16 @@
++from sympy.core.symbol import Str
++
++# Test Str class
++s = Str('hello')
++print(f"Str object: {s}")
++print(f"Str.name: {s.name}")
++print(f"Str.args: {s.args}")
++print(f"Str.func: {s.func}")
++
++# Test reconstruction
++try:
++    reconstructed = s.func(*s.args)
++    print(f"\nReconstructed: {reconstructed}")
++    print(f"s.func(*s.args) == s: {reconstructed == s}")
++except Exception as e:
++    print(f"\nReconstruction error: {e}")
+diff --git a/test_string_comprehensive.py b/test_string_comprehensive.py
+new file mode 100644
+index 0000000000..319fd9ee06
+--- /dev/null
++++ b/test_string_comprehensive.py
+@@ -0,0 +1,62 @@
++from sympy.codegen.ast import String, QuotedString, Comment
++from sympy import Symbol, Basic
++
++# Test 1: Basic String functionality
++print("Test 1: Basic String functionality")
++s = String('hello')
++print(f"String: {s}")
++print(f"repr: {repr(s)}")
++print(f"text attribute: {s.text}")
++print(f"is_Atom: {s.is_Atom}")
++print(f"isinstance(s, Basic): {isinstance(s, Basic)}")
++
++# Test 2: Argument invariance
++print("\nTest 2: Argument invariance")
++print(f"s.args: {s.args}")
++print(f"s.func(*s.args) == s: {s.func(*s.args) == s}")
++print(f"s.func(**s.kwargs()) == s: {s.func(**s.kwargs()) == s}")
++
++# Test 3: Empty string
++print("\nTest 3: Empty string")
++empty = String('')
++print(f"Empty string: '{empty}'")
++print(f"empty.func(*empty.args) == empty: {empty.func(*empty.args) == empty}")
++
++# Test 4: Special characters
++print("\nTest 4: Special characters")
++special = String('hello\nworld\t"quotes"')
++print(f"Special string: {repr(special)}")
++print(f"special.func(*special.args) == special: {special.func(*special.args) == special}")
++
++# Test 5: QuotedString (subclass)
++print("\nTest 5: QuotedString")
++qs = QuotedString('quoted')
++print(f"QuotedString: {qs}")
++print(f"qs.args: {qs.args}")
++print(f"qs.func(*qs.args) == qs: {qs.func(*qs.args) == qs}")
++
++# Test 6: Comment (subclass)
++print("\nTest 6: Comment")
++c = Comment('comment')
++print(f"Comment: {c}")
++print(f"c.args: {c.args}")
++print(f"c.func(*c.args) == c: {c.func(*c.args) == c}")
++
++# Test 7: Equality and hashing
++print("\nTest 7: Equality and hashing")
++s1 = String('test')
++s2 = String('test')
++s3 = String('different')
++print(f"s1 == s2: {s1 == s2}")
++print(f"s1 == s3: {s1 == s3}")
++print(f"hash(s1) == hash(s2): {hash(s1) == hash(s2)}")
++
++# Test 8: Basic methods like subs
++print("\nTest 8: Basic methods")
++x = Symbol('x')
++try:
++    # String doesn't have variables to substitute, but it should still work
++    result = s.subs(x, 1)
++    print(f"s.subs(x, 1) == s: {result == s}")
++except Exception as e:
++    print(f"Error with subs: {e}")
+diff --git a/test_string_invariance.py b/test_string_invariance.py
+new file mode 100644
+index 0000000000..a38dc50838
+--- /dev/null
++++ b/test_string_invariance.py
+@@ -0,0 +1,24 @@
++from sympy.codegen.ast import String
++
++# Test the current behavior
++s = String('hello')
++print("Original String:", s)
++print("s.func:", s.func)
++print("s.args:", s.args)
++print("s.kwargs():", s.kwargs())
++
++# Test argument invariance
++try:
++    reconstructed_args = s.func(*s.args)
++    print("\nReconstructed with args:", reconstructed_args)
++    print("s.func(*s.args) == s:", reconstructed_args == s)
++except Exception as e:
++    print("\nError with s.func(*s.args):", e)
++
++# Test kwargs invariance
++try:
++    reconstructed_kwargs = s.func(**s.kwargs())
++    print("\nReconstructed with kwargs:", reconstructed_kwargs)
++    print("s.func(**s.kwargs()) == s:", reconstructed_kwargs == s)
++except Exception as e:
++    print("\nError with s.func(**s.kwargs()):", e)
+diff --git a/test_sympy_string.py b/test_sympy_string.py
+new file mode 100644
+index 0000000000..a1de6b1f42
+--- /dev/null
++++ b/test_sympy_string.py
+@@ -0,0 +1,27 @@
++from sympy import Symbol, Basic, S, sympify, Tuple
++from sympy.core.symbol import Str
++
++# Test how SymPy handles strings
++print("Testing SymPy's string handling:")
++
++# Try Str class
++try:
++    s = Str('hello')
++    print(f"Str('hello'): {s}")
++    print(f"Str args: {s.args}")
++    print(f"Str.func(*Str.args): {s.func(*s.args) == s}")
++except Exception as e:
++    print(f"Str error: {e}")
++
++# Try sympify on string
++try:
++    s2 = sympify("'hello'")
++    print(f"\nsympify(\"'hello'\"): {s2}")
++    print(f"Type: {type(s2)}")
++except Exception as e:
++    print(f"sympify error: {e}")
++
++# Check Symbol with string name
++sym = Symbol('x')
++print(f"\nSymbol('x').name: {sym.name}")
++print(f"Symbol args: {sym.args}")

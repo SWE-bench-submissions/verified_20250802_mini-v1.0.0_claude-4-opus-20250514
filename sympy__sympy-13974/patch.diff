@@ -1,0 +1,602 @@
+diff --git a/add_pow_expand.py b/add_pow_expand.py
+new file mode 100644
+index 0000000000..311c415814
+--- /dev/null
++++ b/add_pow_expand.py
+@@ -0,0 +1,48 @@
++# We need to add support for expanding powers in TensorProduct
++# Let's modify the TensorProduct class to handle this
++
++import re
++
++# Read the original file
++with open('./sympy/physics/quantum/tensorproduct.py', 'r') as f:
++    content = f.read()
++
++# Find where to add the new method
++# We'll add a monkey patch at the end of the file to add the method to Pow
++
++addition = '''
++
++# Monkey patch Pow to handle tensorproduct expansion
++from sympy import Pow, Mul
++def _eval_expand_tensorproduct_pow(self, **hints):
++    """Expand powers of TensorProducts."""
++    base = self.base
++    exp = self.exp
++    if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++        # Expand integer powers of TensorProducts
++        # Use Mul with evaluate=False to prevent automatic simplification
++        result = base
++        for i in range(int(exp) - 1):
++            result = Mul(result, base, evaluate=False)
++        # Now expand the resulting multiplication
++        return result._eval_expand_tensorproduct(**hints)
++    else:
++        # For non-integer powers or non-TensorProduct bases, just expand the base
++        expanded_base = base._eval_expand_tensorproduct(**hints) if hasattr(base, '_eval_expand_tensorproduct') else base
++        if expanded_base != base:
++            return expanded_base ** exp
++        else:
++            return self
++
++# Add the method to Pow class
++Pow._eval_expand_tensorproduct = _eval_expand_tensorproduct_pow
++'''
++
++# Add the monkey patch at the end of the file
++content = content.rstrip() + '\n' + addition
++
++# Write the modified content back
++with open('./sympy/physics/quantum/tensorproduct.py', 'w') as f:
++    f.write(content)
++
++print("Added _eval_expand_tensorproduct method to Pow class")
+diff --git a/debug_issue.py b/debug_issue.py
+new file mode 100644
+index 0000000000..24c3e0dad5
+--- /dev/null
++++ b/debug_issue.py
+@@ -0,0 +1,32 @@
++from sympy import Symbol, Mul
++from sympy.physics.quantum import TensorProduct as tp
++from sympy.physics.quantum import tensor_product_simp as tps
++from sympy.physics.paulialgebra import Pauli
++
++print("Debugging TensorProduct power evaluation")
++print("=" * 50)
++
++# Let's see what happens step by step
++tp1 = tp(1,1)
++print(f"tp(1,1) = {tp1}")
++print(f"type(tp1) = {type(tp1)}")
++
++# When we multiply
++mul_result = tp1 * tp1
++print(f"\ntp(1,1) * tp(1,1) = {mul_result}")
++print(f"type(mul_result) = {type(mul_result)}")
++print(f"mul_result.args = {mul_result.args}")
++
++# Let's check if it's a Pow
++from sympy import Pow
++if isinstance(mul_result, Pow):
++    print(f"It's a Pow with base={mul_result.base} and exp={mul_result.exp}")
++
++# Let's manually create the multiplication without automatic simplification
++mul_manual = Mul(tp1, tp1, evaluate=False)
++print(f"\nManual Mul(tp(1,1), tp(1,1), evaluate=False) = {mul_manual}")
++print(f"tps(mul_manual) = {tps(mul_manual)}")
++
++# Let's see what tensor_product_simp_Mul does
++from sympy.physics.quantum.tensorproduct import tensor_product_simp_Mul
++print(f"\ntensor_product_simp_Mul(mul_manual) = {tensor_product_simp_Mul(mul_manual)}")
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..0351cca6d5
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,54 @@
++from sympy import Symbol, symbols
++from sympy.physics.quantum import TensorProduct as TP
++from sympy.physics.quantum import tensor_product_simp
++from sympy.physics.quantum.qubit import Qubit, QubitBra
++from sympy.physics.quantum import OuterProduct
++from sympy.physics.paulialgebra import Pauli
++
++print("Final verification of TensorProduct power fixes")
++print("=" * 50)
++
++# Test from the original issue
++print("Original issue tests:")
++t1 = TP(1,1)*TP(1,1)
++print(f"TP(1,1)*TP(1,1) = {t1}")
++print(f"tensor_product_simp(t1) = {tensor_product_simp(t1)}")
++print(f"t1.expand(tensorproduct=True) = {t1.expand(tensorproduct=True)}")
++
++t2 = TP(1,Pauli(3))*TP(1,Pauli(3))
++print(f"\nTP(1,Pauli(3))*TP(1,Pauli(3)) = {t2}")
++print(f"tensor_product_simp(t2) = {tensor_product_simp(t2)}")
++print(f"t2.expand(tensorproduct=True) = {t2.expand(tensorproduct=True)}")
++
++# Test from test_tensor_product_simp
++print("\n\nTest from test_tensor_product_simp:")
++A = Symbol('A', commutative=False)
++B = Symbol('B', commutative=False)
++C = Symbol('C', commutative=False)
++result = tensor_product_simp(TP(A, B)*TP(B, C))
++expected = TP(A*B, B*C)
++print(f"tensor_product_simp(TP(A, B)*TP(B, C)) = {result}")
++print(f"Expected: {expected}")
++print(f"Test passes: {result == expected}")
++
++# Test from test_issue_5923
++print("\n\nTest from test_issue_5923:")
++result = TP(1, Qubit('1')*Qubit('1').dual)
++expected = TP(1, OuterProduct(Qubit(1), QubitBra(1)))
++print(f"TP(1, Qubit('1')*Qubit('1').dual) = {result}")
++print(f"Expected: {expected}")
++print(f"Test passes: {result == expected}")
++
++# Additional edge case tests
++print("\n\nAdditional edge cases:")
++# Power of 1 (should return itself)
++t3 = TP(A, B)**1
++print(f"TP(A, B)**1 = {t3}")
++print(f"tensor_product_simp(TP(A, B)**1) = {tensor_product_simp(t3)}")
++
++# Power of 0 (should return 1)
++t4 = TP(A, B)**0
++print(f"\nTP(A, B)**0 = {t4}")
++print(f"tensor_product_simp(TP(A, B)**0) = {tensor_product_simp(t4)}")
++
++print("\n\nAll tests completed!")
+diff --git a/fix_pow_expand.py b/fix_pow_expand.py
+new file mode 100644
+index 0000000000..3f474048aa
+--- /dev/null
++++ b/fix_pow_expand.py
+@@ -0,0 +1,53 @@
++# Fix the _eval_expand_tensorproduct_pow method
++
++import re
++
++# Read the original file
++with open('./sympy/physics/quantum/tensorproduct.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the problematic method
++old_method = '''def _eval_expand_tensorproduct_pow(self, **hints):
++    """Expand powers of TensorProducts."""
++    base = self.base
++    exp = self.exp
++    if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++        # Expand integer powers of TensorProducts
++        # Use Mul with evaluate=False to prevent automatic simplification
++        result = base
++        for i in range(int(exp) - 1):
++            result = Mul(result, base, evaluate=False)
++        # Now expand the resulting multiplication
++        return result._eval_expand_tensorproduct(**hints)
++    else:
++        # For non-integer powers or non-TensorProduct bases, just expand the base
++        expanded_base = base._eval_expand_tensorproduct(**hints) if hasattr(base, '_eval_expand_tensorproduct') else base
++        if expanded_base != base:
++            return expanded_base ** exp
++        else:
++            return self'''
++
++new_method = '''def _eval_expand_tensorproduct_pow(self, **hints):
++    """Expand powers of TensorProducts."""
++    base = self.base
++    exp = self.exp
++    if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++        # Expand integer powers of TensorProducts
++        # Use tensor_product_simp to handle the expansion
++        return tensor_product_simp(self)
++    else:
++        # For non-integer powers or non-TensorProduct bases, just expand the base
++        if hasattr(base, '_eval_expand_tensorproduct'):
++            expanded_base = base._eval_expand_tensorproduct(**hints)
++            if expanded_base != base:
++                return expanded_base ** exp
++        return self'''
++
++# Replace the method
++content = content.replace(old_method, new_method)
++
++# Write the modified content back
++with open('./sympy/physics/quantum/tensorproduct.py', 'w') as f:
++    f.write(content)
++
++print("Fixed _eval_expand_tensorproduct_pow method")
+diff --git a/fix_tensorproduct.py b/fix_tensorproduct.py
+new file mode 100644
+index 0000000000..3d5473da01
+--- /dev/null
++++ b/fix_tensorproduct.py
+@@ -0,0 +1,34 @@
++# This script will modify the tensor_product_simp function to handle powers properly
++
++import re
++
++# Read the original file
++with open('./sympy/physics/quantum/tensorproduct.py', 'r') as f:
++    content = f.read()
++
++# Find the tensor_product_simp function and modify it
++# We need to change the Pow case to expand powers of TensorProducts
++
++old_pow_handling = """    elif isinstance(e, Pow):
++        return tensor_product_simp(e.base) ** e.exp"""
++
++new_pow_handling = """    elif isinstance(e, Pow):
++        base = e.base
++        exp = e.exp
++        if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++            # Expand integer powers of TensorProducts
++            result = base
++            for i in range(int(exp) - 1):
++                result = result * base
++            return tensor_product_simp(result)
++        else:
++            return tensor_product_simp(base) ** exp"""
++
++# Replace the old code with the new code
++content = content.replace(old_pow_handling, new_pow_handling)
++
++# Write the modified content back
++with open('./sympy/physics/quantum/tensorproduct.py', 'w') as f:
++    f.write(content)
++
++print("Modified tensor_product_simp to handle powers of TensorProducts")
+diff --git a/fix_tensorproduct_v2.py b/fix_tensorproduct_v2.py
+new file mode 100644
+index 0000000000..92116ed233
+--- /dev/null
++++ b/fix_tensorproduct_v2.py
+@@ -0,0 +1,43 @@
++# This script will modify the tensor_product_simp function to handle powers properly
++
++import re
++
++# Read the original file
++with open('./sympy/physics/quantum/tensorproduct.py', 'r') as f:
++    content = f.read()
++
++# Find the tensor_product_simp function and modify it
++# We need to change the Pow case to expand powers of TensorProducts
++
++old_pow_handling = """    elif isinstance(e, Pow):
++        base = e.base
++        exp = e.exp
++        if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++            # Expand integer powers of TensorProducts
++            result = base
++            for i in range(int(exp) - 1):
++                result = result * base
++            return tensor_product_simp(result)
++        else:
++            return tensor_product_simp(base) ** exp"""
++
++new_pow_handling = """    elif isinstance(e, Pow):
++        base = e.base
++        exp = e.exp
++        if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++            # Expand integer powers of TensorProducts
++            result = base
++            for i in range(int(exp) - 1):
++                result = tensor_product_simp_Mul(result * base)
++            return result
++        else:
++            return tensor_product_simp(base) ** exp"""
++
++# Replace the old code with the new code
++content = content.replace(old_pow_handling, new_pow_handling)
++
++# Write the modified content back
++with open('./sympy/physics/quantum/tensorproduct.py', 'w') as f:
++    f.write(content)
++
++print("Modified tensor_product_simp to handle powers of TensorProducts (v2)")
+diff --git a/fix_tensorproduct_v3.py b/fix_tensorproduct_v3.py
+new file mode 100644
+index 0000000000..fd25b5659b
+--- /dev/null
++++ b/fix_tensorproduct_v3.py
+@@ -0,0 +1,45 @@
++# This script will modify the tensor_product_simp function to handle powers properly
++
++import re
++
++# Read the original file
++with open('./sympy/physics/quantum/tensorproduct.py', 'r') as f:
++    content = f.read()
++
++# Find the tensor_product_simp function and modify it
++# We need to change the Pow case to expand powers of TensorProducts
++
++old_pow_handling = """    elif isinstance(e, Pow):
++        base = e.base
++        exp = e.exp
++        if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++            # Expand integer powers of TensorProducts
++            result = base
++            for i in range(int(exp) - 1):
++                result = tensor_product_simp_Mul(result * base)
++            return result
++        else:
++            return tensor_product_simp(base) ** exp"""
++
++new_pow_handling = """    elif isinstance(e, Pow):
++        base = e.base
++        exp = e.exp
++        if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++            # Expand integer powers of TensorProducts
++            # We need to use Mul with evaluate=False to prevent automatic
++            # simplification back to a power
++            result = base
++            for i in range(int(exp) - 1):
++                result = tensor_product_simp_Mul(Mul(result, base, evaluate=False))
++            return result
++        else:
++            return tensor_product_simp(base) ** exp"""
++
++# Replace the old code with the new code
++content = content.replace(old_pow_handling, new_pow_handling)
++
++# Write the modified content back
++with open('./sympy/physics/quantum/tensorproduct.py', 'w') as f:
++    f.write(content)
++
++print("Modified tensor_product_simp to handle powers of TensorProducts (v3)")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..a94ae30f4c
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,29 @@
++from sympy import Symbol
++from sympy.physics.quantum import TensorProduct as tp
++from sympy.physics.quantum import tensor_product_simp as tps
++from sympy.physics.paulialgebra import Pauli
++
++print("Testing TensorProduct power evaluation issue")
++print("=" * 50)
++
++# Test case 1: tp(1,1)*tp(1,1)
++t1 = tp(1,1)*tp(1,1)
++print(f"t1 = tp(1,1)*tp(1,1) = {t1}")
++print(f"tps(t1) = {tps(t1)}")
++print(f"t1.expand(tensorproduct=True) = {t1.expand(tensorproduct=True)}")
++
++# Expected result using substitution
++a = Symbol('a', commutative=False)
++expected1 = tps(tp(1,1)*tp(1,a)).subs(a, 1)
++print(f"Expected result (using substitution): {expected1}")
++print()
++
++# Test case 2: tp(1,Pauli(3))*tp(1,Pauli(3))
++t2 = tp(1,Pauli(3))*tp(1,Pauli(3))
++print(f"t2 = tp(1,Pauli(3))*tp(1,Pauli(3)) = {t2}")
++print(f"tps(t2) = {tps(t2)}")
++print(f"t2.expand(tensorproduct=True) = {t2.expand(tensorproduct=True)}")
++
++# Expected result using substitution
++expected2 = tps(tp(1,Pauli(3))*tp(1,a)).subs(a, Pauli(3))
++print(f"Expected result (using substitution): {expected2}")
+diff --git a/sympy/physics/quantum/tensorproduct.py b/sympy/physics/quantum/tensorproduct.py
+index 9dd10d219e..a7df816b05 100644
+--- a/sympy/physics/quantum/tensorproduct.py
++++ b/sympy/physics/quantum/tensorproduct.py
+@@ -382,7 +382,18 @@ def tensor_product_simp(e, **hints):
+     if isinstance(e, Add):
+         return Add(*[tensor_product_simp(arg) for arg in e.args])
+     elif isinstance(e, Pow):
+-        return tensor_product_simp(e.base) ** e.exp
++        base = e.base
++        exp = e.exp
++        if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++            # Expand integer powers of TensorProducts
++            # We need to use Mul with evaluate=False to prevent automatic
++            # simplification back to a power
++            result = base
++            for i in range(int(exp) - 1):
++                result = tensor_product_simp_Mul(Mul(result, base, evaluate=False))
++            return result
++        else:
++            return tensor_product_simp(base) ** exp
+     elif isinstance(e, Mul):
+         return tensor_product_simp_Mul(e)
+     elif isinstance(e, Commutator):
+@@ -391,3 +402,25 @@ def tensor_product_simp(e, **hints):
+         return AntiCommutator(*[tensor_product_simp(arg) for arg in e.args])
+     else:
+         return e
++
++
++# Monkey patch Pow to handle tensorproduct expansion
++from sympy import Pow, Mul
++def _eval_expand_tensorproduct_pow(self, **hints):
++    """Expand powers of TensorProducts."""
++    base = self.base
++    exp = self.exp
++    if isinstance(base, TensorProduct) and exp.is_Integer and exp > 0:
++        # Expand integer powers of TensorProducts
++        # Use tensor_product_simp to handle the expansion
++        return tensor_product_simp(self)
++    else:
++        # For non-integer powers or non-TensorProduct bases, just expand the base
++        if hasattr(base, '_eval_expand_tensorproduct'):
++            expanded_base = base._eval_expand_tensorproduct(**hints)
++            if expanded_base != base:
++                return expanded_base ** exp
++        return self
++
++# Add the method to Pow class
++Pow._eval_expand_tensorproduct = _eval_expand_tensorproduct_pow
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..38a9e069ac
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,72 @@
++from sympy import Symbol, I
++from sympy.physics.quantum import TensorProduct as tp
++from sympy.physics.quantum import tensor_product_simp as tps
++from sympy.physics.paulialgebra import Pauli
++
++print("Comprehensive test of TensorProduct power evaluation")
++print("=" * 60)
++
++# Test 1: Basic scalar tensor products
++print("Test 1: Basic scalar tensor products")
++t1 = tp(1,1)**2
++print(f"tp(1,1)**2 = {t1}")
++print(f"tps(tp(1,1)**2) = {tps(t1)}")
++print(f"tp(1,1)**2.expand(tensorproduct=True) = {t1.expand(tensorproduct=True)}")
++print()
++
++# Test 2: Higher powers
++print("Test 2: Higher powers")
++t2 = tp(2,3)**3
++print(f"tp(2,3)**3 = {t2}")
++print(f"tps(tp(2,3)**3) = {tps(t2)}")
++print(f"tp(2,3)**3.expand(tensorproduct=True) = {t2.expand(tensorproduct=True)}")
++print()
++
++# Test 3: Non-commutative symbols
++print("Test 3: Non-commutative symbols")
++A = Symbol('A', commutative=False)
++B = Symbol('B', commutative=False)
++t3 = tp(A,B)**2
++print(f"tp(A,B)**2 = {t3}")
++print(f"tps(tp(A,B)**2) = {tps(t3)}")
++print(f"tp(A,B)**2.expand(tensorproduct=True) = {t3.expand(tensorproduct=True)}")
++print()
++
++# Test 4: Mixed commutative and non-commutative
++print("Test 4: Mixed commutative and non-commutative")
++t4 = tp(2,A)**2
++print(f"tp(2,A)**2 = {t4}")
++print(f"tps(tp(2,A)**2) = {tps(t4)}")
++print(f"tp(2,A)**2.expand(tensorproduct=True) = {t4.expand(tensorproduct=True)}")
++print()
++
++# Test 5: Complex numbers
++print("Test 5: Complex numbers")
++t5 = tp(I,1)**2
++print(f"tp(I,1)**2 = {t5}")
++print(f"tps(tp(I,1)**2) = {tps(t5)}")
++print(f"tp(I,1)**2.expand(tensorproduct=True) = {t5.expand(tensorproduct=True)}")
++print()
++
++# Test 6: Pauli matrices
++print("Test 6: Pauli matrices")
++t6 = tp(Pauli(1), Pauli(2))**2
++print(f"tp(sigma1, sigma2)**2 = {t6}")
++print(f"tps(tp(sigma1, sigma2)**2) = {tps(t6)}")
++print(f"tp(sigma1, sigma2)**2.expand(tensorproduct=True) = {t6.expand(tensorproduct=True)}")
++print()
++
++# Test 7: Non-integer powers (should not expand)
++print("Test 7: Non-integer powers (should not expand)")
++t7 = tp(A,B)**2.5
++print(f"tp(A,B)**2.5 = {t7}")
++print(f"tps(tp(A,B)**2.5) = {tps(t7)}")
++print(f"tp(A,B)**2.5.expand(tensorproduct=True) = {t7.expand(tensorproduct=True)}")
++print()
++
++# Test 8: Negative powers (should not expand)
++print("Test 8: Negative powers (should not expand)")
++t8 = tp(A,B)**(-2)
++print(f"tp(A,B)**(-2) = {t8}")
++print(f"tps(tp(A,B)**(-2)) = {tps(t8)}")
++print(f"tp(A,B)**(-2).expand(tensorproduct=True) = {t8.expand(tensorproduct=True)}")
+diff --git a/test_expand.py b/test_expand.py
+new file mode 100644
+index 0000000000..2903cdbcbb
+--- /dev/null
++++ b/test_expand.py
+@@ -0,0 +1,27 @@
++from sympy import Symbol, expand
++from sympy.physics.quantum import TensorProduct as tp
++from sympy.physics.paulialgebra import Pauli
++
++# Test expand on Pow
++tp1 = tp(1,1)
++pow_expr = tp1**2
++
++print(f"pow_expr = {pow_expr}")
++print(f"type = {type(pow_expr)}")
++
++# Try different expand options
++print(f"\nexpand(pow_expr) = {expand(pow_expr)}")
++print(f"expand(pow_expr, power_exp=True) = {expand(pow_expr, power_exp=True)}")
++print(f"expand(pow_expr, tensorproduct=True) = {expand(pow_expr, tensorproduct=True)}")
++print(f"pow_expr.expand() = {pow_expr.expand()}")
++print(f"pow_expr.expand(tensorproduct=True) = {pow_expr.expand(tensorproduct=True)}")
++
++# Check if TensorProduct has _eval_expand_tensorproduct
++print(f"\nHas _eval_expand_tensorproduct: {hasattr(tp1, '_eval_expand_tensorproduct')}")
++
++# Check what methods Pow has
++from sympy import Pow
++print(f"\nPow expand methods:")
++for attr in dir(Pow):
++    if 'expand' in attr:
++        print(f"  {attr}")
+diff --git a/test_pow_handling.py b/test_pow_handling.py
+new file mode 100644
+index 0000000000..7abdbd412b
+--- /dev/null
++++ b/test_pow_handling.py
+@@ -0,0 +1,17 @@
++from sympy import Symbol, Pow
++from sympy.physics.quantum import TensorProduct as tp
++from sympy.physics.quantum import tensor_product_simp as tps
++
++# Test the Pow handling
++tp1 = tp(1,1)
++pow_expr = tp1**2
++
++print(f"tp(1,1)**2 = {pow_expr}")
++print(f"type = {type(pow_expr)}")
++print(f"base = {pow_expr.base}")
++print(f"exp = {pow_expr.exp}")
++print(f"exp.is_Integer = {pow_expr.exp.is_Integer}")
++print(f"int(exp) = {int(pow_expr.exp)}")
++
++# Try to simplify
++print(f"\ntps(pow_expr) = {tps(pow_expr)}")
+diff --git a/test_scalar_handling.py b/test_scalar_handling.py
+new file mode 100644
+index 0000000000..0d79329dc0
+--- /dev/null
++++ b/test_scalar_handling.py
+@@ -0,0 +1,26 @@
++from sympy import Symbol, I
++from sympy.physics.quantum import TensorProduct as tp
++from sympy.physics.quantum import tensor_product_simp as tps
++
++print("Testing scalar handling in TensorProduct powers")
++print("=" * 50)
++
++# When we create tp(2,3), what happens?
++print("tp(2,3) =", tp(2,3))
++print("tp(2,3).args =", tp(2,3).args if hasattr(tp(2,3), 'args') else "Not a TensorProduct")
++print()
++
++# What about tp(I,1)?
++print("tp(I,1) =", tp(I,1))
++print("tp(I,1).args =", tp(I,1).args if hasattr(tp(I,1), 'args') else "Not a TensorProduct")
++print()
++
++# Let's see what happens with tp(1,1)
++print("tp(1,1) =", tp(1,1))
++print("tp(1,1).args =", tp(1,1).args)
++print()
++
++# Now let's manually check what tp(2,3)**3 should be
++print("Manual calculation:")
++print("tp(2,3) * tp(2,3) * tp(2,3) = tp(2*2*2, 3*3*3) = tp(8, 27) = 216")
++print("So tp(2,3)**3 being 216*1x1**3 seems wrong")

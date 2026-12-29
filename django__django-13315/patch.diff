@@ -1,0 +1,439 @@
+diff --git a/django/forms/models.py b/django/forms/models.py
+index 5d115458a1..f993bb9c98 100644
+--- a/django/forms/models.py
++++ b/django/forms/models.py
+@@ -100,7 +100,7 @@ def apply_limit_choices_to_to_formfield(formfield):
+     if hasattr(formfield, 'queryset') and hasattr(formfield, 'get_limit_choices_to'):
+         limit_choices_to = formfield.get_limit_choices_to()
+         if limit_choices_to is not None:
+-            formfield.queryset = formfield.queryset.complex_filter(limit_choices_to)
++            formfield.queryset = formfield.queryset.complex_filter(limit_choices_to).distinct()
+ 
+ 
+ def fields_for_model(model, fields=None, exclude=None, widgets=None,
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..7f0628894b
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,118 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    SECRET_KEY='test-secret-key',
++)
++
++django.setup()
++
++from django.db import models
++from django.forms import ModelForm
++
++# Create test models
++class Tag(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Book(models.Model):
++    title = models.CharField(max_length=100)
++    author = models.ForeignKey(Author, on_delete=models.CASCADE)
++    tags = models.ManyToManyField(Tag)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Review(models.Model):
++    book = models.ForeignKey(
++        Book, 
++        on_delete=models.CASCADE,
++        limit_choices_to=models.Q(tags__name__startswith='Python')
++    )
++    rating = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Tag)
++    schema_editor.create_model(Author)
++    schema_editor.create_model(Book)
++    schema_editor.create_model(Review)
++
++# Create test data
++tag1 = Tag.objects.create(name='Python')
++tag2 = Tag.objects.create(name='Python Advanced')
++tag3 = Tag.objects.create(name='JavaScript')
++
++author1 = Author.objects.create(name='John Doe')
++
++book1 = Book.objects.create(title='Python Book 1', author=author1)
++book1.tags.add(tag1, tag2)  # This book has TWO tags that match the filter
++
++book2 = Book.objects.create(title='Python Book 2', author=author1)
++book2.tags.add(tag1)  # This book has ONE tag that matches
++
++book3 = Book.objects.create(title='JS Book', author=author1)
++book3.tags.add(tag3)  # This book has NO tags that match
++
++# Create a ModelForm
++class ReviewForm(ModelForm):
++    class Meta:
++        model = Review
++        fields = ['book', 'rating']
++
++# Test the form
++form = ReviewForm()
++book_field = form.fields['book']
++
++print("SQL Query:")
++print(str(book_field.queryset.query))
++
++print("\nBooks in queryset (with count):")
++book_list = list(book_field.queryset)
++print(f"Total books returned: {len(book_list)}")
++for i, book in enumerate(book_list):
++    print(f"  {i+1}. {book.title} (ID: {book.id}) by {book.author.name}")
++
++print("\nChecking for duplicates:")
++book_ids = [book.id for book in book_list]
++unique_ids = set(book_ids)
++if len(book_ids) != len(unique_ids):
++    print("DUPLICATE BOOKS DETECTED!")
++    from collections import Counter
++    counts = Counter(book_ids)
++    for book_id, count in counts.items():
++        if count > 1:
++            book = Book.objects.get(id=book_id)
++            print(f"  - Book '{book.title}' (ID: {book_id}) appears {count} times")
++else:
++    print("No duplicates found.")
++
++# Also check the raw queryset without converting to list
++print("\nDirect queryset count:", book_field.queryset.count())
++print("Distinct queryset count:", book_field.queryset.distinct().count())
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..75e047cc01
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,147 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    SECRET_KEY='test-secret-key',
++)
++
++django.setup()
++
++from django.db import models
++from django.forms import ModelForm
++
++# Test Case 1: Multiple joins with OR conditions
++class Department(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Employee(models.Model):
++    name = models.CharField(max_length=100)
++    departments = models.ManyToManyField(Department)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Project(models.Model):
++    title = models.CharField(max_length=100)
++    lead = models.ForeignKey(Employee, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Task(models.Model):
++    project = models.ForeignKey(
++        Project,
++        on_delete=models.CASCADE,
++        limit_choices_to=models.Q(lead__departments__name='Engineering') | models.Q(lead__departments__name='Research')
++    )
++    description = models.TextField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Department)
++    schema_editor.create_model(Employee)
++    schema_editor.create_model(Project)
++    schema_editor.create_model(Task)
++
++# Create test data
++eng = Department.objects.create(name='Engineering')
++research = Department.objects.create(name='Research')
++sales = Department.objects.create(name='Sales')
++
++emp1 = Employee.objects.create(name='Alice')
++emp1.departments.add(eng, research)  # In both departments - potential for duplicates
++
++emp2 = Employee.objects.create(name='Bob')
++emp2.departments.add(eng)
++
++emp3 = Employee.objects.create(name='Charlie')
++emp3.departments.add(sales)
++
++proj1 = Project.objects.create(title='AI Project', lead=emp1)
++proj2 = Project.objects.create(title='Web Project', lead=emp2)
++proj3 = Project.objects.create(title='Sales Dashboard', lead=emp3)
++
++# Test the form
++class TaskForm(ModelForm):
++    class Meta:
++        model = Task
++        fields = ['project', 'description']
++
++form = TaskForm()
++project_field = form.fields['project']
++
++print("=== Test Case 1: OR conditions with multiple departments ===")
++print("Projects in queryset:")
++projects = list(project_field.queryset)
++print(f"Total projects: {len(projects)}")
++for proj in projects:
++    print(f"  - {proj.title} (lead: {proj.lead.name})")
++
++# Check for duplicates
++proj_ids = [p.id for p in projects]
++if len(proj_ids) != len(set(proj_ids)):
++    print("ERROR: Duplicates found!")
++else:
++    print("SUCCESS: No duplicates!")
++
++# Test Case 2: Complex nested Q objects
++class Task2(models.Model):
++    project = models.ForeignKey(
++        Project,
++        on_delete=models.CASCADE,
++        limit_choices_to=(
++            models.Q(lead__name__startswith='A') & 
++            models.Q(lead__departments__name__in=['Engineering', 'Research'])
++        )
++    )
++    description = models.TextField()
++    
++    class Meta:
++        app_label = 'test_app2'
++
++schema_editor.create_model(Task2)
++
++class Task2Form(ModelForm):
++    class Meta:
++        model = Task2
++        fields = ['project', 'description']
++
++form2 = Task2Form()
++project_field2 = form2.fields['project']
++
++print("\n=== Test Case 2: Complex nested Q objects ===")
++print("Projects in queryset:")
++projects2 = list(project_field2.queryset)
++print(f"Total projects: {len(projects2)}")
++for proj in projects2:
++    print(f"  - {proj.title} (lead: {proj.lead.name})")
++
++# Check for duplicates
++proj_ids2 = [p.id for p in projects2]
++if len(proj_ids2) != len(set(proj_ids2)):
++    print("ERROR: Duplicates found!")
++else:
++    print("SUCCESS: No duplicates!")
++
++print("\nAll comprehensive tests completed!")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..a7a7cf0994
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,143 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++    SECRET_KEY='test-secret-key',
++)
++
++django.setup()
++
++from django.db import models
++from django.forms import ModelForm
++
++# Create test models
++class Tag(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Book(models.Model):
++    title = models.CharField(max_length=100)
++    author = models.ForeignKey(Author, on_delete=models.CASCADE)
++    tags = models.ManyToManyField(Tag)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Review(models.Model):
++    book = models.ForeignKey(
++        Book, 
++        on_delete=models.CASCADE,
++        limit_choices_to=models.Q(tags__name__startswith='Python')
++    )
++    rating = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Tag)
++    schema_editor.create_model(Author)
++    schema_editor.create_model(Book)
++    schema_editor.create_model(Review)
++
++# Create test data
++tag1 = Tag.objects.create(name='Python')
++tag2 = Tag.objects.create(name='Python Advanced')
++tag3 = Tag.objects.create(name='JavaScript')
++
++author1 = Author.objects.create(name='John Doe')
++
++book1 = Book.objects.create(title='Python Book 1', author=author1)
++book1.tags.add(tag1, tag2)  # This book has TWO tags that match the filter
++
++book2 = Book.objects.create(title='Python Book 2', author=author1)
++book2.tags.add(tag1)  # This book has ONE tag that matches
++
++book3 = Book.objects.create(title='JS Book', author=author1)
++book3.tags.add(tag3)  # This book has NO tags that match
++
++# Create a ModelForm
++class ReviewForm(ModelForm):
++    class Meta:
++        model = Review
++        fields = ['book', 'rating']
++
++# Test the form
++form = ReviewForm()
++book_field = form.fields['book']
++
++print("=== Testing Fix for Duplicate Options ===")
++print("\nSQL Query:")
++print(str(book_field.queryset.query))
++
++print("\nBooks in queryset:")
++book_list = list(book_field.queryset)
++print(f"Total books returned: {len(book_list)}")
++for i, book in enumerate(book_list):
++    print(f"  {i+1}. {book.title} (ID: {book.id})")
++
++print("\nChecking for duplicates:")
++book_ids = [book.id for book in book_list]
++unique_ids = set(book_ids)
++if len(book_ids) != len(unique_ids):
++    print("ERROR: DUPLICATE BOOKS STILL DETECTED!")
++    from collections import Counter
++    counts = Counter(book_ids)
++    for book_id, count in counts.items():
++        if count > 1:
++            book = Book.objects.get(id=book_id)
++            print(f"  - Book '{book.title}' (ID: {book_id}) appears {count} times")
++else:
++    print("SUCCESS: No duplicates found!")
++
++# Test edge cases
++print("\n=== Testing Edge Cases ===")
++
++# Test with empty limit_choices_to
++class ReviewForm2(ModelForm):
++    class Meta:
++        model = Review
++        fields = ['book', 'rating']
++        
++Review._meta.get_field('book').remote_field.limit_choices_to = None
++form2 = ReviewForm2()
++print("\n1. Empty limit_choices_to - Books count:", form2.fields['book'].queryset.count())
++
++# Test with dict limit_choices_to
++Review._meta.get_field('book').remote_field.limit_choices_to = {'author__name': 'John Doe'}
++form3 = ReviewForm2()
++print("2. Dict limit_choices_to - Books count:", form3.fields['book'].queryset.count())
++
++# Test with callable limit_choices_to
++def callable_limit():
++    return models.Q(title__contains='Python')
++
++Review._meta.get_field('book').remote_field.limit_choices_to = callable_limit
++form4 = ReviewForm2()
++print("3. Callable limit_choices_to - Books count:", form4.fields['book'].queryset.count())
++
++print("\nAll tests completed!")

@@ -1,0 +1,476 @@
+diff --git a/check_formatter_offset.py b/check_formatter_offset.py
+new file mode 100644
+index 00000000..9259d174
+--- /dev/null
++++ b/check_formatter_offset.py
+@@ -0,0 +1,27 @@
++import matplotlib.pyplot as plt
++import matplotlib.ticker as ticker
++import numpy as np
++
++# Create a simple example with large numbers
++fig, ax = plt.subplots()
++x = np.linspace(0, 10, 100)
++y = x * 1e6  # Large numbers
++
++ax.plot(x, y)
++ax.yaxis.set_major_formatter(ticker.ScalarFormatter())
++
++# Force the formatter to update
++ax.figure.canvas.draw()
++
++# Check if the formatter has an offset
++formatter = ax.yaxis.get_major_formatter()
++print(f"Formatter type: {type(formatter)}")
++print(f"Has get_offset method: {hasattr(formatter, 'get_offset')}")
++if hasattr(formatter, 'get_offset'):
++    print(f"Offset value: {formatter.get_offset()}")
++
++# Check formatter attributes
++print("\nFormatter attributes related to offset:")
++for attr in dir(formatter):
++    if 'offset' in attr.lower():
++        print(f"  {attr}: {getattr(formatter, attr, 'N/A')}")
+diff --git a/final_test_pr_example.png b/final_test_pr_example.png
+new file mode 100644
+index 00000000..ad5b7ead
+Binary files /dev/null and b/final_test_pr_example.png differ
+diff --git a/final_verification.py b/final_verification.py
+new file mode 100644
+index 00000000..2408ea73
+--- /dev/null
++++ b/final_verification.py
+@@ -0,0 +1,20 @@
++# This reproduces the exact example from the PR description
++import seaborn as sns
++import seaborn.objects as so
++
++penguins = sns.load_dataset("penguins")
++penguins["body_mass_mg"] = penguins["body_mass_g"]*1000
++
++print("Creating plot with body_mass_mg values:")
++print(f"Range: {penguins['body_mass_mg'].min():.0f} to {penguins['body_mass_mg'].max():.0f}")
++
++(
++    so.Plot(
++        penguins, x="bill_length_mm", y="bill_depth_mm",
++        color="species", pointsize="body_mass_mg",
++    )
++    .add(so.Dot())
++).save("final_test_pr_example.png", dpi=100)
++
++print("\nPlot saved to final_test_pr_example.png")
++print("The legend should now show values with their multiplicative offset (e.g., '3.0 1e6' instead of just '3.0')")
+diff --git a/fix_scales.py b/fix_scales.py
+new file mode 100644
+index 00000000..02ef3a22
+--- /dev/null
++++ b/fix_scales.py
+@@ -0,0 +1,19 @@
++import re
++
++# Read the file
++with open('./seaborn/_core/scales.py', 'r') as f:
++    content = f.read()
++
++# Find the legend generation code block
++pattern = r'(        if prop\.legend:\n)(            axis\.set_view_interval\(vmin, vmax\)\n            locs = axis\.major\.locator\(\)\n            locs = locs\[\(vmin <= locs\) & \(locs <= vmax\)\]\n            labels = axis\.major\.formatter\.format_ticks\(locs\)\n            new\._legend = list\(locs\), list\(labels\))'
++
++replacement = r'\1\2\n            # Check if formatter has an offset (for large numbers)\n            if hasattr(axis.major.formatter, "get_offset"):\n                offset = axis.major.formatter.get_offset()\n                if offset:\n                    # Append offset to each label\n                    labels = [f"{label} {offset}" for label in labels]\n            new._legend = list(locs), list(labels)'
++
++# Replace the pattern
++new_content = re.sub(pattern, replacement, content)
++
++# Write back
++with open('./seaborn/_core/scales.py', 'w') as f:
++    f.write(new_content)
++
++print("Fix applied successfully")
+diff --git a/matplotlib_reference.png b/matplotlib_reference.png
+new file mode 100644
+index 00000000..17abd2dd
+Binary files /dev/null and b/matplotlib_reference.png differ
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 00000000..dc50f495
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,25 @@
++import matplotlib.pyplot as plt
++import seaborn as sns
++import seaborn.objects as so
++
++# Load the penguins dataset
++penguins = sns.load_dataset("penguins")
++penguins["body_mass_mg"] = penguins["body_mass_g"] * 1000
++
++# Create the plot that demonstrates the issue
++plot = (
++    so.Plot(
++        penguins, x="bill_length_mm", y="bill_depth_mm",
++        color="species", pointsize="body_mass_mg",
++    )
++    .add(so.Dot())
++)
++
++# Save the plot to see the issue
++plot.save("test_plot.png", dpi=100)
++print("Plot saved to test_plot.png")
++
++# Also try to print what the legend values should be
++print("\nActual body_mass_mg values range:")
++print(f"Min: {penguins['body_mass_mg'].min()}")
++print(f"Max: {penguins['body_mass_mg'].max()}")
+diff --git a/seaborn/_core/scales.py b/seaborn/_core/scales.py
+index 55874bf2..6c3f4a61 100644
+--- a/seaborn/_core/scales.py
++++ b/seaborn/_core/scales.py
+@@ -379,6 +379,12 @@ class ContinuousBase(Scale):
+             locs = axis.major.locator()
+             locs = locs[(vmin <= locs) & (locs <= vmax)]
+             labels = axis.major.formatter.format_ticks(locs)
++            # Check if formatter has an offset (for large numbers)
++            if hasattr(axis.major.formatter, "get_offset"):
++                offset = axis.major.formatter.get_offset()
++                if offset:
++                    # Append offset to each label
++                    labels = [f"{label} {offset}" for label in labels]
+             new._legend = list(locs), list(labels)
+ 
+         return new
+diff --git a/simple_test.py b/simple_test.py
+new file mode 100644
+index 00000000..e24bf163
+--- /dev/null
++++ b/simple_test.py
+@@ -0,0 +1,43 @@
++import matplotlib.pyplot as plt
++import matplotlib.ticker as ticker
++import seaborn as sns
++import seaborn.objects as so
++import numpy as np
++
++# Test the fix with a simple example
++# Create data with large values
++np.random.seed(42)
++data = {
++    'x': np.random.randn(50),
++    'y': np.random.randn(50), 
++    'large_values': np.random.uniform(3e6, 6e6, 50)
++}
++
++# Create plot using seaborn objects
++p = (
++    so.Plot(data, x='x', y='y', pointsize='large_values')
++    .add(so.Dot())
++)
++
++# Save the plot
++p.save("test_with_fix.png", dpi=100)
++print("Plot saved to test_with_fix.png")
++
++# Also test with regular matplotlib to understand expected behavior
++fig, ax = plt.subplots(figsize=(8, 6))
++scatter = ax.scatter(data['x'], data['y'], s=data['large_values']/50000, alpha=0.6)
++
++# Create a colorbar to see how matplotlib handles large number legends
++sm = plt.cm.ScalarMappable(norm=plt.Normalize(vmin=3e6, vmax=6e6))
++sm.set_array([])
++cbar = plt.colorbar(sm, ax=ax)
++cbar.set_label('Large values')
++
++plt.title("Matplotlib reference - check colorbar for offset notation")
++plt.savefig("matplotlib_reference.png", dpi=100)
++print("Matplotlib reference saved to matplotlib_reference.png")
++
++# Print what we expect to see
++print("\nExpected legend values should show:")
++print("- Values like '3.0 1e6', '4.0 1e6', '5.0 1e6', '6.0 1e6'")
++print("- Or similar notation indicating millions")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 00000000..ec065fd2
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,48 @@
++import matplotlib.pyplot as plt
++import seaborn as sns
++import seaborn.objects as so
++import numpy as np
++
++# Test 1: Small values (no offset expected)
++small_data = {
++    'x': np.random.randn(50),
++    'y': np.random.randn(50),
++    'small_values': np.random.uniform(1, 10, 50)
++}
++
++p1 = (
++    so.Plot(small_data, x='x', y='y', pointsize='small_values')
++    .add(so.Dot())
++)
++p1.save("test_small_values.png", dpi=100)
++print("Small values test saved")
++
++# Test 2: Medium values (might or might not have offset)
++medium_data = {
++    'x': np.random.randn(50),
++    'y': np.random.randn(50),
++    'medium_values': np.random.uniform(1000, 5000, 50)
++}
++
++p2 = (
++    so.Plot(medium_data, x='x', y='y', pointsize='medium_values')
++    .add(so.Dot())
++)
++p2.save("test_medium_values.png", dpi=100)
++print("Medium values test saved")
++
++# Test 3: Very large values (definitely should have offset)
++large_data = {
++    'x': np.random.randn(50),
++    'y': np.random.randn(50),
++    'very_large_values': np.random.uniform(1e9, 5e9, 50)
++}
++
++p3 = (
++    so.Plot(large_data, x='x', y='y', pointsize='very_large_values')
++    .add(so.Dot())
++)
++p3.save("test_very_large_values.png", dpi=100)
++print("Very large values test saved")
++
++print("\nAll edge case tests completed")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 00000000..5983e39c
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,48 @@
++import matplotlib.pyplot as plt
++import seaborn as sns
++import seaborn.objects as so
++import numpy as np
++
++# Test 1: Original penguins example
++penguins = sns.load_dataset("penguins")
++penguins["body_mass_mg"] = penguins["body_mass_g"] * 1000
++
++plot = (
++    so.Plot(
++        penguins, x="bill_length_mm", y="bill_depth_mm",
++        color="species", pointsize="body_mass_mg",
++    )
++    .add(so.Dot())
++)
++
++# Try to access the plot internals to see legend values
++# This is a bit hacky but helps us verify the fix
++try:
++    # Build the plot
++    plot_spec = plot._plot_spec
++    
++    # Get the scales
++    for var, scale in plot._scales.items():
++        if var == "pointsize" and hasattr(scale, '_legend'):
++            locs, labels = scale._legend
++            print(f"\nLegend for {var}:")
++            print(f"Locations: {locs[:5]}...")  # Show first 5
++            print(f"Labels: {labels[:5]}...")    # Show first 5
++except Exception as e:
++    print(f"Could not access internals: {e}")
++
++# Test 2: Create a simple plot with large numbers to verify formatter behavior
++fig, ax = plt.subplots()
++x = np.linspace(0, 10, 100)
++y = x * 1e6
++
++ax.scatter(x, y, s=y/10000)
++ax.set_ylabel("Values")
++
++# Check the y-axis formatter
++formatter = ax.yaxis.get_major_formatter()
++if hasattr(formatter, 'get_offset'):
++    print(f"\nY-axis offset: {formatter.get_offset()}")
++
++plt.savefig("test_matplotlib.png")
++print("\nMatplotlib test saved to test_matplotlib.png")
+diff --git a/test_legend_structure.py b/test_legend_structure.py
+new file mode 100644
+index 00000000..69d9b518
+--- /dev/null
++++ b/test_legend_structure.py
+@@ -0,0 +1,26 @@
++import matplotlib.pyplot as plt
++import matplotlib.ticker as ticker
++import numpy as np
++
++# Test how formatter offset works
++fig, ax = plt.subplots()
++formatter = ticker.ScalarFormatter()
++ax.yaxis.set_major_formatter(formatter)
++
++# Set up axis with large values
++ax.set_ylim(2e6, 6e6)
++ax.figure.canvas.draw()
++
++# Get ticks and labels
++locs = ax.yaxis.major.locator()
++print(f"Tick locations: {locs}")
++
++labels = formatter.format_ticks(locs)
++print(f"Formatted labels: {labels}")
++
++offset = formatter.get_offset()
++print(f"Offset: {offset}")
++
++# Check if offset is empty string or has value
++print(f"Offset is empty: {offset == ''}")
++print(f"Offset repr: {repr(offset)}")
+diff --git a/test_matplotlib.png b/test_matplotlib.png
+new file mode 100644
+index 00000000..d6f2161f
+Binary files /dev/null and b/test_matplotlib.png differ
+diff --git a/test_medium_values.png b/test_medium_values.png
+new file mode 100644
+index 00000000..931fd605
+Binary files /dev/null and b/test_medium_values.png differ
+diff --git a/test_offset_disabled.png b/test_offset_disabled.png
+new file mode 100644
+index 00000000..f069db8b
+Binary files /dev/null and b/test_offset_disabled.png differ
+diff --git a/test_offset_enabled.png b/test_offset_enabled.png
+new file mode 100644
+index 00000000..f069db8b
+Binary files /dev/null and b/test_offset_enabled.png differ
+diff --git a/test_offset_threshold_2.png b/test_offset_threshold_2.png
+new file mode 100644
+index 00000000..f069db8b
+Binary files /dev/null and b/test_offset_threshold_2.png differ
+diff --git a/test_plot.png b/test_plot.png
+new file mode 100644
+index 00000000..ad5b7ead
+Binary files /dev/null and b/test_plot.png differ
+diff --git a/test_rcparams.py b/test_rcparams.py
+new file mode 100644
+index 00000000..d5689275
+--- /dev/null
++++ b/test_rcparams.py
+@@ -0,0 +1,51 @@
++import matplotlib as mpl
++import matplotlib.pyplot as plt
++import seaborn as sns
++import seaborn.objects as so
++import numpy as np
++
++# Test with different rcParam settings as mentioned in the PR
++print("Testing with different matplotlib rcParam settings...")
++
++# Save original settings
++orig_useoffset = mpl.rcParams['axes.formatter.useoffset']
++orig_threshold = mpl.rcParams['axes.formatter.offset_threshold']
++
++# Test 1: With offset disabled
++mpl.rcParams['axes.formatter.useoffset'] = False
++data1 = {
++    'x': np.random.randn(50),
++    'y': np.random.randn(50),
++    'large': np.random.uniform(3e6, 6e6, 50)
++}
++p1 = (
++    so.Plot(data1, x='x', y='y', pointsize='large')
++    .add(so.Dot())
++)
++p1.save("test_offset_disabled.png", dpi=100)
++print("Test with offset disabled saved")
++
++# Test 2: With offset enabled (default)
++mpl.rcParams['axes.formatter.useoffset'] = True
++mpl.rcParams['axes.formatter.offset_threshold'] = 4  # default
++p2 = (
++    so.Plot(data1, x='x', y='y', pointsize='large')
++    .add(so.Dot())
++)
++p2.save("test_offset_enabled.png", dpi=100)
++print("Test with offset enabled saved")
++
++# Test 3: With different offset threshold
++mpl.rcParams['axes.formatter.offset_threshold'] = 2
++p3 = (
++    so.Plot(data1, x='x', y='y', pointsize='large')
++    .add(so.Dot())
++)
++p3.save("test_offset_threshold_2.png", dpi=100)
++print("Test with offset threshold=2 saved")
++
++# Restore original settings
++mpl.rcParams['axes.formatter.useoffset'] = orig_useoffset
++mpl.rcParams['axes.formatter.offset_threshold'] = orig_threshold
++
++print("\nAll rcParam tests completed")
+diff --git a/test_small_values.png b/test_small_values.png
+new file mode 100644
+index 00000000..3efdfbea
+Binary files /dev/null and b/test_small_values.png differ
+diff --git a/test_very_large_values.png b/test_very_large_values.png
+new file mode 100644
+index 00000000..0728b752
+Binary files /dev/null and b/test_very_large_values.png differ
+diff --git a/test_with_fix.png b/test_with_fix.png
+new file mode 100644
+index 00000000..6c425fe4
+Binary files /dev/null and b/test_with_fix.png differ
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 00000000..439c9709
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,48 @@
++import matplotlib.pyplot as plt
++import seaborn as sns
++import seaborn.objects as so
++from seaborn._core.scales import ContinuousBase
++from seaborn._core.properties import Continuous
++import pandas as pd
++import numpy as np
++
++# Create test data with large values
++data = pd.DataFrame({
++    'x': np.random.randn(100),
++    'y': np.random.randn(100),
++    'size': np.random.uniform(2e6, 6e6, 100)  # Large values in millions
++})
++
++# Create a mock setup to test the scale directly
++scale = ContinuousBase()
++prop = Continuous(legend=True)
++
++# Create a mock axis
++fig, ax = plt.subplots()
++ax.set_xlim(2e6, 6e6)
++
++# Test the scale setup
++from matplotlib.axis import Axis
++from seaborn._core.scales import PseudoAxis
++
++# Create a proper axis for testing
++test_axis = ax.xaxis
++test_axis.set_view_interval(2e6, 6e6)
++
++# Now test our scale setup with large numbers
++try:
++    result = scale._setup(data['size'], prop, test_axis)
++    if hasattr(result, '_legend'):
++        locs, labels = result._legend
++        print("Legend locations:", locs[:5] if len(locs) > 5 else locs)
++        print("Legend labels:", labels[:5] if len(labels) > 5 else labels)
++        
++        # Check if offset is included in labels
++        if any('e' in str(label) for label in labels):
++            print("\nSUCCESS: Offset information is included in legend labels!")
++        else:
++            print("\nWARNING: Labels might not include offset information")
++except Exception as e:
++    print(f"Error during test: {e}")
++    import traceback
++    traceback.print_exc()

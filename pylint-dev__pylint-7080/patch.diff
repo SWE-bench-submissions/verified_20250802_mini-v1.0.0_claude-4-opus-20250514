@@ -1,0 +1,616 @@
+diff --git a/fix_recursive_ignore.patch b/fix_recursive_ignore.patch
+new file mode 100644
+index 000000000..fff6c3978
+--- /dev/null
++++ b/fix_recursive_ignore.patch
+@@ -0,0 +1,23 @@
++--- a/pylint/lint/pylinter.py
+++++ b/pylint/lint/pylinter.py
++@@ -610,10 +610,16 @@ class PyLinter(
++                         skip_subtrees.append(root)
++                         yield root
++                     else:
++-                        yield from (
++-                            os.path.join(root, file)
++-                            for file in files
++-                            if file.endswith(".py")
++-                        )
+++                        for file in files:
+++                            if file.endswith(".py"):
+++                                filepath = os.path.join(root, file)
+++                                if not _is_ignored_file(
+++                                    filepath,
+++                                    self.config.ignore,
+++                                    self.config.ignore_patterns,
+++                                    self.config.ignore_paths,
+++                                ):
+++                                    yield filepath
++             else:
++                 yield something
+diff --git a/pylint/lint/pylinter.py b/pylint/lint/pylinter.py
+index e2bbf061e..1f93254b2 100644
+--- a/pylint/lint/pylinter.py
++++ b/pylint/lint/pylinter.py
+@@ -610,11 +610,16 @@ class PyLinter(
+                         skip_subtrees.append(root)
+                         yield root
+                     else:
+-                        yield from (
+-                            os.path.join(root, file)
+-                            for file in files
+-                            if file.endswith(".py")
+-                        )
++                        for file in files:
++                            if file.endswith(".py"):
++                                filepath = os.path.join(root, file)
++                                if not _is_ignored_file(
++                                    filepath,
++                                    self.config.ignore,
++                                    self.config.ignore_patterns,
++                                    self.config.ignore_paths,
++                                ):
++                                    yield filepath
+             else:
+                 yield something
+ 
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 000000000..7b2ffe60f
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++import os
++import subprocess
++import tempfile
++
++# Test various edge cases
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Create complex directory structure
++    os.makedirs(os.path.join(tmpdir, "src", "gen", "subdir"))
++    os.makedirs(os.path.join(tmpdir, "src", "valid"))
++    os.makedirs(os.path.join(tmpdir, "tests", "gen"))
++    
++    # Create various Python files
++    files = [
++        ("src/main.py", "# Should be checked\n"),
++        ("src/gen/generated.py", "# Should be ignored\n"),
++        ("src/gen/subdir/nested.py", "# Should be ignored\n"),
++        ("src/valid/module.py", "# Should be checked\n"),
++        ("tests/test_main.py", "# Should be checked\n"),
++        ("tests/gen/test_gen.py", "# Should be ignored\n"),
++    ]
++    
++    for filepath, content in files:
++        fullpath = os.path.join(tmpdir, filepath)
++        os.makedirs(os.path.dirname(fullpath), exist_ok=True)
++        with open(fullpath, "w") as f:
++            f.write(content)
++    
++    # Create pyproject.toml with multiple ignore patterns
++    with open(os.path.join(tmpdir, "pyproject.toml"), "w") as f:
++        f.write('''[tool.pylint.MASTER]
++ignore-paths = [
++  "^src/gen/.*$",
++  "^tests/gen/.*$",
++]
++''')
++    
++    # Run pylint
++    print("Testing edge cases with multiple ignore patterns and nested directories")
++    print("=" * 70)
++    os.chdir(tmpdir)
++    result = subprocess.run(
++        ["pylint", "--recursive=y", "."],
++        capture_output=True,
++        text=True
++    )
++    
++    # Analyze results
++    checked_files = []
++    ignored_files = []
++    
++    for filepath, _ in files:
++        if filepath in result.stdout or filepath in result.stderr:
++            checked_files.append(filepath)
++        else:
++            ignored_files.append(filepath)
++    
++    print("Files that were checked:")
++    for f in checked_files:
++        print(f"  ✓ {f}")
++    
++    print("\nFiles that were ignored:")
++    for f in ignored_files:
++        print(f"  ✗ {f}")
++    
++    # Verify correctness
++    expected_checked = ["src/main.py", "src/valid/module.py", "tests/test_main.py"]
++    expected_ignored = ["src/gen/generated.py", "src/gen/subdir/nested.py", "tests/gen/test_gen.py"]
++    
++    all_correct = True
++    for f in expected_checked:
++        if f not in checked_files:
++            print(f"\nERROR: {f} should have been checked but was ignored!")
++            all_correct = False
++    
++    for f in expected_ignored:
++        if f in checked_files:
++            print(f"\nERROR: {f} should have been ignored but was checked!")
++            all_correct = False
++    
++    if all_correct:
++        print("\n✅ All edge cases passed! The fix handles nested directories and multiple patterns correctly.")
++    else:
++        print("\n❌ Some edge cases failed!")
+diff --git a/test_edge_cases2.py b/test_edge_cases2.py
+new file mode 100644
+index 000000000..44081d0b1
+--- /dev/null
++++ b/test_edge_cases2.py
+@@ -0,0 +1,85 @@
++#!/usr/bin/env python3
++import os
++import subprocess
++import tempfile
++
++# Test various edge cases
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Create complex directory structure
++    os.makedirs(os.path.join(tmpdir, "src", "gen", "subdir"))
++    os.makedirs(os.path.join(tmpdir, "src", "valid"))
++    os.makedirs(os.path.join(tmpdir, "tests", "gen"))
++    
++    # Create various Python files
++    files = [
++        ("src/main.py", "# Should be checked\nprint('main')\n"),
++        ("src/gen/generated.py", "# Should be ignored\nprint('gen')\n"),
++        ("src/gen/subdir/nested.py", "# Should be ignored\nprint('nested')\n"),
++        ("src/valid/module.py", "# Should be checked\nprint('valid')\n"),
++        ("tests/test_main.py", "# Should be checked\nprint('test')\n"),
++        ("tests/gen/test_gen.py", "# Should be ignored\nprint('test_gen')\n"),
++    ]
++    
++    for filepath, content in files:
++        fullpath = os.path.join(tmpdir, filepath)
++        os.makedirs(os.path.dirname(fullpath), exist_ok=True)
++        with open(fullpath, "w") as f:
++            f.write(content)
++    
++    # Create pyproject.toml with multiple ignore patterns
++    with open(os.path.join(tmpdir, "pyproject.toml"), "w") as f:
++        f.write('''[tool.pylint.MASTER]
++ignore-paths = [
++  "^src/gen/.*$",
++  "^tests/gen/.*$",
++]
++''')
++    
++    # Run pylint
++    print("Testing edge cases - running pylint on src/ and tests/ separately")
++    print("=" * 70)
++    os.chdir(tmpdir)
++    
++    # Test src directory
++    print("\nChecking src/...")
++    result_src = subprocess.run(
++        ["pylint", "--recursive=y", "src/"],
++        capture_output=True,
++        text=True
++    )
++    print("STDOUT:", result_src.stdout[:200] + "..." if len(result_src.stdout) > 200 else result_src.stdout)
++    
++    # Test tests directory  
++    print("\nChecking tests/...")
++    result_tests = subprocess.run(
++        ["pylint", "--recursive=y", "tests/"],
++        capture_output=True,
++        text=True
++    )
++    print("STDOUT:", result_tests.stdout[:200] + "..." if len(result_tests.stdout) > 200 else result_tests.stdout)
++    
++    # Check what was actually checked
++    combined_output = result_src.stdout + result_tests.stdout
++    
++    print("\n" + "=" * 70)
++    print("Summary:")
++    
++    if "src/gen/generated.py" in combined_output or "src/gen/subdir/nested.py" in combined_output:
++        print("❌ ERROR: Files in src/gen/ were checked (should be ignored)")
++    else:
++        print("✅ SUCCESS: Files in src/gen/ were correctly ignored")
++        
++    if "tests/gen/test_gen.py" in combined_output:
++        print("❌ ERROR: Files in tests/gen/ were checked (should be ignored)")
++    else:
++        print("✅ SUCCESS: Files in tests/gen/ were correctly ignored")
++        
++    if "src/main.py" in combined_output and "src/valid/module.py" in combined_output:
++        print("✅ SUCCESS: Valid src files were checked")
++    else:
++        print("❌ ERROR: Some valid src files were not checked")
++        
++    if "tests/test_main.py" in combined_output:
++        print("✅ SUCCESS: Valid test files were checked")
++    else:
++        print("❌ ERROR: Valid test files were not checked")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 000000000..5b9fa9499
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,91 @@
++#!/usr/bin/env python3
++import os
++import subprocess
++import tempfile
++
++# Create a temporary directory structure
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Create src directory WITHOUT __init__.py
++    src_dir = os.path.join(tmpdir, "src")
++    os.makedirs(src_dir)
++    
++    # Create gen directory WITHOUT __init__.py
++    gen_dir = os.path.join(src_dir, "gen")
++    os.makedirs(gen_dir)
++    
++    # Create a normal Python file
++    with open(os.path.join(src_dir, "normal.py"), "w") as f:
++        f.write("# This should be checked\nprint('hello')\n")
++    
++    # Create files in gen directory that should be ignored
++    with open(os.path.join(gen_dir, "about.py"), "w") as f:
++        f.write('''#
++#
++# Empty comment lines above
++class Ui_AboutAutoSplitWidget(object):
++    def setupUi(self, AboutAutoSplitWidget):
++        self.ok_button = None
++        self.created_by_label = None
++''')
++    
++    with open(os.path.join(gen_dir, "design.py"), "w") as f:
++        f.write('''#
++#
++class Ui_MainWindow(object):
++    def setupUi(self, MainWindow):
++        pass
++''')
++    
++    # Create pyproject.toml with ignore-paths
++    with open(os.path.join(tmpdir, "pyproject.toml"), "w") as f:
++        f.write('''[tool.pylint.MASTER]
++ignore-paths = [
++  # Auto generated
++  "^src/gen/.*$",
++]
++''')
++    
++    # Run pylint with recursive option
++    print("Testing fix for --recursive=y ignoring ignore-paths")
++    print("=" * 60)
++    os.chdir(tmpdir)
++    result = subprocess.run(
++        ["pylint", "--recursive=y", "src/"],
++        capture_output=True,
++        text=True
++    )
++    
++    print("STDOUT:")
++    print(result.stdout)
++    print("\nSTDERR:")  
++    print(result.stderr)
++    
++    # Check results
++    print("\n" + "=" * 60)
++    if "gen/about.py" in result.stdout or "gen/design.py" in result.stdout:
++        print("ERROR: Files in src/gen/ are still being checked!")
++        print("The fix did not work correctly.")
++    elif "normal.py" in result.stdout:
++        print("SUCCESS: Only normal.py was checked, gen/ files were ignored!")
++        print("The fix is working correctly.")
++    else:
++        print("WARNING: No files were checked at all. Something might be wrong.")
++        
++    # Also test with a package structure (with __init__.py)
++    print("\n\nTesting with package structure (with __init__.py files)...")
++    print("=" * 60)
++    
++    # Add __init__.py files
++    open(os.path.join(src_dir, "__init__.py"), "w").close()
++    open(os.path.join(gen_dir, "__init__.py"), "w").close()
++    
++    result2 = subprocess.run(
++        ["pylint", "--recursive=y", "src/"],
++        capture_output=True,
++        text=True
++    )
++    
++    if "gen/__init__.py" in result2.stdout or "gen/about.py" in result2.stdout:
++        print("ERROR: Package src/gen/ is still being checked!")
++    else:
++        print("SUCCESS: Package src/gen/ was correctly ignored!")
+diff --git a/test_issue.py b/test_issue.py
+new file mode 100644
+index 000000000..7b05be1f3
+--- /dev/null
++++ b/test_issue.py
+@@ -0,0 +1,51 @@
++#!/usr/bin/env python3
++import os
++import subprocess
++import tempfile
++import shutil
++
++# Create a temporary directory structure
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Create src directory
++    src_dir = os.path.join(tmpdir, "src")
++    os.makedirs(src_dir)
++    
++    # Create gen directory
++    gen_dir = os.path.join(src_dir, "gen")
++    os.makedirs(gen_dir)
++    
++    # Create a normal Python file
++    with open(os.path.join(src_dir, "normal.py"), "w") as f:
++        f.write("# This should be checked\nprint('hello')\n")
++    
++    # Create a file in gen directory that should be ignored
++    with open(os.path.join(gen_dir, "generated.py"), "w") as f:
++        f.write("# This should be ignored\nprint('generated')\n")
++    
++    # Create pyproject.toml with ignore-paths
++    with open(os.path.join(tmpdir, "pyproject.toml"), "w") as f:
++        f.write('''[tool.pylint.MASTER]
++ignore-paths = [
++  "^src/gen/.*$",
++]
++''')
++    
++    # Run pylint with recursive option
++    print("Running pylint with --recursive=y...")
++    os.chdir(tmpdir)
++    result = subprocess.run(
++        ["pylint", "--recursive=y", "src/"],
++        capture_output=True,
++        text=True
++    )
++    
++    print("STDOUT:")
++    print(result.stdout)
++    print("\nSTDERR:")
++    print(result.stderr)
++    
++    # Check if gen/generated.py was incorrectly checked
++    if "src/gen/generated.py" in result.stdout or "src/gen/generated.py" in result.stderr:
++        print("\nBUG CONFIRMED: Files in src/gen/ are being checked despite ignore-paths!")
++    else:
++        print("\nNo bug found - ignore-paths seems to be working correctly")
+diff --git a/test_issue2.py b/test_issue2.py
+new file mode 100644
+index 000000000..e0dab1cf3
+--- /dev/null
++++ b/test_issue2.py
+@@ -0,0 +1,67 @@
++#!/usr/bin/env python3
++import os
++import subprocess
++import tempfile
++
++# Create a temporary directory structure
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Create src directory
++    src_dir = os.path.join(tmpdir, "src")
++    os.makedirs(src_dir)
++    
++    # Create gen directory
++    gen_dir = os.path.join(src_dir, "gen")
++    os.makedirs(gen_dir)
++    
++    # Create a normal Python file
++    with open(os.path.join(src_dir, "normal.py"), "w") as f:
++        f.write("# This should be checked\nprint('hello')\n")
++    
++    # Create files in gen directory that should be ignored (matching user's example)
++    with open(os.path.join(gen_dir, "about.py"), "w") as f:
++        f.write('''#
++#
++# Empty comment lines above
++class Ui_AboutAutoSplitWidget(object):
++    def setupUi(self, AboutAutoSplitWidget):
++        self.ok_button = None
++''')
++    
++    # Create pyproject.toml with ignore-paths
++    with open(os.path.join(tmpdir, "pyproject.toml"), "w") as f:
++        f.write('''[tool.pylint.MASTER]
++ignore-paths = [
++  # Auto generated
++  "^src/gen/.*$",
++]
++''')
++    
++    # Run pylint with recursive option
++    print("Running pylint with --recursive=y from project root...")
++    os.chdir(tmpdir)
++    result = subprocess.run(
++        ["pylint", "--recursive=y", "src/"],
++        capture_output=True,
++        text=True
++    )
++    
++    print("STDOUT:")
++    print(result.stdout)
++    print("\nSTDERR:")  
++    print(result.stderr)
++    
++    # Check if gen/about.py was incorrectly checked
++    if "gen/about.py" in result.stdout or "gen/about.py" in result.stderr:
++        print("\nBUG CONFIRMED: Files in src/gen/ are being checked despite ignore-paths!")
++    else:
++        print("\nNo bug found - ignore-paths seems to be working correctly")
++        
++    # Also try without trailing slash
++    print("\n\nTrying without trailing slash...")
++    result2 = subprocess.run(
++        ["pylint", "--recursive=y", "src"],
++        capture_output=True,
++        text=True
++    )
++    if "gen/about.py" in result2.stdout or "gen/about.py" in result2.stderr:
++        print("\nBUG CONFIRMED with 'src' (no slash): Files in src/gen/ are being checked!")
+diff --git a/test_issue3.py b/test_issue3.py
+new file mode 100644
+index 000000000..f003adabb
+--- /dev/null
++++ b/test_issue3.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++import os
++import subprocess
++import tempfile
++
++# Create a temporary directory structure
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Create src directory WITHOUT __init__.py (important!)
++    src_dir = os.path.join(tmpdir, "src")
++    os.makedirs(src_dir)
++    
++    # Create gen directory WITHOUT __init__.py
++    gen_dir = os.path.join(src_dir, "gen")
++    os.makedirs(gen_dir)
++    
++    # Create a normal Python file
++    with open(os.path.join(src_dir, "normal.py"), "w") as f:
++        f.write("# This should be checked\nprint('hello')\n")
++    
++    # Create files in gen directory that should be ignored
++    with open(os.path.join(gen_dir, "about.py"), "w") as f:
++        f.write('''#
++#
++# Empty comment lines above
++class Ui_AboutAutoSplitWidget(object):
++    def setupUi(self, AboutAutoSplitWidget):
++        self.ok_button = None
++        self.created_by_label = None
++''')
++    
++    # Create pyproject.toml with ignore-paths
++    with open(os.path.join(tmpdir, "pyproject.toml"), "w") as f:
++        f.write('''[tool.pylint.MASTER]
++ignore-paths = [
++  # Auto generated
++  "^src/gen/.*$",
++]
++''')
++    
++    # Run pylint with recursive option
++    print("Testing scenario: src/ and src/gen/ WITHOUT __init__.py files")
++    print("Running pylint with --recursive=y...")
++    os.chdir(tmpdir)
++    result = subprocess.run(
++        ["pylint", "--recursive=y", "src/"],
++        capture_output=True,
++        text=True
++    )
++    
++    print("STDOUT:")
++    print(result.stdout)
++    print("\nSTDERR:")  
++    print(result.stderr)
++    
++    # Check if gen/about.py was incorrectly checked
++    if "about.py" in result.stdout or "about.py" in result.stderr:
++        print("\nBUG CONFIRMED: Files in src/gen/ are being checked despite ignore-paths!")
++    else:
++        print("\nNo bug found - ignore-paths seems to be working correctly")
+diff --git a/test_pr_scenario.py b/test_pr_scenario.py
+new file mode 100644
+index 000000000..998fa0512
+--- /dev/null
++++ b/test_pr_scenario.py
+@@ -0,0 +1,82 @@
++#!/usr/bin/env python3
++import os
++import subprocess
++import tempfile
++
++# Replicate the exact scenario from the PR
++with tempfile.TemporaryDirectory() as tmpdir:
++    # Create directory structure matching the PR
++    os.makedirs(os.path.join(tmpdir, "src", "gen"))
++    
++    # Create a file with too many locals (matching PR example)
++    with open(os.path.join(tmpdir, "src", "region_selection.py"), "w") as f:
++        f.write('''def complex_function():
++    """A function with too many local variables."""
++    var1 = 1
++    var2 = 2
++    var3 = 3
++    var4 = 4
++    var5 = 5
++    var6 = 6
++    var7 = 7
++    var8 = 8
++    var9 = 9
++    var10 = 10
++    var11 = 11
++    var12 = 12
++    var13 = 13
++    var14 = 14
++    var15 = 15
++    var16 = 16
++    var17 = 17
++    return var1 + var17
++''')
++    
++    # Create generated files that should be ignored
++    with open(os.path.join(tmpdir, "src", "gen", "about.py"), "w") as f:
++        f.write('''#
++#
++# Empty comment lines - should trigger R2044 if checked
++class Ui_AboutAutoSplitWidget(object):
++    def setupUi(self, AboutAutoSplitWidget):  # Should trigger C0103 if checked
++        self.ok_button = None  # Should trigger W0201 if checked
++''')
++    
++    # Create pyproject.toml exactly as in PR
++    with open(os.path.join(tmpdir, "pyproject.toml"), "w") as f:
++        f.write('''[tool.pylint.MASTER]
++ignore-paths = [
++  # Auto generated
++  "^src/gen/.*$",
++]
++''')
++    
++    # Run the exact command from the PR
++    print("Replicating exact PR scenario...")
++    print("Running: pylint --recursive=y src/")
++    print("=" * 70)
++    os.chdir(tmpdir)
++    
++    result = subprocess.run(
++        ["pylint", "--recursive=y", "src/"],
++        capture_output=True,
++        text=True
++    )
++    
++    print("Output:")
++    print(result.stdout)
++    
++    print("\n" + "=" * 70)
++    print("Analysis:")
++    
++    if "too-many-locals" in result.stdout:
++        print("✅ region_selection.py was checked (found too-many-locals)")
++    else:
++        print("❌ region_selection.py was NOT checked")
++        
++    if "about.py" in result.stdout or "empty-comment" in result.stdout:
++        print("❌ ERROR: src/gen/about.py was checked (should be ignored!)")
++        print("   The bug from the PR is still present!")
++    else:
++        print("✅ SUCCESS: src/gen/about.py was correctly ignored!")
++        print("   The bug from the PR has been fixed!")

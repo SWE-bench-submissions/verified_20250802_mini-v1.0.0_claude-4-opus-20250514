@@ -1,0 +1,150 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..bc9884fa4
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,16 @@
++from sklearn.datasets import make_multilabel_classification
++from sklearn.multioutput import MultiOutputClassifier
++from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
++from sklearn.model_selection import cross_val_predict
++
++X, Y = make_multilabel_classification()
++
++mo_lda = MultiOutputClassifier(LinearDiscriminantAnalysis())
++pred = cross_val_predict(mo_lda, X, Y, cv=5) # Works fine
++print("Regular prediction works fine")
++
++try:
++    pred_proba = cross_val_predict(mo_lda, X, Y, cv=5, method='predict_proba') # Returns error
++    print("Predict proba works!")
++except AttributeError as e:
++    print(f"Error occurred: {e}")
+diff --git a/sklearn/model_selection/_validation.py b/sklearn/model_selection/_validation.py
+index 95669a212..2502a13f7 100644
+--- a/sklearn/model_selection/_validation.py
++++ b/sklearn/model_selection/_validation.py
+@@ -856,7 +856,7 @@ def _fit_and_predict(estimator, X, y, train, test, verbose, fit_params,
+     if method in ['decision_function', 'predict_proba', 'predict_log_proba']:
+         if isinstance(predictions, list):
+             predictions = [_enforce_prediction_order(
+-                estimator.classes_[i_label], predictions[i_label],
++                estimator.estimators_[i_label].classes_ if hasattr(estimator, "estimators_") else estimator.classes_[i_label], predictions[i_label],
+                 n_classes=len(set(y[:, i_label])), method=method)
+                 for i_label in range(len(predictions))]
+         else:
+diff --git a/test_edge_case.py b/test_edge_case.py
+new file mode 100644
+index 000000000..7f55a9247
+--- /dev/null
++++ b/test_edge_case.py
+@@ -0,0 +1,26 @@
++from sklearn.datasets import make_multilabel_classification
++from sklearn.multioutput import MultiOutputClassifier
++from sklearn.svm import SVC
++from sklearn.model_selection import cross_val_predict
++
++X, Y = make_multilabel_classification(n_samples=50, n_features=10, n_classes=2, n_labels=2)
++
++# Test with SVC that doesn't have predict_proba by default
++print("Testing MultiOutputClassifier with SVC (no predict_proba)...")
++mo_svc = MultiOutputClassifier(SVC())
++try:
++    pred = cross_val_predict(mo_svc, X, Y, cv=3, method='predict_proba')
++    print(f"[UNEXPECTED] This should have failed!")
++except ValueError as e:
++    print(f"[EXPECTED] Correctly raised ValueError: {e}")
++except Exception as e:
++    print(f"[FAIL] Unexpected error: {type(e).__name__}: {e}")
++
++# Test with SVC with probability=True
++print("\nTesting MultiOutputClassifier with SVC (probability=True)...")
++mo_svc_prob = MultiOutputClassifier(SVC(probability=True))
++try:
++    pred = cross_val_predict(mo_svc_prob, X, Y, cv=3, method='predict_proba')
++    print(f"[PASS] SVC with probability=True works!")
++except Exception as e:
++    print(f"[FAIL] Error: {type(e).__name__}: {e}")
+diff --git a/test_fix_comprehensive.py b/test_fix_comprehensive.py
+new file mode 100644
+index 000000000..8998d4c1a
+--- /dev/null
++++ b/test_fix_comprehensive.py
+@@ -0,0 +1,46 @@
++from sklearn.datasets import make_multilabel_classification, make_classification
++from sklearn.multioutput import MultiOutputClassifier, ClassifierChain
++from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
++from sklearn.ensemble import RandomForestClassifier
++from sklearn.model_selection import cross_val_predict
++import numpy as np
++
++print("Testing MultiOutputClassifier with predict_proba...")
++X, Y = make_multilabel_classification(n_samples=100, n_features=20, n_classes=3, n_labels=2)
++
++# Test with MultiOutputClassifier
++mo_lda = MultiOutputClassifier(LinearDiscriminantAnalysis())
++try:
++    pred_proba = cross_val_predict(mo_lda, X, Y, cv=3, method='predict_proba')
++    print(f"[PASS] MultiOutputClassifier with LDA works! Shape: {[p.shape for p in pred_proba]}")
++except Exception as e:
++    print(f"[FAIL] MultiOutputClassifier with LDA failed: {e}")
++
++# Test with different estimator
++mo_rf = MultiOutputClassifier(RandomForestClassifier(n_estimators=10))
++try:
++    pred_proba = cross_val_predict(mo_rf, X, Y, cv=3, method='predict_proba')
++    print(f"[PASS] MultiOutputClassifier with RandomForest works! Shape: {[p.shape for p in pred_proba]}")
++except Exception as e:
++    print(f"[FAIL] MultiOutputClassifier with RandomForest failed: {e}")
++
++# Test regular classifier (should still work)
++print("\nTesting regular classifier with predict_proba...")
++X_single, y_single = make_classification(n_samples=100, n_features=20, n_classes=3, n_informative=10)
++clf = LinearDiscriminantAnalysis()
++try:
++    pred_proba = cross_val_predict(clf, X_single, y_single, cv=3, method='predict_proba')
++    print(f"[PASS] Regular classifier works! Shape: {pred_proba.shape}")
++except Exception as e:
++    print(f"[FAIL] Regular classifier failed: {e}")
++
++# Test ClassifierChain (which has classes_ attribute)
++print("\nTesting ClassifierChain with predict_proba...")
++chain = ClassifierChain(LinearDiscriminantAnalysis())
++try:
++    pred_proba = cross_val_predict(chain, X, Y, cv=3, method='predict_proba')
++    print(f"[PASS] ClassifierChain works! Shape: {[p.shape for p in pred_proba]}")
++except Exception as e:
++    print(f"[FAIL] ClassifierChain failed: {e}")
++
++print("\nAll tests completed!")
+diff --git a/test_other_methods.py b/test_other_methods.py
+new file mode 100644
+index 000000000..834bf90e1
+--- /dev/null
++++ b/test_other_methods.py
+@@ -0,0 +1,25 @@
++from sklearn.datasets import make_multilabel_classification
++from sklearn.multioutput import MultiOutputClassifier
++from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
++from sklearn.linear_model import LogisticRegression
++from sklearn.model_selection import cross_val_predict
++
++X, Y = make_multilabel_classification(n_samples=100, n_features=20, n_classes=3, n_labels=2)
++
++# Test decision_function with MultiOutputClassifier
++print("Testing decision_function...")
++mo_lda = MultiOutputClassifier(LinearDiscriminantAnalysis())
++try:
++    pred = cross_val_predict(mo_lda, X, Y, cv=3, method='decision_function')
++    print(f"[PASS] decision_function works! Type: {type(pred)}, Length: {len(pred) if isinstance(pred, list) else 'N/A'}")
++except Exception as e:
++    print(f"[FAIL] decision_function failed: {e}")
++
++# Test predict_log_proba with MultiOutputClassifier
++print("\nTesting predict_log_proba...")
++mo_lr = MultiOutputClassifier(LogisticRegression(max_iter=200))
++try:
++    pred = cross_val_predict(mo_lr, X, Y, cv=3, method='predict_log_proba')
++    print(f"[PASS] predict_log_proba works! Type: {type(pred)}, Length: {len(pred) if isinstance(pred, list) else 'N/A'}")
++except Exception as e:
++    print(f"[FAIL] predict_log_proba failed: {e}")

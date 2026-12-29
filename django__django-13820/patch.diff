@@ -1,0 +1,145 @@
+diff --git a/django/db/migrations/loader.py b/django/db/migrations/loader.py
+index 95a5062ec9..3d5c87c8f5 100644
+--- a/django/db/migrations/loader.py
++++ b/django/db/migrations/loader.py
+@@ -88,9 +88,9 @@ class MigrationLoader:
+                     continue
+                 raise
+             else:
+-                # Empty directories are namespaces.
++                # Namespace packages have no __file__ and use a custom iterable for __path__.
+                 # getattr() needed on PY36 and older (replace w/attribute access).
+-                if getattr(module, '__file__', None) is None:
++                if getattr(module, '__file__', None) is None and not isinstance(module.__path__, list):
+                     self.unmigrated_apps.add(app_config.label)
+                     continue
+                 # Module is not a package (e.g. migrations.py).
+diff --git a/test_migration_loader_fix.py b/test_migration_loader_fix.py
+new file mode 100644
+index 0000000000..273f1af124
+--- /dev/null
++++ b/test_migration_loader_fix.py
+@@ -0,0 +1,76 @@
++#!/usr/bin/env python
++"""Test the migration loader fix for frozen environments."""
++
++import sys
++import types
++from unittest.mock import Mock
++
++# Create test modules with different configurations
++test_cases = [
++    {
++        "name": "Regular package with __file__",
++        "module": type('Module', (), {
++            '__file__': '/path/to/module.py',
++            '__path__': ['/path/to/module']
++        })(),
++        "should_reject": False
++    },
++    {
++        "name": "Regular package without __file__ (frozen env)",
++        "module": type('Module', (), {
++            '__file__': None,
++            '__path__': ['/path/to/module']  # List indicates regular package
++        })(),
++        "should_reject": False
++    },
++    {
++        "name": "Namespace package (custom __path__)",
++        "module": type('Module', (), {
++            '__file__': None,
++            '__path__': Mock(spec=[])  # Not a list, simulates namespace package
++        })(),
++        "should_reject": True
++    },
++    {
++        "name": "Module without __path__ (not a package)",
++        "module": type('Module', (), {
++            '__file__': '/path/to/module.py',
++            # No __path__ attribute
++        })(),
++        "should_reject": True  # Should be rejected by the hasattr check
++    }
++]
++
++# Test the fixed logic
++def test_migration_loader_logic(module):
++    """Simulates the fixed Django migration loader logic."""
++    # First check: namespace packages
++    if getattr(module, '__file__', None) is None and not isinstance(module.__path__, list):
++        return True  # Reject
++    
++    # Second check: not a package
++    if not hasattr(module, '__path__'):
++        return True  # Reject
++    
++    return False  # Accept
++
++print("Testing migration loader fix:\n")
++all_passed = True
++for test_case in test_cases:
++    module = test_case["module"]
++    expected = test_case["should_reject"]
++    actual = test_migration_loader_logic(module)
++    
++    status = "PASS" if actual == expected else "FAIL"
++    if status == "FAIL":
++        all_passed = False
++    
++    print(f"{status} {test_case['name']}:")
++    print(f"   Expected rejection: {expected}")
++    print(f"   Actual rejection: {actual}")
++    print()
++
++if all_passed:
++    print("All tests passed!")
++else:
++    print("Some tests failed!")
+diff --git a/test_namespace_check.py b/test_namespace_check.py
+new file mode 100644
+index 0000000000..3c9112d760
+--- /dev/null
++++ b/test_namespace_check.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python
++"""Test script to demonstrate the difference between namespace packages and regular packages."""
++
++import types
++
++# Simulate a regular package without __file__ (frozen environment)
++class RegularPackageWithoutFile:
++    __path__ = ['/some/path']  # Regular packages have list __path__
++    __file__ = None
++
++# Simulate a namespace package
++class NamespacePackage:
++    # In real namespace packages, __path__ is _NamespacePath, not a list
++    class _NamespacePath:
++        def __iter__(self):
++            return iter(['/some/path'])
++    
++    __path__ = _NamespacePath()
++    __file__ = None
++
++# Test current Django logic
++def current_django_check(module):
++    """Current Django check - rejects if no __file__"""
++    return getattr(module, '__file__', None) is None
++
++# Test proposed Django logic
++def proposed_django_check(module):
++    """Proposed check - rejects if no __file__ AND __path__ is not a list"""
++    return getattr(module, '__file__', None) is None and not isinstance(module.__path__, list)
++
++# Test cases
++regular_pkg = RegularPackageWithoutFile()
++namespace_pkg = NamespacePackage()
++
++print("Regular package without __file__ (frozen environment):")
++print(f"  Current Django check (rejects): {current_django_check(regular_pkg)}")
++print(f"  Proposed Django check (rejects): {proposed_django_check(regular_pkg)}")
++
++print("\nNamespace package:")
++print(f"  Current Django check (rejects): {current_django_check(namespace_pkg)}")
++print(f"  Proposed Django check (rejects): {proposed_django_check(namespace_pkg)}")

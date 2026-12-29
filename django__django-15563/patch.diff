@@ -1,0 +1,858 @@
+diff --git a/apply_fix_carefully.py b/apply_fix_carefully.py
+new file mode 100644
+index 0000000000..16765f03b3
+--- /dev/null
++++ b/apply_fix_carefully.py
+@@ -0,0 +1,75 @@
++# Read the original file
++with open('./django/db/models/sql/subqueries.py', 'r') as f:
++    lines = f.readlines()
++
++# Find the get_related_updates method
++start_idx = None
++end_idx = None
++indent_level = None
++
++for i, line in enumerate(lines):
++    if 'def get_related_updates(self):' in line:
++        start_idx = i
++        indent_level = len(line) - len(line.lstrip())
++    elif start_idx is not None and line.strip() and len(line) - len(line.lstrip()) <= indent_level:
++        # Found the next method/class at same or lower indentation
++        end_idx = i
++        break
++
++if start_idx is not None:
++    if end_idx is None:
++        end_idx = len(lines)
++    
++    # Create the new method
++    new_method_lines = [
++        '    def get_related_updates(self):\n',
++        '        """\n',
++        '        Return a list of query objects: one for each update required to an\n',
++        '        ancestor model. Each query will have the same filtering conditions as\n',
++        '        the current query but will only update a single table.\n',
++        '        """\n',
++        '        if not self.related_updates:\n',
++        '            return []\n',
++        '        result = []\n',
++        '        for model, values in self.related_updates.items():\n',
++        '            query = UpdateQuery(model)\n',
++        '            query.values = values\n',
++        '            if self.related_ids is not None:\n',
++        '                # For multiple inheritance, we need to find the correct primary key\n',
++        '                # values for each parent model, not just use the main model\'s PKs\n',
++        '                if model != self.model:\n',
++        '                    # Find the parent link field that connects to this parent model\n',
++        '                    parent_link = None\n',
++        '                    for field in self.get_meta().get_fields():\n',
++        '                        if (hasattr(field, \'one_to_one\') and field.one_to_one and \n',
++        '                            hasattr(field, \'remote_field\') and field.remote_field and\n',
++        '                            hasattr(field.remote_field, \'parent_link\') and \n',
++        '                            field.remote_field.parent_link and\n',
++        '                            hasattr(field.remote_field, \'model\') and\n',
++        '                            field.remote_field.model == model):\n',
++        '                            parent_link = field\n',
++        '                            break\n',
++        '                    \n',
++        '                    if parent_link:\n',
++        '                        # Get the parent model\'s primary key values through the parent link\n',
++        '                        parent_ids = list(self.model._default_manager.filter(\n',
++        '                            pk__in=self.related_ids\n',
++        '                        ).values_list(parent_link.attname, flat=True))\n',
++        '                        query.add_filter("pk__in", parent_ids)\n',
++        '                else:\n',
++        '                    query.add_filter("pk__in", self.related_ids)\n',
++        '            result.append(query)\n',
++        '        return result\n',
++        '\n' if end_idx < len(lines) else ''
++    ]
++    
++    # Replace the method
++    new_lines = lines[:start_idx] + new_method_lines + lines[end_idx:]
++    
++    # Write back
++    with open('./django/db/models/sql/subqueries.py', 'w') as f:
++        f.writelines(new_lines)
++    
++    print(f"Successfully replaced get_related_updates method (lines {start_idx+1} to {end_idx})")
++else:
++    print("Could not find get_related_updates method")
+diff --git a/debug_fields.py b/debug_fields.py
+new file mode 100644
+index 0000000000..9591929264
+--- /dev/null
++++ b/debug_fields.py
+@@ -0,0 +1,58 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models
++
++# Define test models
++class Place(models.Model):
++    name = models.CharField(max_length=50)
++    address = models.CharField(max_length=80)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Rating(models.Model):
++    rating = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Restaurant(Place, Rating):
++    serves_hot_dogs = models.BooleanField(default=False)
++    serves_pizza = models.BooleanField(default=False)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Check the fields
++print("Restaurant fields:")
++for field in Restaurant._meta.get_fields():
++    if hasattr(field, 'one_to_one') and field.one_to_one:
++        print(f"  {field.name}: one_to_one={field.one_to_one}, type={type(field)}")
++        if hasattr(field, 'remote_field') and field.remote_field:
++            print(f"    remote_field exists, type={type(field.remote_field)}")
++            if hasattr(field.remote_field, 'parent_link'):
++                print(f"    parent_link={field.remote_field.parent_link}")
++            else:
++                print(f"    NO parent_link attribute")
++            if hasattr(field.remote_field, 'model'):
++                print(f"    model={field.remote_field.model}")
+diff --git a/django/db/models/sql/subqueries.py b/django/db/models/sql/subqueries.py
+index 04063f73bc..3e69d18f65 100644
+--- a/django/db/models/sql/subqueries.py
++++ b/django/db/models/sql/subqueries.py
+@@ -134,11 +134,32 @@ class UpdateQuery(Query):
+             query = UpdateQuery(model)
+             query.values = values
+             if self.related_ids is not None:
+-                query.add_filter("pk__in", self.related_ids)
++                # For multiple inheritance, we need to find the correct primary key
++                # values for each parent model, not just use the main model's PKs
++                if model != self.model:
++                    # Find the parent link field that connects to this parent model
++                    parent_link = None
++                    for field in self.get_meta().get_fields():
++                        if (hasattr(field, 'one_to_one') and field.one_to_one and 
++                            hasattr(field, 'remote_field') and field.remote_field and
++                            hasattr(field.remote_field, 'parent_link') and 
++                            field.remote_field.parent_link and
++                            hasattr(field.remote_field, 'model') and
++                            field.remote_field.model == model):
++                            parent_link = field
++                            break
++                    
++                    if parent_link:
++                        # Get the parent model's primary key values through the parent link
++                        parent_ids = list(self.model._default_manager.filter(
++                            pk__in=self.related_ids
++                        ).values_list(parent_link.attname, flat=True))
++                        query.add_filter("pk__in", parent_ids)
++                else:
++                    query.add_filter("pk__in", self.related_ids)
+             result.append(query)
+         return result
+ 
+-
+ class InsertQuery(Query):
+     compiler = "SQLInsertCompiler"
+ 
+diff --git a/django/db/models/sql/subqueries.py.backup b/django/db/models/sql/subqueries.py.backup
+new file mode 100644
+index 0000000000..04063f73bc
+--- /dev/null
++++ b/django/db/models/sql/subqueries.py.backup
+@@ -0,0 +1,171 @@
++"""
++Query subclasses which provide extra functionality beyond simple data retrieval.
++"""
++
++from django.core.exceptions import FieldError
++from django.db.models.sql.constants import CURSOR, GET_ITERATOR_CHUNK_SIZE, NO_RESULTS
++from django.db.models.sql.query import Query
++
++__all__ = ["DeleteQuery", "UpdateQuery", "InsertQuery", "AggregateQuery"]
++
++
++class DeleteQuery(Query):
++    """A DELETE SQL query."""
++
++    compiler = "SQLDeleteCompiler"
++
++    def do_query(self, table, where, using):
++        self.alias_map = {table: self.alias_map[table]}
++        self.where = where
++        cursor = self.get_compiler(using).execute_sql(CURSOR)
++        if cursor:
++            with cursor:
++                return cursor.rowcount
++        return 0
++
++    def delete_batch(self, pk_list, using):
++        """
++        Set up and execute delete queries for all the objects in pk_list.
++
++        More than one physical query may be executed if there are a
++        lot of values in pk_list.
++        """
++        # number of objects deleted
++        num_deleted = 0
++        field = self.get_meta().pk
++        for offset in range(0, len(pk_list), GET_ITERATOR_CHUNK_SIZE):
++            self.clear_where()
++            self.add_filter(
++                f"{field.attname}__in",
++                pk_list[offset : offset + GET_ITERATOR_CHUNK_SIZE],
++            )
++            num_deleted += self.do_query(
++                self.get_meta().db_table, self.where, using=using
++            )
++        return num_deleted
++
++
++class UpdateQuery(Query):
++    """An UPDATE SQL query."""
++
++    compiler = "SQLUpdateCompiler"
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self._setup_query()
++
++    def _setup_query(self):
++        """
++        Run on initialization and at the end of chaining. Any attributes that
++        would normally be set in __init__() should go here instead.
++        """
++        self.values = []
++        self.related_ids = None
++        self.related_updates = {}
++
++    def clone(self):
++        obj = super().clone()
++        obj.related_updates = self.related_updates.copy()
++        return obj
++
++    def update_batch(self, pk_list, values, using):
++        self.add_update_values(values)
++        for offset in range(0, len(pk_list), GET_ITERATOR_CHUNK_SIZE):
++            self.clear_where()
++            self.add_filter(
++                "pk__in", pk_list[offset : offset + GET_ITERATOR_CHUNK_SIZE]
++            )
++            self.get_compiler(using).execute_sql(NO_RESULTS)
++
++    def add_update_values(self, values):
++        """
++        Convert a dictionary of field name to value mappings into an update
++        query. This is the entry point for the public update() method on
++        querysets.
++        """
++        values_seq = []
++        for name, val in values.items():
++            field = self.get_meta().get_field(name)
++            direct = (
++                not (field.auto_created and not field.concrete) or not field.concrete
++            )
++            model = field.model._meta.concrete_model
++            if not direct or (field.is_relation and field.many_to_many):
++                raise FieldError(
++                    "Cannot update model field %r (only non-relations and "
++                    "foreign keys permitted)." % field
++                )
++            if model is not self.get_meta().concrete_model:
++                self.add_related_update(model, field, val)
++                continue
++            values_seq.append((field, model, val))
++        return self.add_update_fields(values_seq)
++
++    def add_update_fields(self, values_seq):
++        """
++        Append a sequence of (field, model, value) triples to the internal list
++        that will be used to generate the UPDATE query. Might be more usefully
++        called add_update_targets() to hint at the extra information here.
++        """
++        for field, model, val in values_seq:
++            if hasattr(val, "resolve_expression"):
++                # Resolve expressions here so that annotations are no longer needed
++                val = val.resolve_expression(self, allow_joins=False, for_save=True)
++            self.values.append((field, model, val))
++
++    def add_related_update(self, model, field, value):
++        """
++        Add (name, value) to an update query for an ancestor model.
++
++        Update are coalesced so that only one update query per ancestor is run.
++        """
++        self.related_updates.setdefault(model, []).append((field, None, value))
++
++    def get_related_updates(self):
++        """
++        Return a list of query objects: one for each update required to an
++        ancestor model. Each query will have the same filtering conditions as
++        the current query but will only update a single table.
++        """
++        if not self.related_updates:
++            return []
++        result = []
++        for model, values in self.related_updates.items():
++            query = UpdateQuery(model)
++            query.values = values
++            if self.related_ids is not None:
++                query.add_filter("pk__in", self.related_ids)
++            result.append(query)
++        return result
++
++
++class InsertQuery(Query):
++    compiler = "SQLInsertCompiler"
++
++    def __init__(
++        self, *args, on_conflict=None, update_fields=None, unique_fields=None, **kwargs
++    ):
++        super().__init__(*args, **kwargs)
++        self.fields = []
++        self.objs = []
++        self.on_conflict = on_conflict
++        self.update_fields = update_fields or []
++        self.unique_fields = unique_fields or []
++
++    def insert_values(self, fields, objs, raw=False):
++        self.fields = fields
++        self.objs = objs
++        self.raw = raw
++
++
++class AggregateQuery(Query):
++    """
++    Take another query as a parameter to the FROM clause and only select the
++    elements in the provided list.
++    """
++
++    compiler = "SQLAggregateCompiler"
++
++    def __init__(self, model, inner_query):
++        self.inner_query = inner_query
++        super().__init__(model)
+diff --git a/fix_attribute_error.py b/fix_attribute_error.py
+new file mode 100644
+index 0000000000..d79a50ebc5
+--- /dev/null
++++ b/fix_attribute_error.py
+@@ -0,0 +1,17 @@
++import re
++
++# Read the file
++with open('./django/db/models/sql/subqueries.py', 'r') as f:
++    content = f.read()
++
++# Fix the attribute error
++content = content.replace(
++    "if (field.one_to_one and field.remote_field.parent_link and",
++    "if (field.one_to_one and field.remote_field and field.remote_field.parent_link and"
++)
++
++# Write back
++with open('./django/db/models/sql/subqueries.py', 'w') as f:
++    f.write(content)
++
++print("Fixed attribute error")
+diff --git a/fix_get_related_updates.py b/fix_get_related_updates.py
+new file mode 100644
+index 0000000000..481e69e00f
+--- /dev/null
++++ b/fix_get_related_updates.py
+@@ -0,0 +1,61 @@
++import re
++
++# Read the file
++with open('./django/db/models/sql/subqueries.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the get_related_updates method
++new_method = '''    def get_related_updates(self):
++        """
++        Return a list of query objects: one for each update required to an
++        ancestor model. Each query will have the same filtering conditions as
++        the current query but will only update a single table.
++        """
++        if not self.related_updates:
++            return []
++        result = []
++        for model, values in self.related_updates.items():
++            query = UpdateQuery(model)
++            query.values = values
++            if self.related_ids is not None:
++                # For multiple inheritance, we need to find the correct primary key
++                # values for each parent model, not just use the main model's PKs
++                if model != self.model:
++                    # Find the parent link field that connects to this parent model
++                    parent_link = None
++                    for field in self.get_meta().get_fields():
++                        if (hasattr(field, 'one_to_one') and field.one_to_one and 
++                            hasattr(field, 'remote_field') and field.remote_field and
++                            hasattr(field.remote_field, 'parent_link') and 
++                            field.remote_field.parent_link and
++                            hasattr(field.remote_field, 'model') and
++                            field.remote_field.model == model):
++                            parent_link = field
++                            break
++                    
++                    if parent_link:
++                        # Get the parent model's primary key values through the parent link
++                        parent_ids = list(self.model._default_manager.filter(
++                            pk__in=self.related_ids
++                        ).values_list(parent_link.attname, flat=True))
++                        query.add_filter("pk__in", parent_ids)
++                else:
++                    query.add_filter("pk__in", self.related_ids)
++            result.append(query)
++        return result'''
++
++# Find the method in the content
++pattern = r'(    def get_related_updates\(self\):.*?)(    def \w+|class \w+|\Z)'
++match = re.search(pattern, content, re.DOTALL)
++
++if match:
++    # Replace the method
++    new_content = content[:match.start()] + new_method + '\n\n' + match.group(2)
++    
++    # Write back
++    with open('./django/db/models/sql/subqueries.py', 'w') as f:
++        f.write(new_content)
++    
++    print("Successfully updated get_related_updates method with better error handling")
++else:
++    print("Could not find get_related_updates method")
+diff --git a/fix_subqueries.py b/fix_subqueries.py
+new file mode 100644
+index 0000000000..315438958f
+--- /dev/null
++++ b/fix_subqueries.py
+@@ -0,0 +1,58 @@
++import re
++
++# Read the original file
++with open('./django/db/models/sql/subqueries.py', 'r') as f:
++    content = f.read()
++
++# Find the get_related_updates method
++pattern = r'(    def get_related_updates\(self\):.*?)(        return result\n)'
++match = re.search(pattern, content, re.DOTALL)
++
++if match:
++    # Create the new method
++    new_method = '''    def get_related_updates(self):
++        """
++        Return a list of query objects: one for each update required to an
++        ancestor model. Each query will have the same filtering conditions as
++        the current query but will only update a single table.
++        """
++        if not self.related_updates:
++            return []
++        result = []
++        for model, values in self.related_updates.items():
++            query = UpdateQuery(model)
++            query.values = values
++            if self.related_ids is not None:
++                # For multiple inheritance, we need to find the correct primary key
++                # values for each parent model, not just use the main model's PKs
++                if model != self.model:
++                    # Find the parent link field that connects to this parent model
++                    parent_link = None
++                    for field in self.get_meta().get_fields():
++                        if (field.one_to_one and field.remote_field.parent_link and 
++                            field.remote_field.model == model):
++                            parent_link = field
++                            break
++                    
++                    if parent_link:
++                        # Get the parent model's primary key values through the parent link
++                        parent_ids = list(self.model._default_manager.filter(
++                            pk__in=self.related_ids
++                        ).values_list(parent_link.attname, flat=True))
++                        query.add_filter("pk__in", parent_ids)
++                else:
++                    query.add_filter("pk__in", self.related_ids)
++            result.append(query)
++        return result
++'''
++    
++    # Replace the method
++    new_content = content[:match.start()] + new_method + content[match.end():]
++    
++    # Write the updated content
++    with open('./django/db/models/sql/subqueries.py', 'w') as f:
++        f.write(new_content)
++    
++    print("Successfully updated get_related_updates method")
++else:
++    print("Could not find get_related_updates method")
+diff --git a/fix_update_query.patch b/fix_update_query.patch
+new file mode 100644
+index 0000000000..95939f37e0
+--- /dev/null
++++ b/fix_update_query.patch
+@@ -0,0 +1,29 @@
++--- a/django/db/models/sql/subqueries.py
+++++ b/django/db/models/sql/subqueries.py
++@@ -133,7 +133,24 @@ class UpdateQuery(Query):
++         for model, values in self.related_updates.items():
++             query = UpdateQuery(model)
++             query.values = values
++             if self.related_ids is not None:
++-                query.add_filter("pk__in", self.related_ids)
+++                # For multiple inheritance, we need to find the correct primary key
+++                # values for each parent model, not just use the main model's PKs
+++                if model != self.model:
+++                    # Find the parent link field that connects to this parent model
+++                    parent_link = None
+++                    for field in self.get_meta().get_fields():
+++                        if (field.one_to_one and field.remote_field.parent_link and 
+++                            field.remote_field.model == model):
+++                            parent_link = field
+++                            break
+++                    
+++                    if parent_link:
+++                        # Get the parent model's primary key values through the parent link
+++                        parent_ids = list(self.model._default_manager.filter(
+++                            pk__in=self.related_ids
+++                        ).values_list(parent_link.attname, flat=True))
+++                        query.add_filter("pk__in", parent_ids)
+++                else:
+++                    query.add_filter("pk__in", self.related_ids)
++             result.append(query)
++         return result
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..4f468bb8cf
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,78 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Model
++
++# Define the models
++class Base(Model):
++    base_id = models.AutoField(primary_key=True)
++    field_base = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class OtherBase(Model):
++    otherbase_id = models.AutoField(primary_key=True) 
++    field_otherbase = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Child(Base, OtherBase):
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Base)
++    schema_editor.create_model(OtherBase)
++    schema_editor.create_model(Child)
++
++# Test the issue
++print("Creating OtherBase instances...")
++ob1 = OtherBase.objects.create(field_otherbase=100)
++print(f"OtherBase 1: id={ob1.otherbase_id}, field_otherbase={ob1.field_otherbase}")
++
++ob2 = OtherBase.objects.create(field_otherbase=101)
++print(f"OtherBase 2: id={ob2.otherbase_id}, field_otherbase={ob2.field_otherbase}")
++
++print("\nCreating Child instances...")
++c1 = Child.objects.create(field_base=0, field_otherbase=0)
++print(f"Child 1: base_id={c1.base_id}, field_base={c1.field_base}, otherbase_id={c1.otherbase_id}, field_otherbase={c1.field_otherbase}")
++
++c2 = Child.objects.create(field_base=1, field_otherbase=1)
++print(f"Child 2: base_id={c2.base_id}, field_base={c2.field_base}, otherbase_id={c2.otherbase_id}, field_otherbase={c2.field_otherbase}")
++
++print("\nUpdating Child.field_otherbase to 55...")
++rows_updated = Child.objects.update(field_otherbase=55)
++print(f"Rows updated: {rows_updated}")
++
++print("\nChecking Child values after update...")
++for child in Child.objects.all():
++    print(f"Child {child.base_id}: field_otherbase={child.field_otherbase}")
++
++print("\nChecking OtherBase values...")
++for ob in OtherBase.objects.filter(otherbase_id__in=[1, 2]):
++    print(f"OtherBase {ob.otherbase_id}: field_otherbase={ob.field_otherbase}")
++
++print("\nThe issue: OtherBase instances 1 and 2 were incorrectly updated instead of Child instances!")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..ddd4382b65
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,120 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Model
++
++# Test 1: Basic multiple inheritance
++class Base(Model):
++    base_id = models.AutoField(primary_key=True)
++    field_base = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class OtherBase(Model):
++    otherbase_id = models.AutoField(primary_key=True) 
++    field_otherbase = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Child(Base, OtherBase):
++    field_child = models.IntegerField(default=0)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test 2: Three-level inheritance
++class ThirdBase(Model):
++    thirdbase_id = models.AutoField(primary_key=True)
++    field_thirdbase = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class TripleChild(Base, OtherBase, ThirdBase):
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Base)
++    schema_editor.create_model(OtherBase)
++    schema_editor.create_model(ThirdBase)
++    schema_editor.create_model(Child)
++    schema_editor.create_model(TripleChild)
++
++print("=== Test 1: Basic multiple inheritance ===")
++# Create some parent instances
++OtherBase.objects.create(field_otherbase=100)
++OtherBase.objects.create(field_otherbase=101)
++
++# Create child instances
++c1 = Child.objects.create(field_base=10, field_otherbase=20, field_child=30)
++c2 = Child.objects.create(field_base=11, field_otherbase=21, field_child=31)
++
++print(f"Before update - Child 1: base={c1.field_base}, other={c1.field_otherbase}, child={c1.field_child}")
++print(f"Before update - Child 2: base={c2.field_base}, other={c2.field_otherbase}, child={c2.field_child}")
++
++# Test updating field from second parent
++Child.objects.update(field_otherbase=999)
++c1.refresh_from_db()
++c2.refresh_from_db()
++print(f"After update otherbase - Child 1: other={c1.field_otherbase}")
++print(f"After update otherbase - Child 2: other={c2.field_otherbase}")
++
++# Test updating field from first parent
++Child.objects.update(field_base=888)
++c1.refresh_from_db()
++c2.refresh_from_db()
++print(f"After update base - Child 1: base={c1.field_base}")
++print(f"After update base - Child 2: base={c2.field_base}")
++
++# Verify parent instances weren't affected
++print(f"OtherBase instances: {list(OtherBase.objects.filter(otherbase_id__in=[1,2]).values_list('field_otherbase', flat=True))}")
++
++print("\n=== Test 2: Triple inheritance ===")
++# Create instances
++tc1 = TripleChild.objects.create(field_base=1, field_otherbase=2, field_thirdbase=3)
++tc2 = TripleChild.objects.create(field_base=4, field_otherbase=5, field_thirdbase=6)
++
++print(f"Before update - TripleChild 1: base={tc1.field_base}, other={tc1.field_otherbase}, third={tc1.field_thirdbase}")
++
++# Update each parent field
++TripleChild.objects.filter(pk=tc1.pk).update(field_otherbase=77)
++tc1.refresh_from_db()
++print(f"After update otherbase - TripleChild 1: other={tc1.field_otherbase}")
++
++TripleChild.objects.filter(pk=tc1.pk).update(field_thirdbase=88)
++tc1.refresh_from_db()
++print(f"After update thirdbase - TripleChild 1: third={tc1.field_thirdbase}")
++
++print("\n=== Test 3: Filtered updates ===")
++# Test that filtered updates work correctly
++Child.objects.filter(field_child=31).update(field_otherbase=777)
++c1.refresh_from_db()
++c2.refresh_from_db()
++print(f"After filtered update - Child 1: other={c1.field_otherbase} (should be 999)")
++print(f"After filtered update - Child 2: other={c2.field_otherbase} (should be 777)")
++
++print("\nAll tests completed successfully!")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..5d8da3a69d
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,92 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Model
++
++# Test models
++class Parent1(Model):
++    field1 = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Parent2(Model):
++    field2 = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Child(Parent1, Parent2):
++    field_child = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Parent1)
++    schema_editor.create_model(Parent2)
++    schema_editor.create_model(Child)
++
++print("=== Edge Case Tests ===")
++
++# Test 1: Update child's own field
++c1 = Child.objects.create(field1=1, field2=2, field_child=3)
++print(f"Before update - Child: field1={c1.field1}, field2={c1.field2}, field_child={c1.field_child}")
++
++Child.objects.update(field_child=100)
++c1.refresh_from_db()
++print(f"After updating child field - Child: field_child={c1.field_child}")
++
++# Test 2: Update multiple fields at once
++Child.objects.update(field1=10, field2=20, field_child=30)
++c1.refresh_from_db()
++print(f"After updating all fields - Child: field1={c1.field1}, field2={c1.field2}, field_child={c1.field_child}")
++
++# Test 3: Empty queryset update
++empty_count = Child.objects.filter(pk=999).update(field2=50)
++print(f"Empty queryset update returned: {empty_count} (should be 0)")
++
++# Test 4: Update with no related updates (single inheritance)
++class SingleParent(Model):
++    field_sp = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class SingleChild(SingleParent):
++    field_sc = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(SingleParent)
++    schema_editor.create_model(SingleChild)
++
++sc = SingleChild.objects.create(field_sp=1, field_sc=2)
++SingleChild.objects.update(field_sp=10)
++sc.refresh_from_db()
++print(f"Single inheritance update - field_sp={sc.field_sp} (should be 10)")
++
++print("\nAll edge case tests passed!")

@@ -1,0 +1,114 @@
+diff --git a/django/db/backends/sqlite3/base.py b/django/db/backends/sqlite3/base.py
+index 2eeaf98c0d..d23822c641 100644
+--- a/django/db/backends/sqlite3/base.py
++++ b/django/db/backends/sqlite3/base.py
+@@ -327,19 +327,19 @@ class DatabaseWrapper(BaseDatabaseWrapper):
+                     violations = cursor.execute('PRAGMA foreign_key_check').fetchall()
+                 else:
+                     violations = chain.from_iterable(
+-                        cursor.execute('PRAGMA foreign_key_check(%s)' % table_name).fetchall()
++                        cursor.execute('PRAGMA foreign_key_check(%s)' % self.ops.quote_name(table_name)).fetchall()
+                         for table_name in table_names
+                     )
+                 # See https://www.sqlite.org/pragma.html#pragma_foreign_key_check
+                 for table_name, rowid, referenced_table_name, foreign_key_index in violations:
+                     foreign_key = cursor.execute(
+-                        'PRAGMA foreign_key_list(%s)' % table_name
++                        'PRAGMA foreign_key_list(%s)' % self.ops.quote_name(table_name)
+                     ).fetchall()[foreign_key_index]
+                     column_name, referenced_column_name = foreign_key[3:5]
+                     primary_key_column_name = self.introspection.get_primary_key_column(cursor, table_name)
+                     primary_key_value, bad_value = cursor.execute(
+                         'SELECT %s, %s FROM %s WHERE rowid = %%s' % (
+-                            primary_key_column_name, column_name, table_name
++                            self.ops.quote_name(primary_key_column_name), self.ops.quote_name(column_name), self.ops.quote_name(table_name)
+                         ),
+                         (rowid,),
+                     ).fetchone()
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..924f579f6d
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,24 @@
++import sqlite3
++
++# Create a test database
++conn = sqlite3.connect(':memory:')
++cursor = conn.cursor()
++
++# Create a table with a reserved keyword name
++cursor.execute('CREATE TABLE "order" (id INTEGER PRIMARY KEY, name TEXT)')
++
++# Try the problematic PRAGMA command without quotes
++try:
++    cursor.execute('PRAGMA foreign_key_check(order)')
++    print("Without quotes: Success (unexpected)")
++except sqlite3.OperationalError as e:
++    print(f"Without quotes: Failed with error: {e}")
++
++# Try with proper quotes
++try:
++    cursor.execute('PRAGMA foreign_key_check("order")')
++    print("With quotes: Success")
++except sqlite3.OperationalError as e:
++    print(f"With quotes: Failed with error: {e}")
++
++conn.close()
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..d9413ddc97
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,51 @@
++# Simulate the fixed Django code
++class MockOps:
++    def quote_name(self, name):
++        if name.startswith('"') and name.endswith('"'):
++            return name
++        return '"%s"' % name
++
++# Test the fix
++ops = MockOps()
++table_name = "order"  # SQL keyword
++
++# Test PRAGMA foreign_key_check
++pragma_check = 'PRAGMA foreign_key_check(%s)' % ops.quote_name(table_name)
++print(f"PRAGMA foreign_key_check: {pragma_check}")
++
++# Test PRAGMA foreign_key_list
++pragma_list = 'PRAGMA foreign_key_list(%s)' % ops.quote_name(table_name)
++print(f"PRAGMA foreign_key_list: {pragma_list}")
++
++# Test SELECT statement
++primary_key_column_name = "id"
++column_name = "user_id"
++select_stmt = 'SELECT %s, %s FROM %s WHERE rowid = %%s' % (
++    ops.quote_name(primary_key_column_name), 
++    ops.quote_name(column_name), 
++    ops.quote_name(table_name)
++)
++print(f"SELECT statement: {select_stmt}")
++
++# Test with SQLite
++import sqlite3
++conn = sqlite3.connect(':memory:')
++cursor = conn.cursor()
++
++# Create table with reserved keyword name
++cursor.execute('CREATE TABLE "order" (id INTEGER PRIMARY KEY, user_id INTEGER)')
++
++# Test the statements
++try:
++    cursor.execute(pragma_check)
++    print("PRAGMA foreign_key_check: Success")
++except Exception as e:
++    print(f"PRAGMA foreign_key_check: Failed - {e}")
++
++try:
++    cursor.execute(pragma_list)
++    print("PRAGMA foreign_key_list: Success")
++except Exception as e:
++    print(f"PRAGMA foreign_key_list: Failed - {e}")
++
++conn.close()

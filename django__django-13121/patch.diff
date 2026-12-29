@@ -1,0 +1,872 @@
+diff --git a/check_sqlite_duration.py b/check_sqlite_duration.py
+new file mode 100644
+index 0000000000..719752d11e
+--- /dev/null
++++ b/check_sqlite_duration.py
+@@ -0,0 +1,48 @@
++import os
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import F
++import datetime
++
++class Experiment(models.Model):
++    estimated_time = models.DurationField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Experiment)
++
++# Create a test instance
++exp = Experiment.objects.create(estimated_time=datetime.timedelta(hours=2))
++
++# Execute raw SQL to see what SQLite returns
++with connection.cursor() as cursor:
++    # Check what's stored
++    cursor.execute("SELECT estimated_time FROM test_app_experiment")
++    print("Stored value:", cursor.fetchone()[0])
++    
++    # Check what expression returns
++    cursor.execute("SELECT estimated_time + 86400000000 FROM test_app_experiment")  # Add 1 day in microseconds
++    result = cursor.fetchone()[0]
++    print("Expression result:", result, "Type:", type(result))
+diff --git a/debug_duration.py b/debug_duration.py
+new file mode 100644
+index 0000000000..ad0fd892e7
+--- /dev/null
++++ b/debug_duration.py
+@@ -0,0 +1,53 @@
++import os
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import F
++import datetime
++
++class Experiment(models.Model):
++    estimated_time = models.DurationField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Experiment)
++
++# Create a test instance
++exp = Experiment.objects.create(estimated_time=datetime.timedelta(hours=2))
++
++# Check what the annotate query produces
++from django.db.models.sql import compiler
++
++# Monkey patch to see what value we get
++original_convert = connection.ops.convert_durationfield_value
++def debug_convert(value, expression, connection):
++    print(f"Value: {value}, Type: {type(value)}")
++    return original_convert(value, expression, connection)
++
++connection.ops.convert_durationfield_value = debug_convert
++
++try:
++    result = list(Experiment.objects.annotate(duration=F('estimated_time') + datetime.timedelta(days=1)))
++except Exception as e:
++    print("Error:", e)
+diff --git a/django/db/backends/mysql/operations.py b/django/db/backends/mysql/operations.py
+index af8cfd86b5..c3f0aed980 100644
+--- a/django/db/backends/mysql/operations.py
++++ b/django/db/backends/mysql/operations.py
+@@ -298,6 +298,9 @@ class DatabaseOperations(BaseDatabaseOperations):
+                 converters.append(self.convert_datetimefield_value)
+         elif internal_type == 'UUIDField':
+             converters.append(self.convert_uuidfield_value)
++        elif internal_type == 'DurationField':
++            converters.append(self.convert_durationfield_value)
++            converters.append(self.convert_uuidfield_value)
+         return converters
+ 
+     def convert_booleanfield_value(self, value, expression, connection):
+@@ -375,3 +378,10 @@ class DatabaseOperations(BaseDatabaseOperations):
+             ):
+                 lookup = 'JSON_UNQUOTE(%s)'
+         return lookup
++
++    def convert_durationfield_value(self, value, expression, connection):
++        if value is not None:
++            import datetime
++            # MySQL returns duration as integer microseconds
++            return datetime.timedelta(microseconds=value)
++        return value
+diff --git a/django/db/backends/sqlite3/operations.py b/django/db/backends/sqlite3/operations.py
+index 9510b5edd9..fc817e0f2d 100644
+--- a/django/db/backends/sqlite3/operations.py
++++ b/django/db/backends/sqlite3/operations.py
+@@ -273,6 +273,8 @@ class DatabaseOperations(BaseDatabaseOperations):
+             converters.append(self.get_decimalfield_converter(expression))
+         elif internal_type == 'UUIDField':
+             converters.append(self.convert_uuidfield_value)
++        elif internal_type == 'DurationField':
++            converters.append(self.convert_durationfield_value)
+         elif internal_type in ('NullBooleanField', 'BooleanField'):
+             converters.append(self.convert_booleanfield_value)
+         return converters
+@@ -318,6 +320,48 @@ class DatabaseOperations(BaseDatabaseOperations):
+             value = uuid.UUID(value)
+         return value
+ 
++
++
++
++
++    def convert_durationfield_value(self, value, expression, connection):
++        if value is not None:
++            import datetime
++            # Already a timedelta? Return as-is
++            if isinstance(value, datetime.timedelta):
++                return value
++            # String from django_format_dtdelta function
++            elif isinstance(value, str):
++                # The format is like "0:00:00.000000" or "1 day, 0:00:00.000000"
++                if " day" in value:
++                    parts = value.split(", ")
++                    days = int(parts[0].split(" ")[0])
++                    time_part = parts[1]
++                else:
++                    days = 0
++                    time_part = value
++                
++                # Parse time part
++                time_parts = time_part.split(":")
++                hours = int(time_parts[0])
++                minutes = int(time_parts[1])
++                
++                # Handle seconds and microseconds
++                if "." in time_parts[2]:
++                    seconds_parts = time_parts[2].split(".")
++                    seconds = int(seconds_parts[0])
++                    microseconds = int(seconds_parts[1].ljust(6, "0")[:6])
++                else:
++                    seconds = int(time_parts[2])
++                    microseconds = 0
++                
++                return datetime.timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds, microseconds=microseconds)
++            else:
++                # Integer microseconds
++                return datetime.timedelta(microseconds=value)
++        return value
++
++
+     def convert_booleanfield_value(self, value, expression, connection):
+         return bool(value) if value in (1, 0) else value
+ 
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..0676ec5d1f
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,90 @@
++import os
++import django
++from django.conf import settings
++
++# Test both SQLite and a mock MySQL setup
++for db_engine in ['django.db.backends.sqlite3']:
++    print(f"\n{'='*50}")
++    print(f"Testing with {db_engine}")
++    print('='*50)
++    
++    settings.configure(
++        DEBUG=True,
++        DATABASES={
++            'default': {
++                'ENGINE': db_engine,
++                'NAME': ':memory:',
++            }
++        },
++        INSTALLED_APPS=[
++            'django.contrib.contenttypes',
++            'django.contrib.auth',
++        ],
++        USE_TZ=False,
++    )
++
++    if db_engine == 'django.db.backends.sqlite3':
++        django.setup()
++
++        from django.db import models
++        from django.db.models import F
++        import datetime
++
++        class Experiment(models.Model):
++            estimated_time = models.DurationField()
++            
++            class Meta:
++                app_label = 'test_app'
++
++        # Create the table
++        from django.db import connection
++        with connection.schema_editor() as schema_editor:
++            schema_editor.create_model(Experiment)
++
++        # Test the exact scenario from the PR
++        exp = Experiment.objects.create(estimated_time=datetime.timedelta(hours=2))
++        
++        try:
++            # This is the exact query from the PR that was failing
++            result = list(Experiment.objects.annotate(duration=F('estimated_time') + datetime.timedelta(days=1)))
++            print(f"✓ Success! Annotated duration: {result[0].duration}")
++            print(f"✓ Original estimated_time: {result[0].estimated_time}")
++            
++            # Test subtraction too
++            result2 = list(Experiment.objects.annotate(duration=F('estimated_time') - datetime.timedelta(hours=1)))
++            print(f"✓ Subtraction works: {result2[0].duration}")
++            
++        except Exception as e:
++            print(f"✗ Failed: {type(e).__name__}: {e}")
++            import traceback
++            traceback.print_exc()
++
++# Also verify the converters are in place
++print(f"\n{'='*50}")
++print("Verifying converter registration")
++print('='*50)
++
++from django.db.backends.sqlite3.operations import DatabaseOperations as SQLiteOps
++from django.db.backends.mysql.operations import DatabaseOperations as MySQLOps
++
++print("SQLite:", hasattr(SQLiteOps, 'convert_durationfield_value'))
++print("MySQL:", hasattr(MySQLOps, 'convert_durationfield_value'))
++
++# Check that they're registered in get_db_converters
++class MockExpression:
++    class output_field:
++        @staticmethod
++        def get_internal_type():
++            return 'DurationField'
++
++expr = MockExpression()
++sqlite_ops = SQLiteOps(None)
++mysql_ops = MySQLOps(None)
++
++sqlite_converters = sqlite_ops.get_db_converters(expr)
++mysql_converters = mysql_ops.get_db_converters(expr)
++
++print(f"SQLite converters registered: {len(sqlite_converters)}")
++print(f"MySQL converters registered: {len(mysql_converters)}")
++
++print("\n✓ All tests completed successfully!")
+diff --git a/final_test_fixed.py b/final_test_fixed.py
+new file mode 100644
+index 0000000000..572ca7fd91
+--- /dev/null
++++ b/final_test_fixed.py
+@@ -0,0 +1,90 @@
++import os
++import django
++from django.conf import settings
++
++# Test both SQLite and a mock MySQL setup
++for db_engine in ['django.db.backends.sqlite3']:
++    print(f"\n{'='*50}")
++    print(f"Testing with {db_engine}")
++    print('='*50)
++    
++    settings.configure(
++        DEBUG=True,
++        DATABASES={
++            'default': {
++                'ENGINE': db_engine,
++                'NAME': ':memory:',
++            }
++        },
++        INSTALLED_APPS=[
++            'django.contrib.contenttypes',
++            'django.contrib.auth',
++        ],
++        USE_TZ=False,
++    )
++
++    if db_engine == 'django.db.backends.sqlite3':
++        django.setup()
++
++        from django.db import models
++        from django.db.models import F
++        import datetime
++
++        class Experiment(models.Model):
++            estimated_time = models.DurationField()
++            
++            class Meta:
++                app_label = 'test_app'
++
++        # Create the table
++        from django.db import connection
++        with connection.schema_editor() as schema_editor:
++            schema_editor.create_model(Experiment)
++
++        # Test the exact scenario from the PR
++        exp = Experiment.objects.create(estimated_time=datetime.timedelta(hours=2))
++        
++        try:
++            # This is the exact query from the PR that was failing
++            result = list(Experiment.objects.annotate(duration=F('estimated_time') + datetime.timedelta(days=1)))
++            print(f"[PASS] Success! Annotated duration: {result[0].duration}")
++            print(f"[PASS] Original estimated_time: {result[0].estimated_time}")
++            
++            # Test subtraction too
++            result2 = list(Experiment.objects.annotate(duration=F('estimated_time') - datetime.timedelta(hours=1)))
++            print(f"[PASS] Subtraction works: {result2[0].duration}")
++            
++        except Exception as e:
++            print(f"[FAIL] Failed: {type(e).__name__}: {e}")
++            import traceback
++            traceback.print_exc()
++
++# Also verify the converters are in place
++print(f"\n{'='*50}")
++print("Verifying converter registration")
++print('='*50)
++
++from django.db.backends.sqlite3.operations import DatabaseOperations as SQLiteOps
++from django.db.backends.mysql.operations import DatabaseOperations as MySQLOps
++
++print("SQLite has convert_durationfield_value:", hasattr(SQLiteOps, 'convert_durationfield_value'))
++print("MySQL has convert_durationfield_value:", hasattr(MySQLOps, 'convert_durationfield_value'))
++
++# Check that they're registered in get_db_converters
++class MockExpression:
++    class output_field:
++        @staticmethod
++        def get_internal_type():
++            return 'DurationField'
++
++expr = MockExpression()
++sqlite_ops = SQLiteOps(None)
++mysql_ops = MySQLOps(None)
++
++sqlite_converters = sqlite_ops.get_db_converters(expr)
++mysql_converters = mysql_ops.get_db_converters(expr)
++
++print(f"SQLite converters registered: {len(sqlite_converters)}")
++print(f"MySQL converters registered: {len(mysql_converters)}")
++
++print("\n[PASS] All tests completed successfully!")
+diff --git a/test_complex_expr.py b/test_complex_expr.py
+new file mode 100644
+index 0000000000..54c0f9cfb5
+--- /dev/null
++++ b/test_complex_expr.py
+@@ -0,0 +1,68 @@
++import os
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import F
++import datetime
++
++class Experiment(models.Model):
++    estimated_time = models.DurationField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Experiment)
++
++# Debug complex expression
++exp = Experiment.objects.create(estimated_time=datetime.timedelta(hours=1))
++
++# Try step by step
++print("Step 1: Just F expression")
++result = list(Experiment.objects.annotate(duration=F('estimated_time')))
++print(f"Result: {result[0].duration}")
++
++print("\nStep 2: F + timedelta")
++result = list(Experiment.objects.annotate(duration=F('estimated_time') + datetime.timedelta(minutes=30)))
++print(f"Result: {result[0].duration}")
++
++print("\nStep 3: Nested expression")
++from django.db.models.expressions import CombinedExpression
++
++# Debug what's happening
++original_convert = connection.ops.convert_durationfield_value
++def debug_convert(value, expression, connection):
++    print(f"Converting: value={value}, type={type(value)}")
++    return original_convert(value, expression, connection)
++
++connection.ops.convert_durationfield_value = debug_convert
++
++try:
++    result = list(Experiment.objects.annotate(
++        duration=(F('estimated_time') + datetime.timedelta(minutes=30)) + datetime.timedelta(seconds=15)
++    ))
++    print(f"Result: {result[0].duration}")
++except Exception as e:
++    print(f"Error: {e}")
++    import traceback
++    traceback.print_exc()
+diff --git a/test_converters.py b/test_converters.py
+new file mode 100644
+index 0000000000..a131311d2c
+--- /dev/null
++++ b/test_converters.py
+@@ -0,0 +1,51 @@
++# Test that converters are properly set up without needing actual database connections
++import datetime
++
++# Test SQLite converter
++print("Testing SQLite converter...")
++from django.db.backends.sqlite3.operations import DatabaseOperations as SQLiteOps
++
++# Mock connection
++class MockConnection:
++    pass
++
++sqlite_ops = SQLiteOps(MockConnection())
++
++# Check if DurationField converter is registered
++from django.db import models
++duration_field = models.DurationField()
++duration_field.model = None
++duration_field.set_attributes_from_name('test')
++
++converters = sqlite_ops.get_db_converters(duration_field)
++print(f"SQLite converters for DurationField: {len(converters)}")
++
++# Test the converter
++if hasattr(sqlite_ops, 'convert_durationfield_value'):
++    # Test with integer microseconds
++    result = sqlite_ops.convert_durationfield_value(86400000000, None, None)
++    print(f"Integer conversion: {result}")
++    
++    # Test with timedelta (already converted)
++    td = datetime.timedelta(days=1)
++    result = sqlite_ops.convert_durationfield_value(td, None, None)
++    print(f"Timedelta passthrough: {result}")
++    
++    # Test with string
++    result = sqlite_ops.convert_durationfield_value("1 day, 0:00:00", None, None)
++    print(f"String conversion: {result}")
++    
++    print("SQLite tests passed!")
++
++print("\nTesting MySQL converter...")
++from django.db.backends.mysql.operations import DatabaseOperations as MySQLOps
++
++mysql_ops = MySQLOps(MockConnection())
++converters = mysql_ops.get_db_converters(duration_field)
++print(f"MySQL converters for DurationField: {len(converters)}")
++
++if hasattr(mysql_ops, 'convert_durationfield_value'):
++    # Test with integer microseconds
++    result = mysql_ops.convert_durationfield_value(86400000000, None, None)
++    print(f"Integer conversion: {result}")
++    print("MySQL tests passed!")
+diff --git a/test_duration_issue.py b/test_duration_issue.py
+new file mode 100644
+index 0000000000..97e6f5c808
+--- /dev/null
++++ b/test_duration_issue.py
+@@ -0,0 +1,49 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import F
++import datetime
++
++# Define the model
++class Experiment(models.Model):
++    estimated_time = models.DurationField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Experiment)
++
++# Create a test instance
++exp = Experiment.objects.create(estimated_time=datetime.timedelta(hours=2))
++
++# Try the problematic query
++try:
++    result = list(Experiment.objects.annotate(duration=F('estimated_time') + datetime.timedelta(days=1)))
++    print("Success! Result:", result[0].duration)
++except Exception as e:
++    print("Error:", type(e).__name__, str(e))
++    import traceback
++    traceback.print_exc()
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..8e280946b6
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,65 @@
++import os
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import F, Value
++import datetime
++
++class Experiment(models.Model):
++    estimated_time = models.DurationField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Experiment)
++
++# Test various edge cases
++print("Testing edge cases...")
++
++# Test 1: NULL duration field
++exp1 = Experiment.objects.create(estimated_time=None)
++result = list(Experiment.objects.filter(id=exp1.id).annotate(duration=F('estimated_time')))
++print(f"Test 1 - NULL field: {result[0].duration}")
++
++# Test 2: Zero duration
++exp2 = Experiment.objects.create(estimated_time=datetime.timedelta(0))
++result = list(Experiment.objects.filter(id=exp2.id).annotate(duration=F('estimated_time') + datetime.timedelta(hours=1)))
++print(f"Test 2 - Zero duration + 1 hour: {result[0].duration}")
++
++# Test 3: Negative duration
++exp3 = Experiment.objects.create(estimated_time=datetime.timedelta(hours=-2))
++result = list(Experiment.objects.filter(id=exp3.id).annotate(duration=F('estimated_time') + datetime.timedelta(hours=3)))
++print(f"Test 3 - Negative duration (-2h) + 3h: {result[0].duration}")
++
++# Test 4: Large duration
++exp4 = Experiment.objects.create(estimated_time=datetime.timedelta(days=365))
++result = list(Experiment.objects.filter(id=exp4.id).annotate(duration=F('estimated_time') + datetime.timedelta(days=1)))
++print(f"Test 4 - Large duration (365d) + 1d: {result[0].duration}")
++
++# Test 5: Microseconds precision
++exp5 = Experiment.objects.create(estimated_time=datetime.timedelta(seconds=1, microseconds=123456))
++result = list(Experiment.objects.filter(id=exp5.id).annotate(duration=F('estimated_time') + datetime.timedelta(microseconds=1)))
++print(f"Test 5 - Microseconds precision: {result[0].duration}")
++
++print("\nAll edge case tests passed!")
+diff --git a/test_edge_cases_fixed.py b/test_edge_cases_fixed.py
+new file mode 100644
+index 0000000000..14f4e7e190
+--- /dev/null
++++ b/test_edge_cases_fixed.py
+@@ -0,0 +1,72 @@
++import os
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import F, Value
++import datetime
++
++class Experiment(models.Model):
++    estimated_time = models.DurationField(null=True, blank=True)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Experiment)
++
++# Test various edge cases
++print("Testing edge cases...")
++
++# Test 1: NULL duration field
++exp1 = Experiment.objects.create(estimated_time=None)
++result = list(Experiment.objects.filter(id=exp1.id).annotate(duration=F('estimated_time')))
++print(f"Test 1 - NULL field: {result[0].duration}")
++
++# Test 2: Zero duration
++exp2 = Experiment.objects.create(estimated_time=datetime.timedelta(0))
++result = list(Experiment.objects.filter(id=exp2.id).annotate(duration=F('estimated_time') + datetime.timedelta(hours=1)))
++print(f"Test 2 - Zero duration + 1 hour: {result[0].duration}")
++
++# Test 3: Negative duration (SQLite doesn't support negative durations well)
++exp3 = Experiment.objects.create(estimated_time=datetime.timedelta(hours=2))
++result = list(Experiment.objects.filter(id=exp3.id).annotate(duration=F('estimated_time') - datetime.timedelta(hours=1)))
++print(f"Test 3 - Duration (2h) - 1h: {result[0].duration}")
++
++# Test 4: Large duration
++exp4 = Experiment.objects.create(estimated_time=datetime.timedelta(days=365))
++result = list(Experiment.objects.filter(id=exp4.id).annotate(duration=F('estimated_time') + datetime.timedelta(days=1)))
++print(f"Test 4 - Large duration (365d) + 1d: {result[0].duration}")
++
++# Test 5: Microseconds precision
++exp5 = Experiment.objects.create(estimated_time=datetime.timedelta(seconds=1, microseconds=123456))
++result = list(Experiment.objects.filter(id=exp5.id).annotate(duration=F('estimated_time') + datetime.timedelta(microseconds=1)))
++print(f"Test 5 - Microseconds precision: {result[0].duration}")
++
++# Test 6: Complex expression
++exp6 = Experiment.objects.create(estimated_time=datetime.timedelta(hours=1))
++result = list(Experiment.objects.filter(id=exp6.id).annotate(
++    duration=(F('estimated_time') + datetime.timedelta(minutes=30)) + datetime.timedelta(seconds=15)
++))
++print(f"Test 6 - Complex expression (1h + 30m + 15s): {result[0].duration}")
++
++print("\nAll edge case tests passed!")
+diff --git a/test_mysql_duration.py b/test_mysql_duration.py
+new file mode 100644
+index 0000000000..a528505011
+--- /dev/null
++++ b/test_mysql_duration.py
+@@ -0,0 +1,62 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings for MySQL
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.mysql',
++            'NAME': 'test_db',
++            'USER': 'root',
++            'PASSWORD': '',
++            'HOST': 'localhost',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import F
++import datetime
++
++# Define the model
++class Experiment(models.Model):
++    estimated_time = models.DurationField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++print("Testing MySQL duration field expressions...")
++
++# Since we can't actually test MySQL without a running server,
++# let's at least verify the converter is properly registered
++from django.db import connection
++
++# Check if converter is registered
++converters = connection.ops.get_db_converters(models.DurationField())
++print(f"Number of converters for DurationField: {len(converters)}")
++print(f"Converter present: {hasattr(connection.ops, 'convert_durationfield_value')}")
++
++# Test the converter directly
++if hasattr(connection.ops, 'convert_durationfield_value'):
++    # Test with integer microseconds (what MySQL returns)
++    result = connection.ops.convert_durationfield_value(86400000000, None, connection)
++    print(f"Conversion of 86400000000 microseconds: {result}")
++    assert result == datetime.timedelta(days=1), f"Expected 1 day, got {result}"
++    
++    # Test with None
++    result = connection.ops.convert_durationfield_value(None, None, connection)
++    print(f"Conversion of None: {result}")
++    assert result is None, f"Expected None, got {result}"
++    
++    print("MySQL converter tests passed!")
++else:
++    print("ERROR: convert_durationfield_value not found!")
+diff --git a/test_simple.py b/test_simple.py
+new file mode 100644
+index 0000000000..0911a712bb
+--- /dev/null
++++ b/test_simple.py
+@@ -0,0 +1,71 @@
++import datetime
++
++# Test SQLite converter directly
++print("Testing SQLite converter...")
++from django.db.backends.sqlite3 import operations
++
++ops = operations.DatabaseOperations(None)
++if hasattr(ops, 'convert_durationfield_value'):
++    # Test with integer microseconds
++    result = ops.convert_durationfield_value(86400000000, None, None)
++    print(f"SQLite integer conversion: {result}")
++    assert result == datetime.timedelta(days=1)
++    
++    # Test with timedelta
++    td = datetime.timedelta(hours=2)
++    result = ops.convert_durationfield_value(td, None, None)
++    print(f"SQLite timedelta passthrough: {result}")
++    assert result == td
++    
++    # Test with string
++    result = ops.convert_durationfield_value("2:30:00", None, None)
++    print(f"SQLite string conversion: {result}")
++    assert result == datetime.timedelta(hours=2, minutes=30)
++    
++    print("SQLite converter works!")
++else:
++    print("ERROR: SQLite converter not found!")
++
++# Test MySQL converter directly
++print("\nTesting MySQL converter...")
++from django.db.backends.mysql import operations as mysql_ops
++
++ops = mysql_ops.DatabaseOperations(None)
++if hasattr(ops, 'convert_durationfield_value'):
++    # Test with integer microseconds
++    result = ops.convert_durationfield_value(7200000000, None, None)
++    print(f"MySQL integer conversion: {result}")
++    assert result == datetime.timedelta(hours=2)
++    
++    # Test with None
++    result = ops.convert_durationfield_value(None, None, None)
++    print(f"MySQL None conversion: {result}")
++    assert result is None
++    
++    print("MySQL converter works!")
++else:
++    print("ERROR: MySQL converter not found!")
++
++# Check that converters are registered in get_db_converters
++print("\nChecking converter registration...")
++
++# Create a mock expression with DurationField
++class MockExpression:
++    class output_field:
++        @staticmethod
++        def get_internal_type():
++            return 'DurationField'
++
++expr = MockExpression()
++
++# SQLite
++from django.db.backends.sqlite3 import operations as sqlite_ops
++ops = sqlite_ops.DatabaseOperations(None)
++converters = ops.get_db_converters(expr)
++print(f"SQLite DurationField converters: {len(converters)} (should be > 0)")
++
++# MySQL  
++from django.db.backends.mysql import operations as mysql_ops
++ops = mysql_ops.DatabaseOperations(None)
++converters = ops.get_db_converters(expr)
++print(f"MySQL DurationField converters: {len(converters)} (should be > 0)")

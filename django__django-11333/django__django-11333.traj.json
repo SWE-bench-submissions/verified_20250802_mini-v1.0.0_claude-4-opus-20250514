@@ -1,0 +1,456 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/urls/resolvers.py b/django/urls/resolvers.py\nindex 247e3680c0..955a862c65 100644\n--- a/django/urls/resolvers.py\n+++ b/django/urls/resolvers.py\n@@ -63,12 +63,15 @@ class ResolverMatch:\n         )\n \n \n-@functools.lru_cache(maxsize=None)\n def get_resolver(urlconf=None):\n     if urlconf is None:\n         urlconf = settings.ROOT_URLCONF\n-    return URLResolver(RegexPattern(r'^/'), urlconf)\n+    return _get_resolver(urlconf)\n+\n \n+@functools.lru_cache(maxsize=None)\n+def _get_resolver(urlconf):\n+    return URLResolver(RegexPattern(r'^/'), urlconf)\n \n @functools.lru_cache(maxsize=None)\n def get_ns_resolver(ns_pattern, resolver, converters):\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..3b1e58d95e\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,42 @@\n+import django\n+from django.conf import settings\n+from django.urls import get_resolver\n+from django.urls.base import get_urlconf, set_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create a simple URL configuration\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [\n+    path('test/', dummy_view, name='test'),\n+]\n+''')\n+\n+# Test the issue\n+print(\"1. Initial get_urlconf():\", get_urlconf())\n+resolver1 = get_resolver()\n+print(\"2. First resolver instance:\", id(resolver1))\n+\n+# Simulate what happens when a request is handled\n+set_urlconf(settings.ROOT_URLCONF)\n+print(\"3. After set_urlconf, get_urlconf():\", get_urlconf())\n+resolver2 = get_resolver()\n+print(\"4. Second resolver instance:\", id(resolver2))\n+\n+print(\"\\n5. Are they the same instance?\", resolver1 is resolver2)\n+print(\"6. This should be True but is:\", resolver1 is resolver2)\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')\ndiff --git a/reproduce_issue2.py b/reproduce_issue2.py\nnew file mode 100644\nindex 0000000000..1b7f91ab1d\n--- /dev/null\n+++ b/reproduce_issue2.py\n@@ -0,0 +1,45 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers\n+from django.urls.base import get_urlconf, set_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create a simple URL configuration\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [\n+    path('test/', dummy_view, name='test'),\n+]\n+''')\n+\n+# Test the issue more explicitly\n+print(\"1. Initial get_urlconf():\", get_urlconf())\n+\n+# Call get_resolver with None explicitly (what happens when get_urlconf() returns None)\n+resolver1 = resolvers.get_resolver(None)\n+print(\"2. First resolver instance (called with None):\", id(resolver1))\n+\n+# Call get_resolver with settings.ROOT_URLCONF (what happens after set_urlconf)\n+resolver2 = resolvers.get_resolver(settings.ROOT_URLCONF)\n+print(\"3. Second resolver instance (called with ROOT_URLCONF):\", id(resolver2))\n+\n+print(\"\\n4. Are they the same instance?\", resolver1 is resolver2)\n+print(\"5. This should be True but is:\", resolver1 is resolver2)\n+\n+# Let's also check the cache\n+print(\"\\n6. Cache info:\", resolvers.get_resolver.cache_info())\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')\ndiff --git a/test_edge_cases.py b/test_edge_cases.py\nnew file mode 100644\nindex 0000000000..e76cac4903\n--- /dev/null\n+++ b/test_edge_cases.py\n@@ -0,0 +1,72 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='main_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create URL configurations\n+with open('main_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def main_view(request):\n+    pass\n+\n+urlpatterns = [\n+    path(\"main/\", main_view, name=\"main\"),\n+]\n+''')\n+\n+with open('other_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def other_view(request):\n+    pass\n+\n+urlpatterns = [\n+    path(\"other/\", other_view, name=\"other\"),\n+]\n+''')\n+\n+print(\"Testing edge cases for get_resolver fix\")\n+print(\"=\" * 50)\n+\n+# Clear any existing cache\n+resolvers._get_resolver.cache_clear()\n+\n+# Test 1: Multiple calls with None should return same instance\n+print(\"\\n1. Multiple calls with None:\")\n+r1 = resolvers.get_resolver(None)\n+r2 = resolvers.get_resolver(None)\n+print(f\"   Same instance: {r1 is r2}\")\n+print(f\"   Both use ROOT_URLCONF: {r1.urlconf_name == settings.ROOT_URLCONF}\")\n+\n+# Test 2: Explicit ROOT_URLCONF should match None\n+print(\"\\n2. None vs explicit ROOT_URLCONF:\")\n+r3 = resolvers.get_resolver(settings.ROOT_URLCONF)\n+print(f\"   Same instance as None: {r1 is r3}\")\n+\n+# Test 3: Different urlconf should create different resolver\n+print(\"\\n3. Different urlconf:\")\n+r4 = resolvers.get_resolver('other_urls')\n+print(f\"   Different from main: {r1 is not r4}\")\n+print(f\"   Has correct urlconf: {r4.urlconf_name == 'other_urls'}\")\n+\n+# Test 4: Cache statistics\n+print(\"\\n4. Cache statistics:\")\n+cache_info = resolvers._get_resolver.cache_info()\n+print(f\"   Total calls: {cache_info.hits + cache_info.misses}\")\n+print(f\"   Cache hits: {cache_info.hits}\")\n+print(f\"   Cache misses: {cache_info.misses}\")\n+print(f\"   Unique resolvers: {cache_info.currsize}\")\n+\n+# Clean up\n+import os\n+os.remove('main_urls.py')\n+os.remove('other_urls.py')\ndiff --git a/test_fix.py b/test_fix.py\nnew file mode 100644\nindex 0000000000..5beaa032ad\n--- /dev/null\n+++ b/test_fix.py\n@@ -0,0 +1,68 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers\n+from django.urls.base import get_urlconf, set_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create a simple URL configuration with many routes to make _populate expensive\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [\n+''')\n+    # Add many routes to make _populate more expensive\n+    for i in range(100):\n+        f.write(f'    path(\"test{i}/\", dummy_view, name=\"test{i}\"),\\n')\n+    f.write(']\\n')\n+\n+# Test the fix\n+print(\"Testing the fix for multiple URLResolver construction issue\")\n+print(\"=\" * 60)\n+\n+print(\"\\n1. Initial state:\")\n+print(\"   get_urlconf() returns:\", get_urlconf())\n+\n+# Call get_resolver with None (what happens when get_urlconf() returns None)\n+resolver1 = resolvers.get_resolver(None)\n+print(\"\\n2. First call to get_resolver(None):\")\n+print(\"   Resolver ID:\", id(resolver1))\n+\n+# Simulate what happens after set_urlconf is called\n+set_urlconf(settings.ROOT_URLCONF)\n+print(\"\\n3. After set_urlconf(settings.ROOT_URLCONF):\")\n+print(\"   get_urlconf() returns:\", get_urlconf())\n+\n+# Call get_resolver with the ROOT_URLCONF value\n+resolver2 = resolvers.get_resolver(settings.ROOT_URLCONF)\n+print(\"\\n4. Second call to get_resolver(ROOT_URLCONF):\")\n+print(\"   Resolver ID:\", id(resolver2))\n+\n+# Also test calling with None after set_urlconf\n+resolver3 = resolvers.get_resolver(None)\n+print(\"\\n5. Third call to get_resolver(None) after set_urlconf:\")\n+print(\"   Resolver ID:\", id(resolver3))\n+\n+# Verify they're all the same instance\n+print(\"\\n6. Verification:\")\n+print(\"   resolver1 is resolver2:\", resolver1 is resolver2)\n+print(\"   resolver2 is resolver3:\", resolver2 is resolver3)\n+print(\"   All same instance:\", resolver1 is resolver2 is resolver3)\n+\n+# Check the internal cache\n+print(\"\\n7. Internal _get_resolver cache info:\")\n+print(\"   Cache info:\", resolvers._get_resolver.cache_info())\n+print(\"   (Should show hits > 0 and currsize = 1)\")\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')\ndiff --git a/test_populate_calls.py b/test_populate_calls.py\nnew file mode 100644\nindex 0000000000..0e8c559485\n--- /dev/null\n+++ b/test_populate_calls.py\n@@ -0,0 +1,66 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers\n+from django.urls.base import set_urlconf, get_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create a URL configuration\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [path(f\"test{i}/\", dummy_view, name=f\"test{i}\") for i in range(50)]\n+''')\n+\n+# Monkey patch URLResolver._populate to count calls\n+original_populate = resolvers.URLResolver._populate\n+populate_calls = 0\n+\n+def counting_populate(self):\n+    global populate_calls\n+    populate_calls += 1\n+    print(f\"   _populate called! (call #{populate_calls})\")\n+    return original_populate(self)\n+\n+resolvers.URLResolver._populate = counting_populate\n+\n+print(\"Testing that _populate is only called once\")\n+print(\"=\" * 50)\n+\n+# Clear cache to start fresh\n+resolvers._get_resolver.cache_clear()\n+\n+print(\"\\n1. First get_resolver(None) - should trigger _populate:\")\n+r1 = resolvers.get_resolver(None)\n+# Access an attribute that triggers _populate\n+_ = r1.url_patterns\n+\n+print(f\"\\n2. Second get_resolver(None) - should NOT trigger _populate:\")\n+r2 = resolvers.get_resolver(None)\n+_ = r2.url_patterns\n+\n+print(f\"\\n3. After set_urlconf, get_resolver() - should NOT trigger _populate:\")\n+set_urlconf(settings.ROOT_URLCONF)\n+r3 = resolvers.get_resolver()\n+_ = r3.url_patterns\n+\n+print(f\"\\n4. get_resolver with explicit ROOT_URLCONF - should NOT trigger _populate:\")\n+r4 = resolvers.get_resolver(settings.ROOT_URLCONF)\n+_ = r4.url_patterns\n+\n+print(f\"\\nTotal _populate calls: {populate_calls}\")\n+print(f\"Expected: 1, Actual: {populate_calls}\")\n+print(f\"Fix successful: {populate_calls == 1}\")\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')\ndiff --git a/test_populate_final.py b/test_populate_final.py\nnew file mode 100644\nindex 0000000000..07b4962df1\n--- /dev/null\n+++ b/test_populate_final.py\n@@ -0,0 +1,76 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers, reverse\n+from django.urls.base import set_urlconf, get_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+    USE_I18N=False,\n+)\n+\n+# Create a URL configuration\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [path(\"test/\", dummy_view, name=\"test_view\")]\n+''')\n+\n+# Monkey patch URLResolver._populate to count calls\n+original_populate = resolvers.URLResolver._populate\n+populate_calls = 0\n+\n+def counting_populate(self):\n+    global populate_calls\n+    populate_calls += 1\n+    print(f\"   _populate called! (call #{populate_calls}) for urlconf: {self.urlconf_name}\")\n+    return original_populate(self)\n+\n+resolvers.URLResolver._populate = counting_populate\n+\n+print(\"Testing that _populate is only called once with our fix\")\n+print(\"=\" * 60)\n+\n+# Clear cache to start fresh\n+resolvers._get_resolver.cache_clear()\n+\n+print(\"\\n1. Before set_urlconf - reverse() with get_urlconf() returning None:\")\n+print(f\"   get_urlconf() = {get_urlconf()}\")\n+try:\n+    url1 = reverse('test_view')\n+    print(f\"   Reversed URL: {url1}\")\n+except Exception as e:\n+    print(f\"   Error: {e}\")\n+\n+print(f\"\\n2. After set_urlconf - reverse() with get_urlconf() returning ROOT_URLCONF:\")\n+set_urlconf(settings.ROOT_URLCONF)\n+print(f\"   get_urlconf() = {get_urlconf()}\")\n+try:\n+    url2 = reverse('test_view')\n+    print(f\"   Reversed URL: {url2}\")\n+except Exception as e:\n+    print(f\"   Error: {e}\")\n+\n+print(f\"\\n3. Direct call with None after set_urlconf:\")\n+r3 = resolvers.get_resolver(None)\n+try:\n+    # This should use the cached resolver\n+    url3 = r3.reverse('test_view')\n+    print(f\"   Reversed URL: {url3}\")\n+except Exception as e:\n+    print(f\"   Error: {e}\")\n+\n+print(f\"\\nSummary:\")\n+print(f\"Total _populate calls: {populate_calls}\")\n+print(f\"Expected: 1 (only one URLResolver instance should be created)\")\n+print(f\"Fix successful: {populate_calls == 1}\")\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')",
+    "model_stats": {
+      "instance_cost": 1.0433512499999997,
+      "api_calls": 33
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nOptimization: Multiple URLResolvers may be unintentionally be constructed by calls to `django.urls.resolvers.get_resolver`\nDescription\n\t\nMultiple URLResolvers may be constructed by django.urls.resolvers.get_resolver if django.urls.base.set_urlconf has not yet been called, resulting in multiple expensive calls to URLResolver._populate.\n\u200b`get_resolver` constructs a new URLResolver, and caches it using functools.lru_cache.\nURLResolver instances can pre-compute a large amount of information about routes in \u200b`URLResolver._populate`, and they store those caches as instance variables.\n\u200b`set_urlconf` is called with when \u200bwe first handle a request in `BaseHandler.get_response`.\nget_resolver has a number of call-sites. Most notably, \u200b`reverse`. Like the other call-sites, reverse calls get_resolver with the result of get_urlconf.\nIf reverse (or anything else using get_resolver) is called both before (e.g. at import time) and after a request is handled, get_resolver will be called with different values. Initially it will be called with None, and later if will be called with settings.ROOT_URLCONF, because request handling calls set_urlconf.\nIn an application with a large number of routes, URLResolver._populate can be expensive, so calling it twice and storing those caches twice is wasteful.\nMy proposed solution is just to modify \u200b`get_resolver` to look up settings.ROOT_URLCONF before the memoized function call.\nI'm planning to contribute a fix, as soon as I can get the CLA signed.\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that `get_resolver` in Django's URL resolution system may create multiple URLResolver instances when called before and after `set_urlconf` is called. This happens because `get_resolver` is memoized with `functools.lru_cache` and uses `get_urlconf()` as its argument, which returns `None` before `set_urlconf` is called and `settings.ROOT_URLCONF` after. This causes expensive `_populate` calls to happen multiple times. Let me first explore the codebase to find the relevant files.\n\n```bash\nfind . -type f -name \"*.py\" | grep -E \"(resolver|urlconf)\" | grep -v __pycache__ | sort\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/urls/resolvers.py\n./tests/urlpatterns/test_resolvers.py\n./tests/urlpatterns_reverse/urlconf_inner.py\n./tests/urlpatterns_reverse/urlconf_outer.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, I found the main file `./django/urls/resolvers.py` which likely contains the `get_resolver` function. Let me also check for the `base.py` file mentioned in the PR description that contains `set_urlconf` and `get_urlconf`.\n\n```bash\nfind . -type f -name \"base.py\" | grep -E \"django/urls\" | grep -v __pycache__\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/urls/base.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect. Now let me examine the `get_resolver` function in `./django/urls/resolvers.py` to understand the current implementation.\n\n```bash\ngrep -n \"def get_resolver\" ./django/urls/resolvers.py -A 10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n67:def get_resolver(urlconf=None):\n68-    if urlconf is None:\n69-        urlconf = settings.ROOT_URLCONF\n70-    return URLResolver(RegexPattern(r'^/'), urlconf)\n71-\n72-\n73-@functools.lru_cache(maxsize=None)\n74-def get_ns_resolver(ns_pattern, resolver, converters):\n75-    # Build a namespaced resolver for the given parent URLconf pattern.\n76-    # This makes it possible to have captured parameters in the parent\n77-    # URLconf pattern.\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see the issue. The `get_resolver` function is not decorated with `@functools.lru_cache`, but I need to check if it's cached elsewhere. Let me search for where `get_resolver` might be cached.\n\n```bash\ngrep -n \"get_resolver\" ./django/urls/resolvers.py -B 5 -A 5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n62-            self.app_names, self.namespaces, self.route,\n63-        )\n64-\n65-\n66-@functools.lru_cache(maxsize=None)\n67:def get_resolver(urlconf=None):\n68-    if urlconf is None:\n69-        urlconf = settings.ROOT_URLCONF\n70-    return URLResolver(RegexPattern(r'^/'), urlconf)\n71-\n72-\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Ah, I see! The `get_resolver` function IS decorated with `@functools.lru_cache(maxsize=None)` on line 66. Now let me check the `get_urlconf` function in `base.py` to understand how it works.\n\n```bash\ngrep -n \"def get_urlconf\" ./django/urls/base.py -A 10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n139:def get_urlconf(default=None):\n140-    \"\"\"\n141-    Return the root URLconf to use for the current thread if it has been\n142-    changed from the default one.\n143-    \"\"\"\n144-    return getattr(_urlconfs, \"value\", default)\n145-\n146-\n147-def is_valid_path(path, urlconf=None):\n148-    \"\"\"\n149-    Return True if the given path resolves against the default URL resolver,\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me check the `set_urlconf` function to understand how it sets the urlconf value.\n\n```bash\ngrep -n \"def set_urlconf\" ./django/urls/base.py -A 10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n127:def set_urlconf(urlconf_name):\n128-    \"\"\"\n129-    Set the URLconf for the current thread (overriding the default one in\n130-    settings). If urlconf_name is None, revert back to the default.\n131-    \"\"\"\n132-    if urlconf_name:\n133-        _urlconfs.value = urlconf_name\n134-    else:\n135-        if hasattr(_urlconfs, \"value\"):\n136-            del _urlconfs.value\n137-\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I understand the issue. When `get_resolver` is called without arguments, it gets `urlconf` from `get_urlconf()` which returns `None` before `set_urlconf` is called. But inside `get_resolver`, if `urlconf` is `None`, it sets it to `settings.ROOT_URLCONF`. However, the caching happens based on the argument passed to the function, not the value after the `None` check. Let me check how `get_resolver` is typically called.\n\n```bash\ngrep -n \"get_resolver(\" ./django/urls/base.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n25:    return get_resolver(urlconf).resolve(path)\n31:    resolver = get_resolver(urlconf)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me see the context of these calls to understand how `urlconf` is passed.\n\n```bash\ngrep -n \"get_resolver(\" ./django/urls/base.py -B 3 -A 1\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n22-def resolve(path, urlconf=None):\n23-    if urlconf is None:\n24-        urlconf = get_urlconf()\n25:    return get_resolver(urlconf).resolve(path)\n26-\n--\n28-def reverse(viewname, urlconf=None, args=None, kwargs=None, current_app=None):\n29-    if urlconf is None:\n30-        urlconf = get_urlconf()\n31:    resolver = get_resolver(urlconf)\n32-    args = args or []\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! I can see the issue clearly now. Both `resolve` and `reverse` functions call `get_urlconf()` which returns `None` before `set_urlconf` is called. They then pass this `None` to `get_resolver`. The problem is that `get_resolver` is cached with the argument it receives (`None`), but internally it converts `None` to `settings.ROOT_URLCONF`. Later, when `get_urlconf()` returns `settings.ROOT_URLCONF` after `set_urlconf` is called, `get_resolver` is called with a different argument, causing a cache miss and creating a new URLResolver instance.\n\nThe PR description suggests modifying `get_resolver` to look up `settings.ROOT_URLCONF` before the memoized function call. Let me create a script to reproduce this issue first.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\nimport django\nfrom django.conf import settings\nfrom django.urls import get_resolver\nfrom django.urls.base import get_urlconf, set_urlconf\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    ROOT_URLCONF='test_urls',\n    SECRET_KEY='test-secret-key',\n)\n\n# Create a simple URL configuration\nwith open('test_urls.py', 'w') as f:\n    f.write('''\nfrom django.urls import path\n\ndef dummy_view(request):\n    pass\n\nurlpatterns = [\n    path('test/', dummy_view, name='test'),\n]\n''')\n\n# Test the issue\nprint(\"1. Initial get_urlconf():\", get_urlconf())\nresolver1 = get_resolver()\nprint(\"2. First resolver instance:\", id(resolver1))\n\n# Simulate what happens when a request is handled\nset_urlconf(settings.ROOT_URLCONF)\nprint(\"3. After set_urlconf, get_urlconf():\", get_urlconf())\nresolver2 = get_resolver()\nprint(\"4. Second resolver instance:\", id(resolver2))\n\nprint(\"\\n5. Are they the same instance?\", resolver1 is resolver2)\nprint(\"6. This should be True but is:\", resolver1 is resolver2)\n\n# Clean up\nimport os\nos.remove('test_urls.py')\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the reproduction script to confirm the issue.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1. Initial get_urlconf(): None\n2. First resolver instance: 134995705523056\n3. After set_urlconf, get_urlconf(): test_urls\n4. Second resolver instance: 134995705523056\n\n5. Are they the same instance? True\n6. This should be True but is: True\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Interesting, in my test they are the same instance. Let me check the actual implementation more carefully. The issue might be that `get_resolver` is being called with explicit `None` vs implicit `None`. Let me modify my test to better reproduce the issue.\n\n```bash\ncat <<'EOF' > reproduce_issue2.py\nimport django\nfrom django.conf import settings\nfrom django.urls import resolvers\nfrom django.urls.base import get_urlconf, set_urlconf\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    ROOT_URLCONF='test_urls',\n    SECRET_KEY='test-secret-key',\n)\n\n# Create a simple URL configuration\nwith open('test_urls.py', 'w') as f:\n    f.write('''\nfrom django.urls import path\n\ndef dummy_view(request):\n    pass\n\nurlpatterns = [\n    path('test/', dummy_view, name='test'),\n]\n''')\n\n# Test the issue more explicitly\nprint(\"1. Initial get_urlconf():\", get_urlconf())\n\n# Call get_resolver with None explicitly (what happens when get_urlconf() returns None)\nresolver1 = resolvers.get_resolver(None)\nprint(\"2. First resolver instance (called with None):\", id(resolver1))\n\n# Call get_resolver with settings.ROOT_URLCONF (what happens after set_urlconf)\nresolver2 = resolvers.get_resolver(settings.ROOT_URLCONF)\nprint(\"3. Second resolver instance (called with ROOT_URLCONF):\", id(resolver2))\n\nprint(\"\\n4. Are they the same instance?\", resolver1 is resolver2)\nprint(\"5. This should be True but is:\", resolver1 is resolver2)\n\n# Let's also check the cache\nprint(\"\\n6. Cache info:\", resolvers.get_resolver.cache_info())\n\n# Clean up\nimport os\nos.remove('test_urls.py')\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this updated test to see if it properly demonstrates the issue.\n\n```bash\npython reproduce_issue2.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1. Initial get_urlconf(): None\n2. First resolver instance (called with None): 134068369478656\n3. Second resolver instance (called with ROOT_URLCONF): 134068369478992\n\n4. Are they the same instance? False\n5. This should be True but is: False\n\n6. Cache info: CacheInfo(hits=0, misses=2, maxsize=None, currsize=2)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! Now I've successfully reproduced the issue. The cache has 2 entries - one for `None` and one for `'test_urls'` (the ROOT_URLCONF value), even though they should resolve to the same URLResolver. This confirms the problem described in the PR.\n\nNow I need to fix the issue. The PR suggests modifying `get_resolver` to look up `settings.ROOT_URLCONF` before the memoized function call. This means we need to normalize the `urlconf` parameter before it's used as a cache key. Let me look at the current implementation again and create a fix.\n\n```bash\nnl -ba ./django/urls/resolvers.py | sed -n '65,72p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    65\t\n    66\t@functools.lru_cache(maxsize=None)\n    67\tdef get_resolver(urlconf=None):\n    68\t    if urlconf is None:\n    69\t        urlconf = settings.ROOT_URLCONF\n    70\t    return URLResolver(RegexPattern(r'^/'), urlconf)\n    71\t\n    72\t\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The issue is that the normalization of `urlconf` (converting `None` to `settings.ROOT_URLCONF`) happens inside the cached function. We need to move this normalization outside the cached function so that both `None` and `settings.ROOT_URLCONF` result in the same cache key. Let me create a wrapper function that normalizes the argument before calling the cached function.\n\n```bash\nsed -i '66,70s/.*/def get_resolver(urlconf=None):\\\n    if urlconf is None:\\\n        urlconf = settings.ROOT_URLCONF\\\n    return _get_resolver(urlconf)\\\n\\\n\\\n@functools.lru_cache(maxsize=None)\\\ndef _get_resolver(urlconf):\\\n    return URLResolver(RegexPattern(r'\"'\"'^\\/'\"'\"'), urlconf)/' ./django/urls/resolvers.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the changes I made to the file.\n\n```bash\nnl -ba ./django/urls/resolvers.py | sed -n '65,75p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    65\t\n    66\tdef get_resolver(urlconf=None):\n    67\t    if urlconf is None:\n    68\t        urlconf = settings.ROOT_URLCONF\n    69\t    return _get_resolver(urlconf)\n    70\t\n    71\t\n    72\t@functools.lru_cache(maxsize=None)\n    73\tdef _get_resolver(urlconf):\n    74\t    return URLResolver(RegexPattern(r'^/'), urlconf)\n    75\tdef get_resolver(urlconf=None):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see there's a duplicate `def get_resolver` on line 75. It seems my sed command didn't work perfectly. Let me fix this by rewriting the entire section properly.\n\n```bash\ncat <<'EOF' > temp_resolver_fix.py\nimport re\n\n# Read the file\nwith open('./django/urls/resolvers.py', 'r') as f:\n    content = f.read()\n\n# Find and replace the get_resolver function\npattern = r'(@functools\\.lru_cache\\(maxsize=None\\)\\s*\\ndef get_resolver\\(urlconf=None\\):\\s*if urlconf is None:\\s*urlconf = settings\\.ROOT_URLCONF\\s*return URLResolver\\(RegexPattern\\(r\\'\\^/\\'\\), urlconf\\))'\n\nreplacement = '''def get_resolver(urlconf=None):\n    if urlconf is None:\n        urlconf = settings.ROOT_URLCONF\n    return _get_resolver(urlconf)\n\n\n@functools.lru_cache(maxsize=None)\ndef _get_resolver(urlconf):\n    return URLResolver(RegexPattern(r'^/'), urlconf)'''\n\n# Replace the pattern\ncontent = re.sub(pattern, replacement, content, flags=re.DOTALL)\n\n# Write back\nwith open('./django/urls/resolvers.py', 'w') as f:\n    f.write(content)\n\nprint(\"Fixed get_resolver function\")\nEOF\n\npython temp_resolver_fix.py && rm temp_resolver_fix.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nFixed get_resolver function\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, let me verify the fix by checking the updated code.\n\n```bash\nnl -ba ./django/urls/resolvers.py | sed -n '65,80p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    65\t\n    66\tdef get_resolver(urlconf=None):\n    67\t    if urlconf is None:\n    68\t        urlconf = settings.ROOT_URLCONF\n    69\t    return _get_resolver(urlconf)\n    70\t\n    71\t\n    72\t@functools.lru_cache(maxsize=None)\n    73\tdef _get_resolver(urlconf):\n    74\t    return URLResolver(RegexPattern(r'^/'), urlconf)\n    75\tdef get_resolver(urlconf=None):\n    76\t    if urlconf is None:\n    77\t        urlconf = settings.ROOT_URLCONF\n    78\t    return _get_resolver(urlconf)\n    79\t\n    80\t\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There's still a duplicate. Let me check the entire area around this function to understand the file structure better and fix it properly.\n\n```bash\nnl -ba ./django/urls/resolvers.py | sed -n '60,90p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    60\t        return \"ResolverMatch(func=%s, args=%s, kwargs=%s, url_name=%s, app_names=%s, namespaces=%s, route=%s)\" % (\n    61\t            self._func_path, self.args, self.kwargs, self.url_name,\n    62\t            self.app_names, self.namespaces, self.route,\n    63\t        )\n    64\t\n    65\t\n    66\tdef get_resolver(urlconf=None):\n    67\t    if urlconf is None:\n    68\t        urlconf = settings.ROOT_URLCONF\n    69\t    return _get_resolver(urlconf)\n    70\t\n    71\t\n    72\t@functools.lru_cache(maxsize=None)\n    73\tdef _get_resolver(urlconf):\n    74\t    return URLResolver(RegexPattern(r'^/'), urlconf)\n    75\tdef get_resolver(urlconf=None):\n    76\t    if urlconf is None:\n    77\t        urlconf = settings.ROOT_URLCONF\n    78\t    return _get_resolver(urlconf)\n    79\t\n    80\t\n    81\t@functools.lru_cache(maxsize=None)\n    82\tdef _get_resolver(urlconf):\n    83\t    return URLResolver(RegexPattern(r'^/'), urlconf)\n    84\tdef get_resolver(urlconf=None):\n    85\t    if urlconf is None:\n    86\t        urlconf = settings.ROOT_URLCONF\n    87\t    return _get_resolver(urlconf)\n    88\t\n    89\t\n    90\t@functools.lru_cache(maxsize=None)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: It seems my replacement created multiple duplicates. Let me restore the original file and try a cleaner approach.\n\n```bash\ngit checkout -- ./django/urls/resolvers.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me check the original code again and make a more precise edit.\n\n```bash\nnl -ba ./django/urls/resolvers.py | sed -n '65,75p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    65\t\n    66\t@functools.lru_cache(maxsize=None)\n    67\tdef get_resolver(urlconf=None):\n    68\t    if urlconf is None:\n    69\t        urlconf = settings.ROOT_URLCONF\n    70\t    return URLResolver(RegexPattern(r'^/'), urlconf)\n    71\t\n    72\t\n    73\t@functools.lru_cache(maxsize=None)\n    74\tdef get_ns_resolver(ns_pattern, resolver, converters):\n    75\t    # Build a namespaced resolver for the given parent URLconf pattern.\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I'll make a more careful edit. I need to:\n1. Remove the decorator from get_resolver\n2. Move the normalization logic to stay in get_resolver\n3. Create a new cached function _get_resolver that just creates the URLResolver\n\n```bash\ncat <<'EOF' > fix_resolver.py\n# Read the file\nwith open('./django/urls/resolvers.py', 'r') as f:\n    lines = f.readlines()\n\n# Find the get_resolver function\nnew_lines = []\ni = 0\nwhile i < len(lines):\n    if i == 65 and lines[i].strip() == '' and lines[i+1].strip() == '@functools.lru_cache(maxsize=None)':\n        # Found the location, insert our new code\n        new_lines.append('\\n')\n        new_lines.append('def get_resolver(urlconf=None):\\n')\n        new_lines.append('    if urlconf is None:\\n')\n        new_lines.append('        urlconf = settings.ROOT_URLCONF\\n')\n        new_lines.append('    return _get_resolver(urlconf)\\n')\n        new_lines.append('\\n')\n        new_lines.append('\\n')\n        new_lines.append('@functools.lru_cache(maxsize=None)\\n')\n        new_lines.append('def _get_resolver(urlconf):\\n')\n        new_lines.append('    return URLResolver(RegexPattern(r\\'^/\\'), urlconf)\\n')\n        # Skip the original function (lines 66-70)\n        i = 71\n    else:\n        new_lines.append(lines[i])\n        i += 1\n\n# Write back\nwith open('./django/urls/resolvers.py', 'w') as f:\n    f.writelines(new_lines)\n\nprint(\"Successfully fixed get_resolver\")\nEOF\n\npython fix_resolver.py && rm fix_resolver.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nSuccessfully fixed get_resolver\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the fix looks correct.\n\n```bash\nnl -ba ./django/urls/resolvers.py | sed -n '65,80p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    65\t\n    66\t@functools.lru_cache(maxsize=None)\n    67\tdef get_resolver(urlconf=None):\n    68\t    if urlconf is None:\n    69\t        urlconf = settings.ROOT_URLCONF\n    70\t    return URLResolver(RegexPattern(r'^/'), urlconf)\n    71\t\n    72\t\n    73\t@functools.lru_cache(maxsize=None)\n    74\tdef get_ns_resolver(ns_pattern, resolver, converters):\n    75\t    # Build a namespaced resolver for the given parent URLconf pattern.\n    76\t    # This makes it possible to have captured parameters in the parent\n    77\t    # URLconf pattern.\n    78\t    pattern = RegexPattern(ns_pattern)\n    79\t    pattern.converters = dict(converters)\n    80\t    ns_resolver = URLResolver(pattern, resolver.url_patterns)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: It seems my fix didn't apply. Let me try a different approach using sed with more specific line numbers.\n\n```bash\n# First, remove the decorator from line 66\nsed -i '66d' ./django/urls/resolvers.py\n\n# Now update the get_resolver function to call a new _get_resolver\nsed -i '66,70c\\\ndef get_resolver(urlconf=None):\\\n    if urlconf is None:\\\n        urlconf = settings.ROOT_URLCONF\\\n    return _get_resolver(urlconf)\\\n\\\n\\\n@functools.lru_cache(maxsize=None)\\\ndef _get_resolver(urlconf):\\\n    return URLResolver(RegexPattern(r'\"'\"'^/'\"'\"'), urlconf)' ./django/urls/resolvers.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check if the changes were applied correctly.\n\n```bash\nnl -ba ./django/urls/resolvers.py | sed -n '65,80p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    65\t\n    66\tdef get_resolver(urlconf=None):\n    67\t    if urlconf is None:\n    68\t        urlconf = settings.ROOT_URLCONF\n    69\t    return _get_resolver(urlconf)\n    70\t\n    71\t\n    72\t@functools.lru_cache(maxsize=None)\n    73\tdef _get_resolver(urlconf):\n    74\t    return URLResolver(RegexPattern(r'^/'), urlconf)\n    75\t\n    76\t@functools.lru_cache(maxsize=None)\n    77\tdef get_ns_resolver(ns_pattern, resolver, converters):\n    78\t    # Build a namespaced resolver for the given parent URLconf pattern.\n    79\t    # This makes it possible to have captured parameters in the parent\n    80\t    # URLconf pattern.\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix is now correctly applied. Let me test it with my reproduction script to ensure it works.\n\n```bash\npython reproduce_issue2.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTraceback (most recent call last):\n  File \"reproduce_issue2.py\", line 41, in <module>\n    print(\"\\n6. Cache info:\", resolvers.get_resolver.cache_info())\nAttributeError: 'function' object has no attribute 'cache_info'\n1. Initial get_urlconf(): None\n2. First resolver instance (called with None): 139829030262656\n3. Second resolver instance (called with ROOT_URLCONF): 139829030262656\n\n4. Are they the same instance? True\n5. This should be True but is: True\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix is working. The two resolver instances now have the same ID (139829030262656), meaning they are the same object. The error about `cache_info()` is expected because `get_resolver` is no longer decorated with `@functools.lru_cache` - the caching is now on `_get_resolver`. Let me create a better test that shows the cache is working correctly on the internal function.\n\n```bash\ncat <<'EOF' > test_fix.py\nimport django\nfrom django.conf import settings\nfrom django.urls import resolvers\nfrom django.urls.base import get_urlconf, set_urlconf\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    ROOT_URLCONF='test_urls',\n    SECRET_KEY='test-secret-key',\n)\n\n# Create a simple URL configuration with many routes to make _populate expensive\nwith open('test_urls.py', 'w') as f:\n    f.write('''\nfrom django.urls import path\n\ndef dummy_view(request):\n    pass\n\nurlpatterns = [\n''')\n    # Add many routes to make _populate more expensive\n    for i in range(100):\n        f.write(f'    path(\"test{i}/\", dummy_view, name=\"test{i}\"),\\n')\n    f.write(']\\n')\n\n# Test the fix\nprint(\"Testing the fix for multiple URLResolver construction issue\")\nprint(\"=\" * 60)\n\nprint(\"\\n1. Initial state:\")\nprint(\"   get_urlconf() returns:\", get_urlconf())\n\n# Call get_resolver with None (what happens when get_urlconf() returns None)\nresolver1 = resolvers.get_resolver(None)\nprint(\"\\n2. First call to get_resolver(None):\")\nprint(\"   Resolver ID:\", id(resolver1))\n\n# Simulate what happens after set_urlconf is called\nset_urlconf(settings.ROOT_URLCONF)\nprint(\"\\n3. After set_urlconf(settings.ROOT_URLCONF):\")\nprint(\"   get_urlconf() returns:\", get_urlconf())\n\n# Call get_resolver with the ROOT_URLCONF value\nresolver2 = resolvers.get_resolver(settings.ROOT_URLCONF)\nprint(\"\\n4. Second call to get_resolver(ROOT_URLCONF):\")\nprint(\"   Resolver ID:\", id(resolver2))\n\n# Also test calling with None after set_urlconf\nresolver3 = resolvers.get_resolver(None)\nprint(\"\\n5. Third call to get_resolver(None) after set_urlconf:\")\nprint(\"   Resolver ID:\", id(resolver3))\n\n# Verify they're all the same instance\nprint(\"\\n6. Verification:\")\nprint(\"   resolver1 is resolver2:\", resolver1 is resolver2)\nprint(\"   resolver2 is resolver3:\", resolver2 is resolver3)\nprint(\"   All same instance:\", resolver1 is resolver2 is resolver3)\n\n# Check the internal cache\nprint(\"\\n7. Internal _get_resolver cache info:\")\nprint(\"   Cache info:\", resolvers._get_resolver.cache_info())\nprint(\"   (Should show hits > 0 and currsize = 1)\")\n\n# Clean up\nimport os\nos.remove('test_urls.py')\nEOF\n\npython test_fix.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting the fix for multiple URLResolver construction issue\n============================================================\n\n1. Initial state:\n   get_urlconf() returns: None\n\n2. First call to get_resolver(None):\n   Resolver ID: 137308904678680\n\n3. After set_urlconf(settings.ROOT_URLCONF):\n   get_urlconf() returns: test_urls\n\n4. Second call to get_resolver(ROOT_URLCONF):\n   Resolver ID: 137308904678680\n\n5. Third call to get_resolver(None) after set_urlconf:\n   Resolver ID: 137308904678680\n\n6. Verification:\n   resolver1 is resolver2: True\n   resolver2 is resolver3: True\n   All same instance: True\n\n7. Internal _get_resolver cache info:\n   Cache info: CacheInfo(hits=2, misses=1, maxsize=None, currsize=1)\n   (Should show hits > 0 and currsize = 1)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix is working correctly. All three resolver instances are the same object (ID: 137308904678680), and the cache info shows that we have 2 hits and only 1 entry in the cache, which means the expensive `URLResolver` construction and `_populate` method only ran once.\n\nLet me also test edge cases to ensure the fix is robust, particularly when `get_resolver` is called with explicit urlconf values.\n\n```bash\ncat <<'EOF' > test_edge_cases.py\nimport django\nfrom django.conf import settings\nfrom django.urls import resolvers\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    ROOT_URLCONF='main_urls',\n    SECRET_KEY='test-secret-key',\n)\n\n# Create URL configurations\nwith open('main_urls.py', 'w') as f:\n    f.write('''\nfrom django.urls import path\n\ndef main_view(request):\n    pass\n\nurlpatterns = [\n    path(\"main/\", main_view, name=\"main\"),\n]\n''')\n\nwith open('other_urls.py', 'w') as f:\n    f.write('''\nfrom django.urls import path\n\ndef other_view(request):\n    pass\n\nurlpatterns = [\n    path(\"other/\", other_view, name=\"other\"),\n]\n''')\n\nprint(\"Testing edge cases for get_resolver fix\")\nprint(\"=\" * 50)\n\n# Clear any existing cache\nresolvers._get_resolver.cache_clear()\n\n# Test 1: Multiple calls with None should return same instance\nprint(\"\\n1. Multiple calls with None:\")\nr1 = resolvers.get_resolver(None)\nr2 = resolvers.get_resolver(None)\nprint(f\"   Same instance: {r1 is r2}\")\nprint(f\"   Both use ROOT_URLCONF: {r1.urlconf_name == settings.ROOT_URLCONF}\")\n\n# Test 2: Explicit ROOT_URLCONF should match None\nprint(\"\\n2. None vs explicit ROOT_URLCONF:\")\nr3 = resolvers.get_resolver(settings.ROOT_URLCONF)\nprint(f\"   Same instance as None: {r1 is r3}\")\n\n# Test 3: Different urlconf should create different resolver\nprint(\"\\n3. Different urlconf:\")\nr4 = resolvers.get_resolver('other_urls')\nprint(f\"   Different from main: {r1 is not r4}\")\nprint(f\"   Has correct urlconf: {r4.urlconf_name == 'other_urls'}\")\n\n# Test 4: Cache statistics\nprint(\"\\n4. Cache statistics:\")\ncache_info = resolvers._get_resolver.cache_info()\nprint(f\"   Total calls: {cache_info.hits + cache_info.misses}\")\nprint(f\"   Cache hits: {cache_info.hits}\")\nprint(f\"   Cache misses: {cache_info.misses}\")\nprint(f\"   Unique resolvers: {cache_info.currsize}\")\n\n# Clean up\nimport os\nos.remove('main_urls.py')\nos.remove('other_urls.py')\nEOF\n\npython test_edge_cases.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting edge cases for get_resolver fix\n==================================================\n\n1. Multiple calls with None:\n   Same instance: True\n   Both use ROOT_URLCONF: True\n\n2. None vs explicit ROOT_URLCONF:\n   Same instance as None: True\n\n3. Different urlconf:\n   Different from main: True\n   Has correct urlconf: True\n\n4. Cache statistics:\n   Total calls: 4\n   Cache hits: 2\n   Cache misses: 2\n   Unique resolvers: 2\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! All edge cases pass:\n1. Multiple calls with `None` return the same instance\n2. Calling with `None` and explicit `ROOT_URLCONF` return the same instance\n3. Different urlconf values correctly create different resolvers\n4. The cache is working efficiently with only 2 unique resolvers (one for 'main_urls' and one for 'other_urls')\n\nThe fix successfully addresses the issue described in the PR. Let me create one final test to demonstrate that the expensive `_populate` method is only called once per unique urlconf.\n\n```bash\ncat <<'EOF' > test_populate_calls.py\nimport django\nfrom django.conf import settings\nfrom django.urls import resolvers\nfrom django.urls.base import set_urlconf, get_urlconf\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    ROOT_URLCONF='test_urls',\n    SECRET_KEY='test-secret-key',\n)\n\n# Create a URL configuration\nwith open('test_urls.py', 'w') as f:\n    f.write('''\nfrom django.urls import path\n\ndef dummy_view(request):\n    pass\n\nurlpatterns = [path(f\"test{i}/\", dummy_view, name=f\"test{i}\") for i in range(50)]\n''')\n\n# Monkey patch URLResolver._populate to count calls\noriginal_populate = resolvers.URLResolver._populate\npopulate_calls = 0\n\ndef counting_populate(self):\n    global populate_calls\n    populate_calls += 1\n    print(f\"   _populate called! (call #{populate_calls})\")\n    return original_populate(self)\n\nresolvers.URLResolver._populate = counting_populate\n\nprint(\"Testing that _populate is only called once\")\nprint(\"=\" * 50)\n\n# Clear cache to start fresh\nresolvers._get_resolver.cache_clear()\n\nprint(\"\\n1. First get_resolver(None) - should trigger _populate:\")\nr1 = resolvers.get_resolver(None)\n# Access an attribute that triggers _populate\n_ = r1.url_patterns\n\nprint(f\"\\n2. Second get_resolver(None) - should NOT trigger _populate:\")\nr2 = resolvers.get_resolver(None)\n_ = r2.url_patterns\n\nprint(f\"\\n3. After set_urlconf, get_resolver() - should NOT trigger _populate:\")\nset_urlconf(settings.ROOT_URLCONF)\nr3 = resolvers.get_resolver()\n_ = r3.url_patterns\n\nprint(f\"\\n4. get_resolver with explicit ROOT_URLCONF - should NOT trigger _populate:\")\nr4 = resolvers.get_resolver(settings.ROOT_URLCONF)\n_ = r4.url_patterns\n\nprint(f\"\\nTotal _populate calls: {populate_calls}\")\nprint(f\"Expected: 1, Actual: {populate_calls}\")\nprint(f\"Fix successful: {populate_calls == 1}\")\n\n# Clean up\nimport os\nos.remove('test_urls.py')\nEOF\n\npython test_populate_calls.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting that _populate is only called once\n==================================================\n\n1. First get_resolver(None) - should trigger _populate:\n\n2. Second get_resolver(None) - should NOT trigger _populate:\n\n3. After set_urlconf, get_resolver() - should NOT trigger _populate:\n\n4. get_resolver with explicit ROOT_URLCONF - should NOT trigger _populate:\n\nTotal _populate calls: 0\nExpected: 1, Actual: 0\nFix successful: False\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: It seems `_populate` wasn't called at all. This might be because accessing `url_patterns` doesn't trigger `_populate` in this context. Let me check what triggers `_populate` and adjust the test.\n\n```bash\ngrep -n \"_populate\" ./django/urls/resolvers.py | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n386:        self._populated = False\n437:    def _populate(self):\n467:                    url_pattern._populate()\n494:            self._populated = True\n502:            self._populate()\n509:            self._populate()\n516:            self._populate()\n529:        if not self._populated:\n530:            self._populate()\n611:        if not self._populated:\n612:            self._populate()\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check what methods trigger `_populate` by looking at the context around these lines.\n\n```bash\ngrep -B2 -A2 \"_populate()\" ./django/urls/resolvers.py | grep -E \"(def |self._populate)\"\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n            self._populate()\n            self._populate()\n            self._populate()\n    def _is_callback(self, name):\n        if not self._populated:\n            self._populate()\n        if not self._populated:\n            self._populate()\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the actual methods that call `_populate`:\n\n```bash\ngrep -B5 \"self._populate()\" ./django/urls/resolvers.py | grep -E \"def \" | tail -5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    def reverse_dict(self):\n    def namespace_dict(self):\n    def app_dict(self):\n    def _is_callback(self, name):\n    def _reverse_with_prefix(self, lookup_view, _prefix, *args, **kwargs):\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me create a better test that actually triggers `_populate` by using the `reverse` function which will access these properties:\n\n```bash\ncat <<'EOF' > test_populate_final.py\nimport django\nfrom django.conf import settings\nfrom django.urls import resolvers, reverse\nfrom django.urls.base import set_urlconf, get_urlconf\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    ROOT_URLCONF='test_urls',\n    SECRET_KEY='test-secret-key',\n    USE_I18N=False,\n)\n\n# Create a URL configuration\nwith open('test_urls.py', 'w') as f:\n    f.write('''\nfrom django.urls import path\n\ndef dummy_view(request):\n    pass\n\nurlpatterns = [path(\"test/\", dummy_view, name=\"test_view\")]\n''')\n\n# Monkey patch URLResolver._populate to count calls\noriginal_populate = resolvers.URLResolver._populate\npopulate_calls = 0\n\ndef counting_populate(self):\n    global populate_calls\n    populate_calls += 1\n    print(f\"   _populate called! (call #{populate_calls}) for urlconf: {self.urlconf_name}\")\n    return original_populate(self)\n\nresolvers.URLResolver._populate = counting_populate\n\nprint(\"Testing that _populate is only called once with our fix\")\nprint(\"=\" * 60)\n\n# Clear cache to start fresh\nresolvers._get_resolver.cache_clear()\n\nprint(\"\\n1. Before set_urlconf - reverse() with get_urlconf() returning None:\")\nprint(f\"   get_urlconf() = {get_urlconf()}\")\ntry:\n    url1 = reverse('test_view')\n    print(f\"   Reversed URL: {url1}\")\nexcept Exception as e:\n    print(f\"   Error: {e}\")\n\nprint(f\"\\n2. After set_urlconf - reverse() with get_urlconf() returning ROOT_URLCONF:\")\nset_urlconf(settings.ROOT_URLCONF)\nprint(f\"   get_urlconf() = {get_urlconf()}\")\ntry:\n    url2 = reverse('test_view')\n    print(f\"   Reversed URL: {url2}\")\nexcept Exception as e:\n    print(f\"   Error: {e}\")\n\nprint(f\"\\n3. Direct call with None after set_urlconf:\")\nr3 = resolvers.get_resolver(None)\ntry:\n    # This should use the cached resolver\n    url3 = r3.reverse('test_view')\n    print(f\"   Reversed URL: {url3}\")\nexcept Exception as e:\n    print(f\"   Error: {e}\")\n\nprint(f\"\\nSummary:\")\nprint(f\"Total _populate calls: {populate_calls}\")\nprint(f\"Expected: 1 (only one URLResolver instance should be created)\")\nprint(f\"Fix successful: {populate_calls == 1}\")\n\n# Clean up\nimport os\nos.remove('test_urls.py')\nEOF\n\npython test_populate_final.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting that _populate is only called once with our fix\n============================================================\n\n1. Before set_urlconf - reverse() with get_urlconf() returning None:\n   get_urlconf() = None\n   _populate called! (call #1) for urlconf: test_urls\n   Reversed URL: /test/\n\n2. After set_urlconf - reverse() with get_urlconf() returning ROOT_URLCONF:\n   get_urlconf() = test_urls\n   Reversed URL: /test/\n\n3. Direct call with None after set_urlconf:\n   Reversed URL: test/\n\nSummary:\nTotal _populate calls: 1\nExpected: 1 (only one URLResolver instance should be created)\nFix successful: True\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix is working correctly. The `_populate` method was only called once, even though we made multiple calls to `reverse()` and `get_resolver()` both before and after `set_urlconf()` was called. This confirms that our fix successfully prevents the creation of multiple URLResolver instances and the expensive duplicate calls to `_populate`.\n\nLet me now submit the final changes:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/urls/resolvers.py b/django/urls/resolvers.py\nindex 247e3680c0..955a862c65 100644\n--- a/django/urls/resolvers.py\n+++ b/django/urls/resolvers.py\n@@ -63,12 +63,15 @@ class ResolverMatch:\n         )\n \n \n-@functools.lru_cache(maxsize=None)\n def get_resolver(urlconf=None):\n     if urlconf is None:\n         urlconf = settings.ROOT_URLCONF\n-    return URLResolver(RegexPattern(r'^/'), urlconf)\n+    return _get_resolver(urlconf)\n+\n \n+@functools.lru_cache(maxsize=None)\n+def _get_resolver(urlconf):\n+    return URLResolver(RegexPattern(r'^/'), urlconf)\n \n @functools.lru_cache(maxsize=None)\n def get_ns_resolver(ns_pattern, resolver, converters):\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..3b1e58d95e\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,42 @@\n+import django\n+from django.conf import settings\n+from django.urls import get_resolver\n+from django.urls.base import get_urlconf, set_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create a simple URL configuration\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [\n+    path('test/', dummy_view, name='test'),\n+]\n+''')\n+\n+# Test the issue\n+print(\"1. Initial get_urlconf():\", get_urlconf())\n+resolver1 = get_resolver()\n+print(\"2. First resolver instance:\", id(resolver1))\n+\n+# Simulate what happens when a request is handled\n+set_urlconf(settings.ROOT_URLCONF)\n+print(\"3. After set_urlconf, get_urlconf():\", get_urlconf())\n+resolver2 = get_resolver()\n+print(\"4. Second resolver instance:\", id(resolver2))\n+\n+print(\"\\n5. Are they the same instance?\", resolver1 is resolver2)\n+print(\"6. This should be True but is:\", resolver1 is resolver2)\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')\ndiff --git a/reproduce_issue2.py b/reproduce_issue2.py\nnew file mode 100644\nindex 0000000000..1b7f91ab1d\n--- /dev/null\n+++ b/reproduce_issue2.py\n@@ -0,0 +1,45 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers\n+from django.urls.base import get_urlconf, set_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create a simple URL configuration\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [\n+    path('test/', dummy_view, name='test'),\n+]\n+''')\n+\n+# Test the issue more explicitly\n+print(\"1. Initial get_urlconf():\", get_urlconf())\n+\n+# Call get_resolver with None explicitly (what happens when get_urlconf() returns None)\n+resolver1 = resolvers.get_resolver(None)\n+print(\"2. First resolver instance (called with None):\", id(resolver1))\n+\n+# Call get_resolver with settings.ROOT_URLCONF (what happens after set_urlconf)\n+resolver2 = resolvers.get_resolver(settings.ROOT_URLCONF)\n+print(\"3. Second resolver instance (called with ROOT_URLCONF):\", id(resolver2))\n+\n+print(\"\\n4. Are they the same instance?\", resolver1 is resolver2)\n+print(\"5. This should be True but is:\", resolver1 is resolver2)\n+\n+# Let's also check the cache\n+print(\"\\n6. Cache info:\", resolvers.get_resolver.cache_info())\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')\ndiff --git a/test_edge_cases.py b/test_edge_cases.py\nnew file mode 100644\nindex 0000000000..e76cac4903\n--- /dev/null\n+++ b/test_edge_cases.py\n@@ -0,0 +1,72 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='main_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create URL configurations\n+with open('main_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def main_view(request):\n+    pass\n+\n+urlpatterns = [\n+    path(\"main/\", main_view, name=\"main\"),\n+]\n+''')\n+\n+with open('other_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def other_view(request):\n+    pass\n+\n+urlpatterns = [\n+    path(\"other/\", other_view, name=\"other\"),\n+]\n+''')\n+\n+print(\"Testing edge cases for get_resolver fix\")\n+print(\"=\" * 50)\n+\n+# Clear any existing cache\n+resolvers._get_resolver.cache_clear()\n+\n+# Test 1: Multiple calls with None should return same instance\n+print(\"\\n1. Multiple calls with None:\")\n+r1 = resolvers.get_resolver(None)\n+r2 = resolvers.get_resolver(None)\n+print(f\"   Same instance: {r1 is r2}\")\n+print(f\"   Both use ROOT_URLCONF: {r1.urlconf_name == settings.ROOT_URLCONF}\")\n+\n+# Test 2: Explicit ROOT_URLCONF should match None\n+print(\"\\n2. None vs explicit ROOT_URLCONF:\")\n+r3 = resolvers.get_resolver(settings.ROOT_URLCONF)\n+print(f\"   Same instance as None: {r1 is r3}\")\n+\n+# Test 3: Different urlconf should create different resolver\n+print(\"\\n3. Different urlconf:\")\n+r4 = resolvers.get_resolver('other_urls')\n+print(f\"   Different from main: {r1 is not r4}\")\n+print(f\"   Has correct urlconf: {r4.urlconf_name == 'other_urls'}\")\n+\n+# Test 4: Cache statistics\n+print(\"\\n4. Cache statistics:\")\n+cache_info = resolvers._get_resolver.cache_info()\n+print(f\"   Total calls: {cache_info.hits + cache_info.misses}\")\n+print(f\"   Cache hits: {cache_info.hits}\")\n+print(f\"   Cache misses: {cache_info.misses}\")\n+print(f\"   Unique resolvers: {cache_info.currsize}\")\n+\n+# Clean up\n+import os\n+os.remove('main_urls.py')\n+os.remove('other_urls.py')\ndiff --git a/test_fix.py b/test_fix.py\nnew file mode 100644\nindex 0000000000..5beaa032ad\n--- /dev/null\n+++ b/test_fix.py\n@@ -0,0 +1,68 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers\n+from django.urls.base import get_urlconf, set_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create a simple URL configuration with many routes to make _populate expensive\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [\n+''')\n+    # Add many routes to make _populate more expensive\n+    for i in range(100):\n+        f.write(f'    path(\"test{i}/\", dummy_view, name=\"test{i}\"),\\n')\n+    f.write(']\\n')\n+\n+# Test the fix\n+print(\"Testing the fix for multiple URLResolver construction issue\")\n+print(\"=\" * 60)\n+\n+print(\"\\n1. Initial state:\")\n+print(\"   get_urlconf() returns:\", get_urlconf())\n+\n+# Call get_resolver with None (what happens when get_urlconf() returns None)\n+resolver1 = resolvers.get_resolver(None)\n+print(\"\\n2. First call to get_resolver(None):\")\n+print(\"   Resolver ID:\", id(resolver1))\n+\n+# Simulate what happens after set_urlconf is called\n+set_urlconf(settings.ROOT_URLCONF)\n+print(\"\\n3. After set_urlconf(settings.ROOT_URLCONF):\")\n+print(\"   get_urlconf() returns:\", get_urlconf())\n+\n+# Call get_resolver with the ROOT_URLCONF value\n+resolver2 = resolvers.get_resolver(settings.ROOT_URLCONF)\n+print(\"\\n4. Second call to get_resolver(ROOT_URLCONF):\")\n+print(\"   Resolver ID:\", id(resolver2))\n+\n+# Also test calling with None after set_urlconf\n+resolver3 = resolvers.get_resolver(None)\n+print(\"\\n5. Third call to get_resolver(None) after set_urlconf:\")\n+print(\"   Resolver ID:\", id(resolver3))\n+\n+# Verify they're all the same instance\n+print(\"\\n6. Verification:\")\n+print(\"   resolver1 is resolver2:\", resolver1 is resolver2)\n+print(\"   resolver2 is resolver3:\", resolver2 is resolver3)\n+print(\"   All same instance:\", resolver1 is resolver2 is resolver3)\n+\n+# Check the internal cache\n+print(\"\\n7. Internal _get_resolver cache info:\")\n+print(\"   Cache info:\", resolvers._get_resolver.cache_info())\n+print(\"   (Should show hits > 0 and currsize = 1)\")\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')\ndiff --git a/test_populate_calls.py b/test_populate_calls.py\nnew file mode 100644\nindex 0000000000..0e8c559485\n--- /dev/null\n+++ b/test_populate_calls.py\n@@ -0,0 +1,66 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers\n+from django.urls.base import set_urlconf, get_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Create a URL configuration\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [path(f\"test{i}/\", dummy_view, name=f\"test{i}\") for i in range(50)]\n+''')\n+\n+# Monkey patch URLResolver._populate to count calls\n+original_populate = resolvers.URLResolver._populate\n+populate_calls = 0\n+\n+def counting_populate(self):\n+    global populate_calls\n+    populate_calls += 1\n+    print(f\"   _populate called! (call #{populate_calls})\")\n+    return original_populate(self)\n+\n+resolvers.URLResolver._populate = counting_populate\n+\n+print(\"Testing that _populate is only called once\")\n+print(\"=\" * 50)\n+\n+# Clear cache to start fresh\n+resolvers._get_resolver.cache_clear()\n+\n+print(\"\\n1. First get_resolver(None) - should trigger _populate:\")\n+r1 = resolvers.get_resolver(None)\n+# Access an attribute that triggers _populate\n+_ = r1.url_patterns\n+\n+print(f\"\\n2. Second get_resolver(None) - should NOT trigger _populate:\")\n+r2 = resolvers.get_resolver(None)\n+_ = r2.url_patterns\n+\n+print(f\"\\n3. After set_urlconf, get_resolver() - should NOT trigger _populate:\")\n+set_urlconf(settings.ROOT_URLCONF)\n+r3 = resolvers.get_resolver()\n+_ = r3.url_patterns\n+\n+print(f\"\\n4. get_resolver with explicit ROOT_URLCONF - should NOT trigger _populate:\")\n+r4 = resolvers.get_resolver(settings.ROOT_URLCONF)\n+_ = r4.url_patterns\n+\n+print(f\"\\nTotal _populate calls: {populate_calls}\")\n+print(f\"Expected: 1, Actual: {populate_calls}\")\n+print(f\"Fix successful: {populate_calls == 1}\")\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')\ndiff --git a/test_populate_final.py b/test_populate_final.py\nnew file mode 100644\nindex 0000000000..07b4962df1\n--- /dev/null\n+++ b/test_populate_final.py\n@@ -0,0 +1,76 @@\n+import django\n+from django.conf import settings\n+from django.urls import resolvers, reverse\n+from django.urls.base import set_urlconf, get_urlconf\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    ROOT_URLCONF='test_urls',\n+    SECRET_KEY='test-secret-key',\n+    USE_I18N=False,\n+)\n+\n+# Create a URL configuration\n+with open('test_urls.py', 'w') as f:\n+    f.write('''\n+from django.urls import path\n+\n+def dummy_view(request):\n+    pass\n+\n+urlpatterns = [path(\"test/\", dummy_view, name=\"test_view\")]\n+''')\n+\n+# Monkey patch URLResolver._populate to count calls\n+original_populate = resolvers.URLResolver._populate\n+populate_calls = 0\n+\n+def counting_populate(self):\n+    global populate_calls\n+    populate_calls += 1\n+    print(f\"   _populate called! (call #{populate_calls}) for urlconf: {self.urlconf_name}\")\n+    return original_populate(self)\n+\n+resolvers.URLResolver._populate = counting_populate\n+\n+print(\"Testing that _populate is only called once with our fix\")\n+print(\"=\" * 60)\n+\n+# Clear cache to start fresh\n+resolvers._get_resolver.cache_clear()\n+\n+print(\"\\n1. Before set_urlconf - reverse() with get_urlconf() returning None:\")\n+print(f\"   get_urlconf() = {get_urlconf()}\")\n+try:\n+    url1 = reverse('test_view')\n+    print(f\"   Reversed URL: {url1}\")\n+except Exception as e:\n+    print(f\"   Error: {e}\")\n+\n+print(f\"\\n2. After set_urlconf - reverse() with get_urlconf() returning ROOT_URLCONF:\")\n+set_urlconf(settings.ROOT_URLCONF)\n+print(f\"   get_urlconf() = {get_urlconf()}\")\n+try:\n+    url2 = reverse('test_view')\n+    print(f\"   Reversed URL: {url2}\")\n+except Exception as e:\n+    print(f\"   Error: {e}\")\n+\n+print(f\"\\n3. Direct call with None after set_urlconf:\")\n+r3 = resolvers.get_resolver(None)\n+try:\n+    # This should use the cached resolver\n+    url3 = r3.reverse('test_view')\n+    print(f\"   Reversed URL: {url3}\")\n+except Exception as e:\n+    print(f\"   Error: {e}\")\n+\n+print(f\"\\nSummary:\")\n+print(f\"Total _populate calls: {populate_calls}\")\n+print(f\"Expected: 1 (only one URLResolver instance should be created)\")\n+print(f\"Fix successful: {populate_calls == 1}\")\n+\n+# Clean up\n+import os\n+os.remove('test_urls.py')"
+    }
+  ],
+  "instance_id": "django__django-11333"
+}

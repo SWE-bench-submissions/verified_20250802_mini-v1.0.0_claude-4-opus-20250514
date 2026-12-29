@@ -1,0 +1,179 @@
+diff --git a/astropy/io/ascii/qdp.py b/astropy/io/ascii/qdp.py
+index 83a4f004aa..66ba59126a 100644
+--- a/astropy/io/ascii/qdp.py
++++ b/astropy/io/ascii/qdp.py
+@@ -60,7 +60,7 @@ def _line_type(line, delimiter=None):
+     ValueError: Unrecognized QDP line...
+     """
+     _decimal_re = r"[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?"
+-    _command_re = r"READ [TS]ERR(\s+[0-9]+)+"
++    _command_re = r"[Rr][Ee][Aa][Dd] [TtSs][Ee][Rr][Rr](\s+[0-9]+)+"
+ 
+     sep = delimiter
+     if delimiter is None:
+diff --git a/pyproject.toml b/pyproject.toml
+index 287a356a08..f2ee6c47cc 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1,5 +1,5 @@
+ [build-system]
+-requires = ["setuptools",
++requires = ["setuptools==68.0.0",
+             "setuptools_scm>=6.2",
+             "wheel",
+             "cython==0.29.30",
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..cb85d516cb
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python
++"""Test edge cases for QDP case sensitivity"""
++
++from astropy.io.ascii.qdp import _line_type
++
++# Test that the function correctly identifies different line types
++test_cases = [
++    # Commands - should all return 'command'
++    ("READ SERR 1 2", "command"),
++    ("read serr 1 2", "command"),
++    ("ReAd TeRr 3", "command"),
++    ("READ TERR 1 2 3", "command"),
++    ("read terr 1", "command"),
++    
++    # Data lines - should return 'data,N'
++    ("1.0 2.0 3.0", "data,3"),
++    ("1 2", "data,2"),
++    
++    # Comments
++    ("! This is a comment", "comment"),
++    ("", "comment"),
++    ("   ", "comment"),
++    
++    # New lines
++    ("NO NO NO", "new"),
++    
++    # Invalid lines - should raise ValueError
++    ("read something else", "error"),
++    ("READ", "error"),
++    ("SERR 1 2", "error"),
++]
++
++print("Testing edge cases...")
++for line, expected in test_cases:
++    try:
++        result = _line_type(line)
++        if expected == "error":
++            print(f"✗ '{line}' should have raised an error but returned: {result}")
++        else:
++            if result == expected:
++                print(f"✓ '{line}' -> {result}")
++            else:
++                print(f"✗ '{line}' expected {expected} but got {result}")
++    except ValueError as e:
++        if expected == "error":
++            print(f"✓ '{line}' correctly raised ValueError")
++        else:
++            print(f"✗ '{line}' raised unexpected error: {e}")
+diff --git a/test_qdp_comprehensive.py b/test_qdp_comprehensive.py
+new file mode 100644
+index 0000000000..01c08a683e
+--- /dev/null
++++ b/test_qdp_comprehensive.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python
++"""Comprehensive test for QDP case sensitivity fix"""
++
++import tempfile
++import os
++from astropy.table import Table
++
++test_cases = [
++    # Test various case combinations
++    ("lowercase read serr", "read serr 1 2\n1 0.5 1 0.5"),
++    ("uppercase READ SERR", "READ SERR 1 2\n1 0.5 1 0.5"),
++    ("mixed case ReAd SeRr", "ReAd SeRr 1 2\n1 0.5 1 0.5"),
++    ("lowercase read terr", "read terr 1\n1 0.5 -0.5 2"),
++    ("uppercase READ TERR", "READ TERR 1\n1 0.5 -0.5 2"),
++    ("mixed case rEaD tErR", "rEaD tErR 1\n1 0.5 -0.5 2"),
++    # Test multiple commands
++    ("multiple commands mixed case", "read terr 1\nREAD SERR 3\n1 0.5 -0.5 2 3 0.1 4"),
++]
++
++all_passed = True
++
++for test_name, content in test_cases:
++    with tempfile.NamedTemporaryFile(mode='w', suffix='.qdp', delete=False) as f:
++        f.write(content)
++        temp_file = f.name
++    
++    try:
++        print(f"Testing {test_name}...")
++        table = Table.read(temp_file, format='ascii.qdp')
++        print(f"  ✓ Success! Read {len(table)} row(s) with {len(table.colnames)} columns")
++    except Exception as e:
++        print(f"  ✗ Failed: {type(e).__name__}: {e}")
++        all_passed = False
++    finally:
++        os.unlink(temp_file)
++
++print("\n" + "="*50)
++if all_passed:
++    print("All tests passed! ✓")
++else:
++    print("Some tests failed! ✗")
+diff --git a/test_qdp_issue.py b/test_qdp_issue.py
+new file mode 100644
+index 0000000000..b5d31631c6
+--- /dev/null
++++ b/test_qdp_issue.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python
++"""Test script to reproduce the QDP case sensitivity issue"""
++
++import tempfile
++import os
++from astropy.table import Table
++
++# Create a test QDP file with lowercase command
++test_content = """read serr 1 2 
++1 0.5 1 0.5
++"""
++
++# Write to a temporary file
++with tempfile.NamedTemporaryFile(mode='w', suffix='.qdp', delete=False) as f:
++    f.write(test_content)
++    temp_file = f.name
++
++try:
++    # Try to read the file
++    print("Attempting to read QDP file with lowercase 'read serr' command...")
++    table = Table.read(temp_file, format='ascii.qdp')
++    print("Success! Table read successfully:")
++    print(table)
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
++finally:
++    # Clean up
++    os.unlink(temp_file)
++
++# Also test with uppercase (should work)
++test_content_upper = """READ SERR 1 2 
++1 0.5 1 0.5
++"""
++
++with tempfile.NamedTemporaryFile(mode='w', suffix='.qdp', delete=False) as f:
++    f.write(test_content_upper)
++    temp_file = f.name
++
++try:
++    print("\nAttempting to read QDP file with uppercase 'READ SERR' command...")
++    table = Table.read(temp_file, format='ascii.qdp')
++    print("Success! Table read successfully:")
++    print(table)
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
++finally:
++    # Clean up
++    os.unlink(temp_file)

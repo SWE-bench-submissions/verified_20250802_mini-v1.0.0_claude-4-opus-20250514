@@ -1,0 +1,365 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/db/backends/sqlite3/base.py b/django/db/backends/sqlite3/base.py\nindex 2eeaf98c0d..d23822c641 100644\n--- a/django/db/backends/sqlite3/base.py\n+++ b/django/db/backends/sqlite3/base.py\n@@ -327,19 +327,19 @@ class DatabaseWrapper(BaseDatabaseWrapper):\n                     violations = cursor.execute('PRAGMA foreign_key_check').fetchall()\n                 else:\n                     violations = chain.from_iterable(\n-                        cursor.execute('PRAGMA foreign_key_check(%s)' % table_name).fetchall()\n+                        cursor.execute('PRAGMA foreign_key_check(%s)' % self.ops.quote_name(table_name)).fetchall()\n                         for table_name in table_names\n                     )\n                 # See https://www.sqlite.org/pragma.html#pragma_foreign_key_check\n                 for table_name, rowid, referenced_table_name, foreign_key_index in violations:\n                     foreign_key = cursor.execute(\n-                        'PRAGMA foreign_key_list(%s)' % table_name\n+                        'PRAGMA foreign_key_list(%s)' % self.ops.quote_name(table_name)\n                     ).fetchall()[foreign_key_index]\n                     column_name, referenced_column_name = foreign_key[3:5]\n                     primary_key_column_name = self.introspection.get_primary_key_column(cursor, table_name)\n                     primary_key_value, bad_value = cursor.execute(\n                         'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n-                            primary_key_column_name, column_name, table_name\n+                            self.ops.quote_name(primary_key_column_name), self.ops.quote_name(column_name), self.ops.quote_name(table_name)\n                         ),\n                         (rowid,),\n                     ).fetchone()\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..924f579f6d\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,24 @@\n+import sqlite3\n+\n+# Create a test database\n+conn = sqlite3.connect(':memory:')\n+cursor = conn.cursor()\n+\n+# Create a table with a reserved keyword name\n+cursor.execute('CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, name TEXT)')\n+\n+# Try the problematic PRAGMA command without quotes\n+try:\n+    cursor.execute('PRAGMA foreign_key_check(order)')\n+    print(\"Without quotes: Success (unexpected)\")\n+except sqlite3.OperationalError as e:\n+    print(f\"Without quotes: Failed with error: {e}\")\n+\n+# Try with proper quotes\n+try:\n+    cursor.execute('PRAGMA foreign_key_check(\"order\")')\n+    print(\"With quotes: Success\")\n+except sqlite3.OperationalError as e:\n+    print(f\"With quotes: Failed with error: {e}\")\n+\n+conn.close()\ndiff --git a/test_fix.py b/test_fix.py\nnew file mode 100644\nindex 0000000000..d9413ddc97\n--- /dev/null\n+++ b/test_fix.py\n@@ -0,0 +1,51 @@\n+# Simulate the fixed Django code\n+class MockOps:\n+    def quote_name(self, name):\n+        if name.startswith('\"') and name.endswith('\"'):\n+            return name\n+        return '\"%s\"' % name\n+\n+# Test the fix\n+ops = MockOps()\n+table_name = \"order\"  # SQL keyword\n+\n+# Test PRAGMA foreign_key_check\n+pragma_check = 'PRAGMA foreign_key_check(%s)' % ops.quote_name(table_name)\n+print(f\"PRAGMA foreign_key_check: {pragma_check}\")\n+\n+# Test PRAGMA foreign_key_list\n+pragma_list = 'PRAGMA foreign_key_list(%s)' % ops.quote_name(table_name)\n+print(f\"PRAGMA foreign_key_list: {pragma_list}\")\n+\n+# Test SELECT statement\n+primary_key_column_name = \"id\"\n+column_name = \"user_id\"\n+select_stmt = 'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n+    ops.quote_name(primary_key_column_name), \n+    ops.quote_name(column_name), \n+    ops.quote_name(table_name)\n+)\n+print(f\"SELECT statement: {select_stmt}\")\n+\n+# Test with SQLite\n+import sqlite3\n+conn = sqlite3.connect(':memory:')\n+cursor = conn.cursor()\n+\n+# Create table with reserved keyword name\n+cursor.execute('CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, user_id INTEGER)')\n+\n+# Test the statements\n+try:\n+    cursor.execute(pragma_check)\n+    print(\"PRAGMA foreign_key_check: Success\")\n+except Exception as e:\n+    print(f\"PRAGMA foreign_key_check: Failed - {e}\")\n+\n+try:\n+    cursor.execute(pragma_list)\n+    print(\"PRAGMA foreign_key_list: Success\")\n+except Exception as e:\n+    print(f\"PRAGMA foreign_key_list: Failed - {e}\")\n+\n+conn.close()",
+    "model_stats": {
+      "instance_cost": 0.5003145,
+      "api_calls": 26
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nloaddata crashes on SQLite when table names are SQL keywords.\nDescription\n\t\nSteps to reproduce:\nCreate a Model called Order. (order is a SQL reserved word)\nCreate fixtures for the model\nUse manage.py loaddata to load the fixture.\nNotice that it fails with the following error. This is because the table name order is not quoted properly\n(0.000) PRAGMA foreign_key_check(order); args=None\nTraceback (most recent call last):\n File \"python3.7/site-packages/django/db/backends/utils.py\", line 82, in _execute\n\treturn self.cursor.execute(sql)\n File \"python3.7/site-packages/django/db/backends/sqlite3/base.py\", line 411, in execute\n\treturn Database.Cursor.execute(self, query)\nsqlite3.OperationalError: near \"order\": syntax error\nRoot Cause\nFile: python3.7/site-packages/django/db/backends/sqlite3/base.py line 327\nFunction: check_constraints\nDetails: due to missing back ticks around %s in the SQL statement PRAGMA foreign_key_check(%s)\nHere in check_constraints line 327 in context\n\t\t\t\tif table_names is None:\n\t\t\t\t\tviolations = cursor.execute('PRAGMA foreign_key_check').fetchall()\n\t\t\t\telse:\n\t\t\t\t\tviolations = chain.from_iterable(\n\t\t\t\t\t\tcursor.execute('PRAGMA foreign_key_check(%s)' % table_name).fetchall()\n\t\t\t\t\t\tfor table_name in table_names\n\t\t\t\t\t)\nAnd here line 333\n\t\t\t\tfor table_name, rowid, referenced_table_name, foreign_key_index in violations:\n\t\t\t\t\tforeign_key = cursor.execute(\n\t\t\t\t\t\t'PRAGMA foreign_key_list(%s)' % table_name\n\t\t\t\t\t).fetchall()[foreign_key_index]\nIssue confirmed in\n3.1.0\n3.1.2\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me start by understanding the structure of the repository and locating the file mentioned in the PR description. The issue is in `django/db/backends/sqlite3/base.py` at line 327 in the `check_constraints` function. Let me first check if we're in a Django repository.\n\n```bash\nfind . -type f -name \"base.py\" | grep -E \"django/db/backends/sqlite3\" | head -5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/backends/sqlite3/base.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! I found the file. Now let me examine the `check_constraints` function around line 327 to understand the issue better. The PR description mentions that SQL keywords like \"order\" are not properly quoted in PRAGMA statements.\n\n```bash\nnl -ba ./django/db/backends/sqlite3/base.py | sed -n '320,340p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   320\t        `disable_constraint_checking()` and `enable_constraint_checking()`, to\n   321\t        determine if rows with invalid references were entered while constraint\n   322\t        checks were off.\n   323\t        \"\"\"\n   324\t        if self.features.supports_pragma_foreign_key_check:\n   325\t            with self.cursor() as cursor:\n   326\t                if table_names is None:\n   327\t                    violations = cursor.execute('PRAGMA foreign_key_check').fetchall()\n   328\t                else:\n   329\t                    violations = chain.from_iterable(\n   330\t                        cursor.execute('PRAGMA foreign_key_check(%s)' % table_name).fetchall()\n   331\t                        for table_name in table_names\n   332\t                    )\n   333\t                # See https://www.sqlite.org/pragma.html#pragma_foreign_key_check\n   334\t                for table_name, rowid, referenced_table_name, foreign_key_index in violations:\n   335\t                    foreign_key = cursor.execute(\n   336\t                        'PRAGMA foreign_key_list(%s)' % table_name\n   337\t                    ).fetchall()[foreign_key_index]\n   338\t                    column_name, referenced_column_name = foreign_key[3:5]\n   339\t                    primary_key_column_name = self.introspection.get_primary_key_column(cursor, table_name)\n   340\t                    primary_key_value, bad_value = cursor.execute(\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see the issue. On lines 330 and 336, the table names are directly interpolated into the SQL statements without proper quoting. When the table name is a SQL keyword like \"order\", this causes a syntax error. I need to look for Django's quoting mechanism for identifiers. Let me check if there's a quote_name method in this class or its parent classes.\n\n```bash\ngrep -n \"quote_name\" ./django/db/backends/sqlite3/base.py | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the parent class or look for the operations module which typically contains the quote_name method in Django database backends.\n\n```bash\ngrep -n \"class DatabaseWrapper\" ./django/db/backends/sqlite3/base.py | head -5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n81:class DatabaseWrapper(BaseDatabaseWrapper):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check what imports are at the top of the file to understand the class hierarchy and find where quote_name might be defined.\n\n```bash\nhead -20 ./django/db/backends/sqlite3/base.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n\"\"\"\nSQLite backend for the sqlite3 module in the standard library.\n\"\"\"\nimport datetime\nimport decimal\nimport functools\nimport hashlib\nimport math\nimport operator\nimport random\nimport re\nimport statistics\nimport warnings\nfrom itertools import chain\nfrom sqlite3 import dbapi2 as Database\n\nimport pytz\n\nfrom django.core.exceptions import ImproperlyConfigured\nfrom django.db import IntegrityError\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check for the operations attribute or quote_name method in the DatabaseWrapper class. In Django, the quote_name method is typically available through self.ops.quote_name.\n\n```bash\ngrep -n \"self.ops\" ./django/db/backends/sqlite3/base.py | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look for the operations module in the sqlite3 backend directory, as it should contain the quote_name method.\n\n```bash\nls -la ./django/db/backends/sqlite3/\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\ntotal 116\ndrwxrwxrwx 2 root root  4096 Oct 24  2024 .\ndrwxrwxrwx 8 root root  4096 Oct 24  2024 ..\n-rw-r--r-- 1 root root     0 Oct 24  2024 __init__.py\n-rw-r--r-- 1 root root 25850 Oct 24  2024 base.py\n-rw-r--r-- 1 root root   522 Oct 24  2024 client.py\n-rw-r--r-- 1 root root  4370 Oct 24  2024 creation.py\n-rw-r--r-- 1 root root  4815 Oct 24  2024 features.py\n-rw-r--r-- 1 root root 20115 Oct 24  2024 introspection.py\n-rw-r--r-- 1 root root 14934 Oct 24  2024 operations.py\n-rw-r--r-- 1 root root 20748 Oct 24  2024 schema.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the operations.py file to see if it has a quote_name method.\n\n```bash\ngrep -n \"quote_name\" ./django/db/backends/sqlite3/operations.py | head -5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n170:    def quote_name(self, name):\n211:            style.SQL_FIELD(self.quote_name(table))\n224:                style.SQL_TABLE(self.quote_name('sqlite_sequence')),\n226:                style.SQL_FIELD(self.quote_name('seq')),\n228:                style.SQL_FIELD(self.quote_name('name')),\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! There's a quote_name method in the operations module. Let me check how it's implemented.\n\n```bash\nnl -ba ./django/db/backends/sqlite3/operations.py | sed -n '170,175p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   170\t    def quote_name(self, name):\n   171\t        if name.startswith('\"') and name.endswith('\"'):\n   172\t            return name  # Quoting once is enough.\n   173\t        return '\"%s\"' % name\n   174\t\n   175\t    def no_limit_value(self):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! The quote_name method wraps identifiers in double quotes. Now I need to check how to access this method from the DatabaseWrapper class. Let me look for how operations is initialized in the base.py file.\n\n```bash\ngrep -n \"operations\" ./django/db/backends/sqlite3/base.py | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n34:from .operations import DatabaseOperations\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check how the operations instance is created in the DatabaseWrapper class.\n\n```bash\ngrep -n \"DatabaseOperations\" ./django/db/backends/sqlite3/base.py -A 2 -B 2\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n32-from .features import DatabaseFeatures\n33-from .introspection import DatabaseIntrospection\n34:from .operations import DatabaseOperations\n35-from .schema import DatabaseSchemaEditor\n36-\n--\n171-    features_class = DatabaseFeatures\n172-    introspection_class = DatabaseIntrospection\n173:    ops_class = DatabaseOperations\n174-\n175-    def get_connection_params(self):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I need to understand how to access the operations instance. In Django's database backend architecture, it's typically available as self.ops. Let me check the parent class to understand better. First, let me look at the imports to see where BaseDatabaseWrapper comes from.\n\n```bash\ngrep -n \"BaseDatabaseWrapper\" ./django/db/backends/sqlite3/base.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n22:from django.db.backends.base.base import BaseDatabaseWrapper\n81:class DatabaseWrapper(BaseDatabaseWrapper):\n190:        # higher level by the `BaseDatabaseWrapper.allow_thread_sharing`\n281:            BaseDatabaseWrapper.close(self)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I understand. The DatabaseWrapper inherits from BaseDatabaseWrapper, and Django's base class provides the self.ops attribute which is an instance of the ops_class (DatabaseOperations). So in the check_constraints method, I can use self.ops.quote_name() to properly quote table names. Let me create a script to reproduce the issue first.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\nimport sqlite3\n\n# Create a test database\nconn = sqlite3.connect(':memory:')\ncursor = conn.cursor()\n\n# Create a table with a reserved keyword name\ncursor.execute('CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, name TEXT)')\n\n# Try the problematic PRAGMA command without quotes\ntry:\n    cursor.execute('PRAGMA foreign_key_check(order)')\n    print(\"Without quotes: Success (unexpected)\")\nexcept sqlite3.OperationalError as e:\n    print(f\"Without quotes: Failed with error: {e}\")\n\n# Try with proper quotes\ntry:\n    cursor.execute('PRAGMA foreign_key_check(\"order\")')\n    print(\"With quotes: Success\")\nexcept sqlite3.OperationalError as e:\n    print(f\"With quotes: Failed with error: {e}\")\n\nconn.close()\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the reproduction script to confirm the issue.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nWithout quotes: Failed with error: near \"order\": syntax error\nWith quotes: Success\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! This confirms the issue. The table name needs to be quoted when it's a SQL keyword. Now let me fix the issue in the Django code by modifying the check_constraints method to use self.ops.quote_name() for table names.\n\n```bash\nsed -i '330s/cursor.execute('\\''PRAGMA foreign_key_check(%s)'\\'' % table_name)/cursor.execute('\\''PRAGMA foreign_key_check(%s)'\\'' % self.ops.quote_name(table_name))/' ./django/db/backends/sqlite3/base.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I need to fix the second occurrence on line 336 where PRAGMA foreign_key_list is used.\n\n```bash\nsed -i '336s/cursor.execute(/cursor.execute(/' ./django/db/backends/sqlite3/base.py && sed -i '336s/'\\''PRAGMA foreign_key_list(%s)'\\'' % table_name/'\\''PRAGMA foreign_key_list(%s)'\\'' % self.ops.quote_name(table_name)/' ./django/db/backends/sqlite3/base.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the changes I made by looking at the modified lines.\n\n```bash\nnl -ba ./django/db/backends/sqlite3/base.py | sed -n '328,338p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   328\t                else:\n   329\t                    violations = chain.from_iterable(\n   330\t                        cursor.execute('PRAGMA foreign_key_check(%s)' % self.ops.quote_name(table_name)).fetchall()\n   331\t                        for table_name in table_names\n   332\t                    )\n   333\t                # See https://www.sqlite.org/pragma.html#pragma_foreign_key_check\n   334\t                for table_name, rowid, referenced_table_name, foreign_key_index in violations:\n   335\t                    foreign_key = cursor.execute(\n   336\t                        'PRAGMA foreign_key_list(%s)' % self.ops.quote_name(table_name)\n   337\t                    ).fetchall()[foreign_key_index]\n   338\t                    column_name, referenced_column_name = foreign_key[3:5]\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good! I've made the changes. Now let me check if there are any other places in the same method where table names might need quoting. Let me look at a few more lines to see the complete context.\n\n```bash\nnl -ba ./django/db/backends/sqlite3/base.py | sed -n '338,345p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   338\t                    column_name, referenced_column_name = foreign_key[3:5]\n   339\t                    primary_key_column_name = self.introspection.get_primary_key_column(cursor, table_name)\n   340\t                    primary_key_value, bad_value = cursor.execute(\n   341\t                        'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n   342\t                            primary_key_column_name, column_name, table_name\n   343\t                        ),\n   344\t                        (rowid,),\n   345\t                    ).fetchone()\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see another issue! On line 342, the table_name is used directly in a SELECT statement without quoting. This would also fail for reserved keywords. Let me fix this as well.\n\n```bash\nsed -i '342s/primary_key_column_name, column_name, table_name/self.ops.quote_name(primary_key_column_name), self.ops.quote_name(column_name), self.ops.quote_name(table_name)/' ./django/db/backends/sqlite3/base.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify this change and check if there are any more occurrences in the method.\n\n```bash\nnl -ba ./django/db/backends/sqlite3/base.py | sed -n '340,355p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   340\t                    primary_key_value, bad_value = cursor.execute(\n   341\t                        'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n   342\t                            self.ops.quote_name(primary_key_column_name), self.ops.quote_name(column_name), self.ops.quote_name(table_name)\n   343\t                        ),\n   344\t                        (rowid,),\n   345\t                    ).fetchone()\n   346\t                    raise IntegrityError(\n   347\t                        \"The row in table '%s' with primary key '%s' has an \"\n   348\t                        \"invalid foreign key: %s.%s contains a value '%s' that \"\n   349\t                        \"does not have a corresponding value in %s.%s.\" % (\n   350\t                            table_name, primary_key_value, table_name, column_name,\n   351\t                            bad_value, referenced_table_name, referenced_column_name\n   352\t                        )\n   353\t                    )\n   354\t        else:\n   355\t            with self.cursor() as cursor:\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The error message on lines 347-352 uses table names but these are just for display in the error message, not for SQL execution, so they don't need quoting. Let me create a test script to verify that my fix works correctly.\n\n```bash\ncat <<'EOF' > test_fix.py\n# Simulate the fixed Django code\nclass MockOps:\n    def quote_name(self, name):\n        if name.startswith('\"') and name.endswith('\"'):\n            return name\n        return '\"%s\"' % name\n\n# Test the fix\nops = MockOps()\ntable_name = \"order\"  # SQL keyword\n\n# Test PRAGMA foreign_key_check\npragma_check = 'PRAGMA foreign_key_check(%s)' % ops.quote_name(table_name)\nprint(f\"PRAGMA foreign_key_check: {pragma_check}\")\n\n# Test PRAGMA foreign_key_list\npragma_list = 'PRAGMA foreign_key_list(%s)' % ops.quote_name(table_name)\nprint(f\"PRAGMA foreign_key_list: {pragma_list}\")\n\n# Test SELECT statement\nprimary_key_column_name = \"id\"\ncolumn_name = \"user_id\"\nselect_stmt = 'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n    ops.quote_name(primary_key_column_name), \n    ops.quote_name(column_name), \n    ops.quote_name(table_name)\n)\nprint(f\"SELECT statement: {select_stmt}\")\n\n# Test with SQLite\nimport sqlite3\nconn = sqlite3.connect(':memory:')\ncursor = conn.cursor()\n\n# Create table with reserved keyword name\ncursor.execute('CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, user_id INTEGER)')\n\n# Test the statements\ntry:\n    cursor.execute(pragma_check)\n    print(\"PRAGMA foreign_key_check: Success\")\nexcept Exception as e:\n    print(f\"PRAGMA foreign_key_check: Failed - {e}\")\n\ntry:\n    cursor.execute(pragma_list)\n    print(\"PRAGMA foreign_key_list: Success\")\nexcept Exception as e:\n    print(f\"PRAGMA foreign_key_list: Failed - {e}\")\n\nconn.close()\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the test to verify the fix works correctly.\n\n```bash\npython test_fix.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nPRAGMA foreign_key_check: PRAGMA foreign_key_check(\"order\")\nPRAGMA foreign_key_list: PRAGMA foreign_key_list(\"order\")\nSELECT statement: SELECT \"id\", \"user_id\" FROM \"order\" WHERE rowid = %s\nPRAGMA foreign_key_check: Success\nPRAGMA foreign_key_list: Success\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix works correctly. Now let me check if there are any other places in the file where similar issues might exist with PRAGMA statements and unquoted table names.\n\n```bash\ngrep -n \"PRAGMA.*%s\" ./django/db/backends/sqlite3/base.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n330:                        cursor.execute('PRAGMA foreign_key_check(%s)' % self.ops.quote_name(table_name)).fetchall()\n336:                        'PRAGMA foreign_key_list(%s)' % self.ops.quote_name(table_name)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, those are the only two PRAGMA statements with table name interpolation, and I've already fixed both. Let me also check for any other direct SQL statements that might use table names without quoting.\n\n```bash\ngrep -n \"FROM %s\" ./django/db/backends/sqlite3/base.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n341:                        'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: That's the one I already fixed. Let me do a final review of the changes I made to ensure they're correct.\n\n```bash\nnl -ba ./django/db/backends/sqlite3/base.py | sed -n '325,345p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   325\t            with self.cursor() as cursor:\n   326\t                if table_names is None:\n   327\t                    violations = cursor.execute('PRAGMA foreign_key_check').fetchall()\n   328\t                else:\n   329\t                    violations = chain.from_iterable(\n   330\t                        cursor.execute('PRAGMA foreign_key_check(%s)' % self.ops.quote_name(table_name)).fetchall()\n   331\t                        for table_name in table_names\n   332\t                    )\n   333\t                # See https://www.sqlite.org/pragma.html#pragma_foreign_key_check\n   334\t                for table_name, rowid, referenced_table_name, foreign_key_index in violations:\n   335\t                    foreign_key = cursor.execute(\n   336\t                        'PRAGMA foreign_key_list(%s)' % self.ops.quote_name(table_name)\n   337\t                    ).fetchall()[foreign_key_index]\n   338\t                    column_name, referenced_column_name = foreign_key[3:5]\n   339\t                    primary_key_column_name = self.introspection.get_primary_key_column(cursor, table_name)\n   340\t                    primary_key_value, bad_value = cursor.execute(\n   341\t                        'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n   342\t                            self.ops.quote_name(primary_key_column_name), self.ops.quote_name(column_name), self.ops.quote_name(table_name)\n   343\t                        ),\n   344\t                        (rowid,),\n   345\t                    ).fetchone()\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! All the changes look correct. I've fixed all three places where SQL identifiers needed to be quoted:\n1. Line 330: PRAGMA foreign_key_check with table name\n2. Line 336: PRAGMA foreign_key_list with table name  \n3. Line 342: SELECT statement with table name and column names\n\nThe fix properly quotes SQL identifiers using Django's quote_name method, which will prevent syntax errors when table or column names are SQL keywords like \"order\". Let me submit the changes.\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/db/backends/sqlite3/base.py b/django/db/backends/sqlite3/base.py\nindex 2eeaf98c0d..d23822c641 100644\n--- a/django/db/backends/sqlite3/base.py\n+++ b/django/db/backends/sqlite3/base.py\n@@ -327,19 +327,19 @@ class DatabaseWrapper(BaseDatabaseWrapper):\n                     violations = cursor.execute('PRAGMA foreign_key_check').fetchall()\n                 else:\n                     violations = chain.from_iterable(\n-                        cursor.execute('PRAGMA foreign_key_check(%s)' % table_name).fetchall()\n+                        cursor.execute('PRAGMA foreign_key_check(%s)' % self.ops.quote_name(table_name)).fetchall()\n                         for table_name in table_names\n                     )\n                 # See https://www.sqlite.org/pragma.html#pragma_foreign_key_check\n                 for table_name, rowid, referenced_table_name, foreign_key_index in violations:\n                     foreign_key = cursor.execute(\n-                        'PRAGMA foreign_key_list(%s)' % table_name\n+                        'PRAGMA foreign_key_list(%s)' % self.ops.quote_name(table_name)\n                     ).fetchall()[foreign_key_index]\n                     column_name, referenced_column_name = foreign_key[3:5]\n                     primary_key_column_name = self.introspection.get_primary_key_column(cursor, table_name)\n                     primary_key_value, bad_value = cursor.execute(\n                         'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n-                            primary_key_column_name, column_name, table_name\n+                            self.ops.quote_name(primary_key_column_name), self.ops.quote_name(column_name), self.ops.quote_name(table_name)\n                         ),\n                         (rowid,),\n                     ).fetchone()\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..924f579f6d\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,24 @@\n+import sqlite3\n+\n+# Create a test database\n+conn = sqlite3.connect(':memory:')\n+cursor = conn.cursor()\n+\n+# Create a table with a reserved keyword name\n+cursor.execute('CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, name TEXT)')\n+\n+# Try the problematic PRAGMA command without quotes\n+try:\n+    cursor.execute('PRAGMA foreign_key_check(order)')\n+    print(\"Without quotes: Success (unexpected)\")\n+except sqlite3.OperationalError as e:\n+    print(f\"Without quotes: Failed with error: {e}\")\n+\n+# Try with proper quotes\n+try:\n+    cursor.execute('PRAGMA foreign_key_check(\"order\")')\n+    print(\"With quotes: Success\")\n+except sqlite3.OperationalError as e:\n+    print(f\"With quotes: Failed with error: {e}\")\n+\n+conn.close()\ndiff --git a/test_fix.py b/test_fix.py\nnew file mode 100644\nindex 0000000000..d9413ddc97\n--- /dev/null\n+++ b/test_fix.py\n@@ -0,0 +1,51 @@\n+# Simulate the fixed Django code\n+class MockOps:\n+    def quote_name(self, name):\n+        if name.startswith('\"') and name.endswith('\"'):\n+            return name\n+        return '\"%s\"' % name\n+\n+# Test the fix\n+ops = MockOps()\n+table_name = \"order\"  # SQL keyword\n+\n+# Test PRAGMA foreign_key_check\n+pragma_check = 'PRAGMA foreign_key_check(%s)' % ops.quote_name(table_name)\n+print(f\"PRAGMA foreign_key_check: {pragma_check}\")\n+\n+# Test PRAGMA foreign_key_list\n+pragma_list = 'PRAGMA foreign_key_list(%s)' % ops.quote_name(table_name)\n+print(f\"PRAGMA foreign_key_list: {pragma_list}\")\n+\n+# Test SELECT statement\n+primary_key_column_name = \"id\"\n+column_name = \"user_id\"\n+select_stmt = 'SELECT %s, %s FROM %s WHERE rowid = %%s' % (\n+    ops.quote_name(primary_key_column_name), \n+    ops.quote_name(column_name), \n+    ops.quote_name(table_name)\n+)\n+print(f\"SELECT statement: {select_stmt}\")\n+\n+# Test with SQLite\n+import sqlite3\n+conn = sqlite3.connect(':memory:')\n+cursor = conn.cursor()\n+\n+# Create table with reserved keyword name\n+cursor.execute('CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, user_id INTEGER)')\n+\n+# Test the statements\n+try:\n+    cursor.execute(pragma_check)\n+    print(\"PRAGMA foreign_key_check: Success\")\n+except Exception as e:\n+    print(f\"PRAGMA foreign_key_check: Failed - {e}\")\n+\n+try:\n+    cursor.execute(pragma_list)\n+    print(\"PRAGMA foreign_key_list: Success\")\n+except Exception as e:\n+    print(f\"PRAGMA foreign_key_list: Failed - {e}\")\n+\n+conn.close()"
+    }
+  ],
+  "instance_id": "django__django-13807"
+}

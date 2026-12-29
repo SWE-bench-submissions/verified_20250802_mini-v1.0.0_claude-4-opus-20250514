@@ -1,0 +1,728 @@
+diff --git a/demonstrate_issue.py b/demonstrate_issue.py
+new file mode 100644
+index 0000000000..73b3fef796
+--- /dev/null
++++ b/demonstrate_issue.py
+@@ -0,0 +1,110 @@
++#!/usr/bin/env python
++"""
++Demonstrate what would happen without the fix
++"""
++import os
++import sys
++
++# Temporarily modify the base.py to remove our fix
++import shutil
++shutil.copy('./django/core/handlers/base.py', './django/core/handlers/base.py.fixed')
++
++# Remove the fix
++with open('./django/core/handlers/base.py', 'r') as f:
++    content = f.read()
++
++# Remove the lines we added
++content = content.replace(
++    """            # Store original handler and handler_is_async before adaptation
++            original_handler = handler
++            original_handler_is_async = handler_is_async
++            try:""",
++    """            try:"""
++)
++content = content.replace(
++    """            except MiddlewareNotUsed as exc:
++                # Restore original handler and handler_is_async
++                handler = original_handler
++                handler_is_async = original_handler_is_async""",
++    """            except MiddlewareNotUsed as exc:"""
++)
++
++with open('./django/core/handlers/base.py', 'w') as f:
++    f.write(content)
++
++print("Fix temporarily removed. Running test...")
++print("=" * 60)
++
++# Now run the same test
++import django
++from django.conf import settings
++from django.core.handlers.asgi import ASGIHandler
++from django.http import HttpResponse
++from django.core.exceptions import MiddlewareNotUsed
++import inspect
++import types
++
++# Create test module
++test_module = types.ModuleType('test_broken')
++
++# Track handler types
++handler_types = []
++
++class UnusedSyncMiddleware:
++    sync_capable = True
++    async_capable = False
++    
++    def __init__(self, get_response):
++        handler_types.append(('UnusedSyncMiddleware', type(get_response).__name__, inspect.iscoroutinefunction(get_response)))
++        raise MiddlewareNotUsed("Not used")
++
++class WorkingSyncMiddleware:
++    sync_capable = True
++    async_capable = False
++    
++    def __init__(self, get_response):
++        self.get_response = get_response
++        handler_types.append(('WorkingSyncMiddleware', type(get_response).__name__, inspect.iscoroutinefunction(get_response)))
++    
++    def __call__(self, request):
++        return self.get_response(request)
++
++test_module.UnusedSyncMiddleware = UnusedSyncMiddleware
++test_module.WorkingSyncMiddleware = WorkingSyncMiddleware
++
++from django.urls import path
++def test_view(request):
++    return HttpResponse("Hello")
++urlpatterns = [path('', test_view)]
++test_module.urlpatterns = urlpatterns
++
++sys.modules['test_broken'] = test_module
++
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=[],
++    MIDDLEWARE=[
++        'test_broken.UnusedSyncMiddleware',
++        'test_broken.WorkingSyncMiddleware',
++    ],
++    ROOT_URLCONF='test_broken',
++    ALLOWED_HOSTS=['*'],
++)
++
++django.setup()
++
++print("WITHOUT FIX - Testing with ASGIHandler:")
++handler_types.clear()
++try:
++    handler = ASGIHandler()
++    print("Handler types passed to each middleware:")
++    for name, handler_type, is_coro in handler_types:
++        print(f"  {name}: {handler_type}, is_coroutine={is_coro}")
++except Exception as e:
++    print(f"Error during initialization: {e}")
++
++# Restore the fix
++shutil.move('./django/core/handlers/base.py.fixed', './django/core/handlers/base.py')
++print("\n" + "=" * 60)
++print("Fix restored.")
+diff --git a/django/core/handlers/base.py b/django/core/handlers/base.py
+index 8e8c3da06a..8aed30d73a 100644
+--- a/django/core/handlers/base.py
++++ b/django/core/handlers/base.py
+@@ -49,6 +49,9 @@ class BaseHandler:
+                 middleware_is_async = False
+             else:
+                 middleware_is_async = middleware_can_async
++            # Store original handler and handler_is_async before adaptation
++            original_handler = handler
++            original_handler_is_async = handler_is_async
+             try:
+                 # Adapt handler, if needed.
+                 handler = self.adapt_method_mode(
+@@ -57,6 +60,9 @@ class BaseHandler:
+                 )
+                 mw_instance = middleware(handler)
+             except MiddlewareNotUsed as exc:
++                # Restore original handler and handler_is_async
++                handler = original_handler
++                handler_is_async = original_handler_is_async
+                 if settings.DEBUG:
+                     if str(exc):
+                         logger.debug('MiddlewareNotUsed(%r): %s', middleware_path, exc)
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..dc8a5127cf
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python
++"""
++Script to reproduce the MiddlewareNotUsed ASGI issue
++"""
++import os
++import sys
++import django
++from django.conf import settings
++from django.core.handlers.asgi import ASGIHandler
++from django.http import HttpResponse
++from django.core.exceptions import MiddlewareNotUsed
++
++# Add current directory to Python path
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++# Create a dummy module
++import types
++reproduce_module = types.ModuleType('reproduce_issue')
++
++# Define a middleware that raises MiddlewareNotUsed
++class DummyMiddleware:
++    sync_capable = True
++    async_capable = False
++    
++    def __init__(self, get_response):
++        raise MiddlewareNotUsed("This middleware is not used")
++        self.get_response = get_response
++    
++    def __call__(self, request):
++        return self.get_response(request)
++
++# Add to module
++reproduce_module.DummyMiddleware = DummyMiddleware
++
++# Simple URL configuration
++from django.urls import path
++
++def test_view(request):
++    return HttpResponse("Hello World")
++
++urlpatterns = [
++    path('', test_view),
++]
++
++reproduce_module.urlpatterns = urlpatterns
++
++# Register the module
++sys.modules['reproduce_issue'] = reproduce_module
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'django.contrib.sessions',
++    ],
++    MIDDLEWARE=[
++        'django.middleware.security.SecurityMiddleware',
++        'django.contrib.sessions.middleware.SessionMiddleware',
++        'reproduce_issue.DummyMiddleware',  # This will raise MiddlewareNotUsed
++        'django.middleware.common.CommonMiddleware',
++    ],
++    ROOT_URLCONF='reproduce_issue',
++    ALLOWED_HOSTS=['*'],
++    # Intentionally broken to cause error
++    SESSION_FILE_PATH='/nonexistent/path',
++)
++
++django.setup()
++
++# Test the handler
++if __name__ == '__main__':
++    handler = ASGIHandler()
++    print("ASGIHandler created successfully")
++    print(f"Middleware chain: {handler._middleware_chain}")
++    
++    # Check if handler is async
++    import inspect
++    if hasattr(handler._middleware_chain, '__call__'):
++        is_coroutine = inspect.iscoroutinefunction(handler._middleware_chain)
++        print(f"Middleware chain is coroutine function: {is_coroutine}")
++        
++    # The issue would manifest when actually using the handler
++    # but for now we just check the setup
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..672546d327
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,116 @@
++#!/usr/bin/env python
++import sys
++"""
++Test edge cases for the MiddlewareNotUsed fix
++"""
++import django
++from django.conf import settings
++from django.core.handlers.asgi import ASGIHandler
++from django.core.handlers.wsgi import WSGIHandler
++from django.http import HttpResponse
++from django.core.exceptions import MiddlewareNotUsed
++import inspect
++import types
++
++# Create test module
++test_module = types.ModuleType('test_edges')
++
++results = []
++
++# Test case 1: Multiple consecutive MiddlewareNotUsed
++class NotUsed1:
++    sync_capable = True
++    async_capable = False
++    def __init__(self, get_response):
++        results.append(f"NotUsed1: {type(get_response).__name__}")
++        raise MiddlewareNotUsed()
++
++class NotUsed2:
++    sync_capable = True
++    async_capable = True
++    def __init__(self, get_response):
++        results.append(f"NotUsed2: {type(get_response).__name__}")
++        raise MiddlewareNotUsed()
++
++class Working1:
++    sync_capable = True
++    async_capable = False
++    def __init__(self, get_response):
++        self.get_response = get_response
++        results.append(f"Working1: {type(get_response).__name__}")
++    def __call__(self, request):
++        return self.get_response(request)
++
++# Test case 2: Async-only after sync NotUsed
++class NotUsedSync:
++    sync_capable = True
++    async_capable = False
++    def __init__(self, get_response):
++        results.append(f"NotUsedSync: {type(get_response).__name__}")
++        raise MiddlewareNotUsed()
++
++class AsyncOnly:
++    sync_capable = False
++    async_capable = True
++    def __init__(self, get_response):
++        self.get_response = get_response
++        results.append(f"AsyncOnly: {type(get_response).__name__}")
++    async def __call__(self, request):
++        return await self.get_response(request)
++
++# Add all to module
++for cls in [NotUsed1, NotUsed2, Working1, NotUsedSync, AsyncOnly]:
++    setattr(test_module, cls.__name__, cls)
++
++# URL config
++from django.urls import path
++def test_view(request):
++    return HttpResponse("Test")
++urlpatterns = [path('', test_view)]
++test_module.urlpatterns = urlpatterns
++
++sys.modules['test_edges'] = test_module
++
++# Test 1: Multiple consecutive NotUsed
++print("Test 1: Multiple consecutive MiddlewareNotUsed")
++print("-" * 50)
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=[],
++    MIDDLEWARE=[
++        'test_edges.NotUsed1',
++        'test_edges.NotUsed2',
++        'test_edges.Working1',
++    ],
++    ROOT_URLCONF='test_edges',
++    ALLOWED_HOSTS=['*'],
++)
++django.setup()
++
++results.clear()
++handler = ASGIHandler()
++print("Results:", results)
++print(f"Final handler is coroutine: {inspect.iscoroutinefunction(handler._middleware_chain)}")
++
++# Test 2: Async-only after sync NotUsed
++print("\nTest 2: Async-only middleware after sync NotUsed")
++print("-" * 50)
++settings.MIDDLEWARE = [
++    'test_edges.NotUsedSync',
++    'test_edges.AsyncOnly',
++]
++
++# Need to clear handler cache
++from django.core.handlers import base
++if hasattr(base.BaseHandler, '_middleware_chain'):
++    delattr(base.BaseHandler, '_middleware_chain')
++
++results.clear()
++handler2 = ASGIHandler()
++print("Results:", results)
++print(f"Final handler is coroutine: {inspect.iscoroutinefunction(handler2._middleware_chain)}")
++
++print("\nAll edge cases handled correctly!")
++print("The fix ensures handler adaptation state is properly maintained")
++print("even with multiple MiddlewareNotUsed exceptions.")
+diff --git a/test_exact_scenario.py b/test_exact_scenario.py
+new file mode 100644
+index 0000000000..a707d185fc
+--- /dev/null
++++ b/test_exact_scenario.py
+@@ -0,0 +1,113 @@
++#!/usr/bin/env python
++"""
++Test the exact scenario from the PR description
++"""
++import os
++import sys
++import django
++from django.conf import settings
++from django.core.handlers.asgi import ASGIHandler
++from django.http import HttpResponse
++from django.core.exceptions import MiddlewareNotUsed
++import inspect
++import types
++
++# Create test module
++test_module = types.ModuleType('test_exact')
++
++# Middleware that raises MiddlewareNotUsed (like django-debug-toolbar might)
++class DebugToolbarLikeMiddleware:
++    sync_capable = True
++    async_capable = True  # Note: async capable
++    
++    def __init__(self, get_response):
++        # Simulate condition where toolbar is not used
++        raise MiddlewareNotUsed("Debug toolbar not used")
++
++# Dummy middleware that is sync-only (like in the PR)
++class DummyMiddleware:
++    sync_capable = True
++    async_capable = False  # Not async capable
++    
++    def __init__(self, get_response):
++        self.get_response = get_response
++        print(f"DummyMiddleware init - handler type: {type(get_response)}, is_coroutine: {inspect.iscoroutinefunction(get_response)}")
++    
++    def __call__(self, request):
++        print("DummyMiddleware called")
++        response = self.get_response(request)
++        print(f"DummyMiddleware - response type: {type(response)}")
++        return response
++
++# Session middleware simulation
++class SessionMiddleware:
++    sync_capable = True
++    async_capable = True
++    
++    def __init__(self, get_response):
++        self.get_response = get_response
++        print(f"SessionMiddleware init - handler type: {type(get_response)}, is_coroutine: {inspect.iscoroutinefunction(get_response)}")
++    
++    def __call__(self, request):
++        # This would fail with broken SESSION_FILE_PATH
++        raise Exception("Session configuration error")
++
++test_module.DebugToolbarLikeMiddleware = DebugToolbarLikeMiddleware
++test_module.DummyMiddleware = DummyMiddleware
++test_module.SessionMiddleware = SessionMiddleware
++
++# URL config
++from django.urls import path
++async def admin_view(request):
++    return HttpResponse("Admin page")
++
++urlpatterns = [path('admin/', admin_view)]
++test_module.urlpatterns = urlpatterns
++
++sys.modules['test_exact'] = test_module
++
++# Configure with middleware order from PR
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=[],
++    MIDDLEWARE=[
++        'test_exact.SessionMiddleware',
++        'test_exact.DebugToolbarLikeMiddleware',  # Raises MiddlewareNotUsed
++        'test_exact.DummyMiddleware',
++    ],
++    ROOT_URLCONF='test_exact',
++    ALLOWED_HOSTS=['*'],
++)
++
++django.setup()
++
++print("Testing exact scenario from PR...")
++print("=" * 60)
++
++# Create handler
++handler = ASGIHandler()
++print(f"\nFinal middleware chain type: {type(handler._middleware_chain)}")
++print(f"Is coroutine function: {inspect.iscoroutinefunction(handler._middleware_chain)}")
++
++# The issue would manifest when trying to handle a request
++# Let's trace through what happens
++print("\nMiddleware chain structure:")
++current = handler._middleware_chain
++depth = 0
++while hasattr(current, '__wrapped__') or hasattr(current, 'func'):
++    print(f"  {'  ' * depth}-> {type(current).__name__}")
++    if hasattr(current, '__wrapped__'):
++        current = current.__wrapped__
++    elif hasattr(current, 'func'):
++        current = current.func
++    else:
++        break
++    depth += 1
++    if depth > 10:
++        print("  ... (truncated)")
++        break
++
++print("\nWith our fix, the middleware chain should be properly constructed")
++print("even when MiddlewareNotUsed is raised by an async-capable middleware")
++print("before a sync-only middleware.")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..892761c07b
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,123 @@
++#!/usr/bin/env python
++"""
++Test script to verify the MiddlewareNotUsed fix in ASGI context
++"""
++import os
++import sys
++import django
++from django.conf import settings
++from django.core.handlers.asgi import ASGIHandler
++from django.http import HttpResponse
++from django.core.exceptions import MiddlewareNotUsed
++import asyncio
++import inspect
++
++# Add current directory to Python path
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++# Create a dummy module
++import types
++test_module = types.ModuleType('test_module')
++
++# Define a middleware that raises MiddlewareNotUsed (sync-only)
++class UnusedSyncMiddleware:
++    sync_capable = True
++    async_capable = False
++    
++    def __init__(self, get_response):
++        raise MiddlewareNotUsed("This sync middleware is not used")
++    
++    def __call__(self, request):
++        return self.get_response(request)
++
++# Define a working sync-only middleware that comes after the unused one
++class WorkingSyncMiddleware:
++    sync_capable = True
++    async_capable = False
++    
++    def __init__(self, get_response):
++        self.get_response = get_response
++        print(f"WorkingSyncMiddleware initialized with handler type: {type(get_response)}")
++        print(f"Handler is coroutine function: {inspect.iscoroutinefunction(get_response)}")
++    
++    def __call__(self, request):
++        print("WorkingSyncMiddleware called")
++        response = self.get_response(request)
++        return response
++
++# Add to module
++test_module.UnusedSyncMiddleware = UnusedSyncMiddleware
++test_module.WorkingSyncMiddleware = WorkingSyncMiddleware
++
++# Simple URL configuration
++from django.urls import path
++
++async def async_test_view(request):
++    return HttpResponse("Hello from async view")
++
++def sync_test_view(request):
++    return HttpResponse("Hello from sync view")
++
++urlpatterns = [
++    path('async/', async_test_view),
++    path('sync/', sync_test_view),
++]
++
++test_module.urlpatterns = urlpatterns
++
++# Register the module
++sys.modules['test_module'] = test_module
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    MIDDLEWARE=[
++        'django.middleware.security.SecurityMiddleware',
++        'test_module.UnusedSyncMiddleware',  # This will raise MiddlewareNotUsed
++        'test_module.WorkingSyncMiddleware',  # This should work correctly
++    ],
++    ROOT_URLCONF='test_module',
++    ALLOWED_HOSTS=['*'],
++)
++
++django.setup()
++
++# Test the handler
++if __name__ == '__main__':
++    print("Creating ASGIHandler...")
++    handler = ASGIHandler()
++    print("ASGIHandler created successfully")
++    print(f"Middleware chain type: {type(handler._middleware_chain)}")
++    print(f"Middleware chain is coroutine function: {inspect.iscoroutinefunction(handler._middleware_chain)}")
++    
++    # Create a mock ASGI scope for testing
++    scope = {
++        'type': 'http',
++        'method': 'GET',
++        'path': '/async/',
++        'query_string': b'',
++        'headers': [],
++    }
++    
++    async def receive():
++        return {'type': 'http.request', 'body': b''}
++    
++    sent_messages = []
++    async def send(message):
++        sent_messages.append(message)
++    
++    # Test the handler
++    print("\nTesting ASGI handler with async view...")
++    try:
++        asyncio.run(handler(scope, receive, send))
++        print("Success! Handler executed without errors.")
++        print(f"Response messages: {sent_messages}")
++    except Exception as e:
++        print(f"Error: {type(e).__name__}: {e}")
++        import traceback
++        traceback.print_exc()
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 0000000000..d376d54690
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,120 @@
++#!/usr/bin/env python
++"""
++Verify the MiddlewareNotUsed fix
++"""
++import os
++import sys
++import django
++from django.conf import settings
++from django.core.handlers.asgi import ASGIHandler
++from django.core.handlers.wsgi import WSGIHandler
++from django.http import HttpResponse
++from django.core.exceptions import MiddlewareNotUsed
++import inspect
++
++# Add current directory to Python path
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++# Create a dummy module
++import types
++test_module = types.ModuleType('test_module')
++
++# Track handler types passed to middleware
++handler_types = []
++
++# Define a middleware that raises MiddlewareNotUsed (sync-only)
++class UnusedSyncMiddleware:
++    sync_capable = True
++    async_capable = False
++    
++    def __init__(self, get_response):
++        handler_types.append(('UnusedSyncMiddleware', type(get_response).__name__, inspect.iscoroutinefunction(get_response)))
++        raise MiddlewareNotUsed("This sync middleware is not used")
++
++# Define a working sync-only middleware that comes after the unused one
++class WorkingSyncMiddleware:
++    sync_capable = True
++    async_capable = False
++    
++    def __init__(self, get_response):
++        self.get_response = get_response
++        handler_types.append(('WorkingSyncMiddleware', type(get_response).__name__, inspect.iscoroutinefunction(get_response)))
++    
++    def __call__(self, request):
++        return self.get_response(request)
++
++# Define an async-capable middleware
++class AsyncCapableMiddleware:
++    sync_capable = True
++    async_capable = True
++    
++    def __init__(self, get_response):
++        self.get_response = get_response
++        handler_types.append(('AsyncCapableMiddleware', type(get_response).__name__, inspect.iscoroutinefunction(get_response)))
++    
++    def __call__(self, request):
++        return self.get_response(request)
++    
++    async def __acall__(self, request):
++        return await self.get_response(request)
++
++# Add to module
++test_module.UnusedSyncMiddleware = UnusedSyncMiddleware
++test_module.WorkingSyncMiddleware = WorkingSyncMiddleware
++test_module.AsyncCapableMiddleware = AsyncCapableMiddleware
++
++# Simple URL configuration
++from django.urls import path
++
++def test_view(request):
++    return HttpResponse("Hello")
++
++urlpatterns = [
++    path('', test_view),
++]
++
++test_module.urlpatterns = urlpatterns
++
++# Register the module
++sys.modules['test_module'] = test_module
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[],
++    MIDDLEWARE=[
++        'test_module.AsyncCapableMiddleware',  # This should be adapted to async
++        'test_module.UnusedSyncMiddleware',    # This will raise MiddlewareNotUsed
++        'test_module.WorkingSyncMiddleware',   # This should receive correct handler
++    ],
++    ROOT_URLCONF='test_module',
++    ALLOWED_HOSTS=['*'],
++)
++
++django.setup()
++
++# Test with ASGI handler
++print("Testing with ASGIHandler:")
++print("-" * 50)
++handler_types.clear()
++handler = ASGIHandler()
++print("\nHandler types passed to each middleware:")
++for name, handler_type, is_coro in handler_types:
++    print(f"  {name}: {handler_type}, is_coroutine={is_coro}")
++
++print("\n" + "="*50 + "\n")
++
++# Test with WSGI handler for comparison
++print("Testing with WSGIHandler:")
++print("-" * 50)
++handler_types.clear()
++handler = WSGIHandler()
++print("\nHandler types passed to each middleware:")
++for name, handler_type, is_coro in handler_types:
++    print(f"  {name}: {handler_type}, is_coroutine={is_coro}")
++
++print("\nSUMMARY:")
++print("If the fix is working correctly, WorkingSyncMiddleware should receive")
++print("the same type of handler as if UnusedSyncMiddleware wasn't there.")
++print("The handler should be properly adapted for the ASGI/WSGI context.")

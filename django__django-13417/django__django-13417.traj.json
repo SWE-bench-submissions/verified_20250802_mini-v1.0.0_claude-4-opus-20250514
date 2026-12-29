@@ -1,0 +1,287 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex 85cd8311a7..cb362dbf56 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -1219,12 +1219,15 @@ class QuerySet:\n         \"\"\"\n         Return True if the QuerySet is ordered -- i.e. has an order_by()\n         clause or a default ordering on the model (or is empty).\n+        \n+        Note: When GROUP BY is used without explicit ordering, default\n+        model ordering is not applied, so ordered returns False.\n         \"\"\"\n         if isinstance(self, EmptyQuerySet):\n             return True\n         if self.query.extra_order_by or self.query.order_by:\n             return True\n-        elif self.query.default_ordering and self.query.get_meta().ordering:\n+        elif self.query.default_ordering and self.query.get_meta().ordering and not self.query.group_by:\n             return True\n         else:\n             return False\ndiff --git a/final_test.py b/final_test.py\nnew file mode 100644\nindex 0000000000..cae87e72e7\n--- /dev/null\n+++ b/final_test.py\n@@ -0,0 +1,60 @@\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+    SECRET_KEY='test-secret-key'\n+)\n+\n+django.setup()\n+\n+# Define the exact model from the PR description\n+class Foo(models.Model):\n+    uuid = models.CharField(max_length=100, primary_key=True)\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test_app'\n+        ordering = ['name']\n+\n+# Create the table\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Foo)\n+\n+print(\"Reproducing the exact scenario from the PR description:\")\n+print()\n+\n+# First query\n+qs = Foo.objects.all()\n+print(\"qs = Foo.objects.all()\")\n+print(f\"SQL => '{qs.query}'\")\n+print(f\"qs.ordered # => {qs.ordered}\")\n+print(f\"qs.query.default_ordering # => {qs.query.default_ordering}\")\n+print()\n+print(\"############################################\")\n+print()\n+\n+# Second query\n+qs2 = Foo.objects.annotate(Count(\"pk\")).all()\n+print('qs2 = Foo.objects.annotate(Count(\"pk\")).all()')\n+print(f\"SQL => '{qs2.query}'\")\n+print(f\"qs2.ordered # => {qs2.ordered}\")\n+print(f\"qs2.query.default_ordering # => {qs2.query.default_ordering}\")\n+print()\n+print(\"FIXED: qs2.ordered now correctly returns False!\")\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..199580fae5\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,68 @@\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+    SECRET_KEY='test-secret-key'\n+)\n+\n+django.setup()\n+\n+# Define a test model\n+class Foo(models.Model):\n+    uuid = models.CharField(max_length=100, primary_key=True)\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test_app'\n+        ordering = ['name']\n+\n+# Create the table\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Foo)\n+\n+# Test the issue\n+print(\"Testing QuerySet.ordered property with GROUP BY queries...\")\n+print()\n+\n+# Test 1: Regular queryset\n+qs = Foo.objects.all()\n+print(\"Test 1: Regular queryset\")\n+print(f\"SQL: {qs.query}\")\n+print(f\"qs.ordered: {qs.ordered}\")\n+print(f\"qs.query.default_ordering: {qs.query.default_ordering}\")\n+print(f\"qs.query.group_by: {qs.query.group_by}\")\n+print()\n+\n+# Test 2: Annotated queryset with Count\n+qs2 = Foo.objects.annotate(Count(\"pk\")).all()\n+print(\"Test 2: Annotated queryset with Count\")\n+print(f\"SQL: {qs2.query}\")\n+print(f\"qs2.ordered: {qs2.ordered}\")\n+print(f\"qs2.query.default_ordering: {qs2.query.default_ordering}\")\n+print(f\"qs2.query.group_by: {qs2.query.group_by}\")\n+print()\n+\n+# Test 3: Annotated queryset with explicit order_by\n+qs3 = Foo.objects.annotate(Count(\"pk\")).order_by('name')\n+print(\"Test 3: Annotated queryset with explicit order_by\")\n+print(f\"SQL: {qs3.query}\")\n+print(f\"qs3.ordered: {qs3.ordered}\")\n+print(f\"qs3.query.default_ordering: {qs3.query.default_ordering}\")\n+print(f\"qs3.query.group_by: {qs3.query.group_by}\")\ndiff --git a/test_edge_cases.py b/test_edge_cases.py\nnew file mode 100644\nindex 0000000000..755b7508ca\n--- /dev/null\n+++ b/test_edge_cases.py\n@@ -0,0 +1,104 @@\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count, Sum\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+    SECRET_KEY='test-secret-key'\n+)\n+\n+django.setup()\n+\n+# Define test models\n+class ModelWithOrdering(models.Model):\n+    id = models.AutoField(primary_key=True)\n+    name = models.CharField(max_length=100)\n+    value = models.IntegerField()\n+    \n+    class Meta:\n+        app_label = 'test_app'\n+        ordering = ['name']\n+\n+class ModelWithoutOrdering(models.Model):\n+    id = models.AutoField(primary_key=True)\n+    name = models.CharField(max_length=100)\n+    value = models.IntegerField()\n+    \n+    class Meta:\n+        app_label = 'test_app'\n+\n+# Create the tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(ModelWithOrdering)\n+    schema_editor.create_model(ModelWithoutOrdering)\n+\n+print(\"Testing edge cases for QuerySet.ordered property...\")\n+print()\n+\n+# Test 1: Model with ordering, no GROUP BY\n+qs1 = ModelWithOrdering.objects.all()\n+print(\"Test 1: Model with ordering, no GROUP BY\")\n+print(f\"ordered: {qs1.ordered} (should be True)\")\n+print()\n+\n+# Test 2: Model with ordering, GROUP BY from annotate\n+qs2 = ModelWithOrdering.objects.annotate(Count('id'))\n+print(\"Test 2: Model with ordering, GROUP BY from annotate\")\n+print(f\"ordered: {qs2.ordered} (should be False)\")\n+print()\n+\n+# Test 3: Model with ordering, GROUP BY with explicit order_by\n+qs3 = ModelWithOrdering.objects.annotate(Count('id')).order_by('name')\n+print(\"Test 3: Model with ordering, GROUP BY with explicit order_by\")\n+print(f\"ordered: {qs3.ordered} (should be True)\")\n+print()\n+\n+# Test 4: Model without ordering, no GROUP BY\n+qs4 = ModelWithoutOrdering.objects.all()\n+print(\"Test 4: Model without ordering, no GROUP BY\")\n+print(f\"ordered: {qs4.ordered} (should be False)\")\n+print()\n+\n+# Test 5: Model without ordering, GROUP BY from annotate\n+qs5 = ModelWithoutOrdering.objects.annotate(Count('id'))\n+print(\"Test 5: Model without ordering, GROUP BY from annotate\")\n+print(f\"ordered: {qs5.ordered} (should be False)\")\n+print()\n+\n+# Test 6: Model without ordering, GROUP BY with explicit order_by\n+qs6 = ModelWithoutOrdering.objects.annotate(Count('id')).order_by('name')\n+print(\"Test 6: Model without ordering, GROUP BY with explicit order_by\")\n+print(f\"ordered: {qs6.ordered} (should be True)\")\n+print()\n+\n+# Test 7: Multiple annotations\n+qs7 = ModelWithOrdering.objects.annotate(count=Count('id'), sum=Sum('value'))\n+print(\"Test 7: Multiple annotations with GROUP BY\")\n+print(f\"ordered: {qs7.ordered} (should be False)\")\n+print()\n+\n+# Test 8: Empty order_by() to clear default ordering\n+qs8 = ModelWithOrdering.objects.order_by()\n+print(\"Test 8: Empty order_by() to clear default ordering\")\n+print(f\"ordered: {qs8.ordered} (should be False)\")\n+print()\n+\n+# Test 9: Values with GROUP BY\n+qs9 = ModelWithOrdering.objects.values('name').annotate(Count('id'))\n+print(\"Test 9: Values with GROUP BY\")\n+print(f\"ordered: {qs9.ordered} (should be False)\")",
+    "model_stats": {
+      "instance_cost": 0.6031072499999999,
+      "api_calls": 20
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nQuerySet.ordered property is incorrect for GROUP BY queries on models with Meta.ordering.\nDescription\n\t\nUsing the annotate function on a queryset doesn't keep the default ordering set in model's meta class.\nA property should say whether the queryset will be ordered or not. I wanted to use the qs.ordered property for this but it seems to stay truthy, even if the resulting SQL query will not have an ORDER BY clause.\nExample: \nqs = Foo.objects.all()\n\u200b\n# SQL => 'SELECT \"foo_foo\".\"uuid\", \"foo_foo\".\"name\" FROM \"foo_foo\" ORDER BY \"foo_foo\".\"name\" ASC'\n\u200b\nqs.ordered # => True\nqs.query.default_ordering # => True\n\u200b\n############################################\n\u200b\nqs2 = Foo.objects.annotate(Count(\"pk\")).all()\n\u200b\n# SQL => 'SELECT \"foo_foo\".\"uuid\", \"foo_foo\".\"name\", COUNT(\"foo_foo\".\"uuid\") AS \"pk__count\" FROM \"foo_foo\" GROUP BY \"foo_foo\".\"uuid\"'\n\u200b\nqs2.ordered # => True\nqs2.query.default_ordering # => True\nIf it can help : I'm using PostgreSQL\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that the `QuerySet.ordered` property returns `True` even when using `annotate()` with `Count()` which creates a GROUP BY query that doesn't include an ORDER BY clause. Let me first explore the Django codebase to understand how the `ordered` property works and where it's defined.\n\n```bash\nfind . -type f -name \"*.py\" | grep -E \"(query|queryset)\" | grep -v __pycache__ | grep -v test | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/models/query_utils.py\n./django/db/models/sql/query.py\n./django/db/models/query.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the `query.py` file in the models directory since that's likely where the QuerySet class is defined and where the `ordered` property would be.\n\n```bash\ngrep -n \"class QuerySet\" ./django/db/models/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n184:class QuerySet:\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Found the QuerySet class. Now let me look for the `ordered` property in this file.\n\n```bash\ngrep -n \"ordered\" ./django/db/models/query.py | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n668:        for obj in (self if self.ordered else self.order_by('pk'))[:1]:\n673:        for obj in (self.reverse() if self.ordered else self.order_by('-pk'))[:1]:\n1218:    def ordered(self):\n1220:        Return True if the QuerySet is ordered -- i.e. has an order_by()\n1928:        #  - pk_idx: the index of the primary key field in the reordered\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Found the `ordered` property at line 1218. Let me examine its implementation to understand how it currently works.\n\n```bash\nnl -ba ./django/db/models/query.py | sed -n '1218,1230p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1218\t    def ordered(self):\n  1219\t        \"\"\"\n  1220\t        Return True if the QuerySet is ordered -- i.e. has an order_by()\n  1221\t        clause or a default ordering on the model (or is empty).\n  1222\t        \"\"\"\n  1223\t        if isinstance(self, EmptyQuerySet):\n  1224\t            return True\n  1225\t        if self.query.extra_order_by or self.query.order_by:\n  1226\t            return True\n  1227\t        elif self.query.default_ordering and self.query.get_meta().ordering:\n  1228\t            return True\n  1229\t        else:\n  1230\t            return False\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see the current implementation of the `ordered` property. It checks for:\n1. If it's an EmptyQuerySet (returns True)\n2. If there's explicit ordering via extra_order_by or order_by\n3. If there's default ordering from the model's Meta.ordering\n\nThe issue is that when using `annotate()` with aggregation functions like `Count()`, it creates a GROUP BY query, and in SQL, when you have GROUP BY without explicit ORDER BY, the results are not ordered even if the model has default ordering. The current implementation doesn't account for this case.\n\nLet me check the SQL query generation to understand how GROUP BY affects ordering.\n\n```bash\ngrep -n \"GROUP BY\" ./django/db/models/sql/query.py | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n430:        # must produce just one result and thus must not use GROUP BY. But we\n432:        # query, so those would force us to use GROUP BY.\n530:                # Disable GROUP BY aliases to avoid orphaning references to the\n1999:        Expand the GROUP BY clause required by the query.\n2206:        # Selected annotations must be known before setting the GROUP BY\n2210:            # Disable GROUP BY aliases to avoid orphaning references to the\n2215:            # Resolve GROUP BY annotation references if they are not part of\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look for the `group_by` attribute in the Query class to understand how GROUP BY is tracked.\n\n```bash\ngrep -n \"group_by\" ./django/db/models/sql/query.py | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n177:        # The group_by attribute can have one of the following forms:\n182:        # See compiler.get_group_by() for details.\n183:        self.group_by = None\n438:        if (isinstance(self.group_by, tuple) or self.is_sliced or existing_annotations or\n462:                    inner_query.group_by = (self.model._meta.pk.get_col(inner_query.get_initial_alias()),)\n528:            if q.group_by is True:\n532:                q.set_group_by(allow_aliases=False)\n846:        if isinstance(self.group_by, tuple):\n847:            self.group_by = tuple([col.relabeled_clone(change_map) for col in self.group_by])\n1997:    def set_group_by(self, allow_aliases=True):\n2019:        group_by = list(self.select)\n2022:                signature = inspect.signature(annotation.get_group_by_cols)\n2027:                        '%s.%s.get_group_by_cols().'\n2030:                    group_by_cols = annotation.get_group_by_cols()\n2034:                    group_by_cols = annotation.get_group_by_cols(alias=alias)\n2035:                group_by.extend(group_by_cols)\n2036:        self.group_by = tuple(group_by)\n2208:        if self.group_by is True:\n2212:            self.set_group_by(allow_aliases=False)\n2214:        elif self.group_by:\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see that the Query class has a `group_by` attribute. Now I need to understand when GROUP BY is set and how it affects ordering. Let me create a test script to reproduce the issue described in the PR.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\nimport os\nimport django\nfrom django.conf import settings\nfrom django.db import models\nfrom django.db.models import Count\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n    SECRET_KEY='test-secret-key'\n)\n\ndjango.setup()\n\n# Define a test model\nclass Foo(models.Model):\n    uuid = models.CharField(max_length=100, primary_key=True)\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test_app'\n        ordering = ['name']\n\n# Create the table\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(Foo)\n\n# Test the issue\nprint(\"Testing QuerySet.ordered property with GROUP BY queries...\")\nprint()\n\n# Test 1: Regular queryset\nqs = Foo.objects.all()\nprint(\"Test 1: Regular queryset\")\nprint(f\"SQL: {qs.query}\")\nprint(f\"qs.ordered: {qs.ordered}\")\nprint(f\"qs.query.default_ordering: {qs.query.default_ordering}\")\nprint(f\"qs.query.group_by: {qs.query.group_by}\")\nprint()\n\n# Test 2: Annotated queryset with Count\nqs2 = Foo.objects.annotate(Count(\"pk\")).all()\nprint(\"Test 2: Annotated queryset with Count\")\nprint(f\"SQL: {qs2.query}\")\nprint(f\"qs2.ordered: {qs2.ordered}\")\nprint(f\"qs2.query.default_ordering: {qs2.query.default_ordering}\")\nprint(f\"qs2.query.group_by: {qs2.query.group_by}\")\nprint()\n\n# Test 3: Annotated queryset with explicit order_by\nqs3 = Foo.objects.annotate(Count(\"pk\")).order_by('name')\nprint(\"Test 3: Annotated queryset with explicit order_by\")\nprint(f\"SQL: {qs3.query}\")\nprint(f\"qs3.ordered: {qs3.ordered}\")\nprint(f\"qs3.query.default_ordering: {qs3.query.default_ordering}\")\nprint(f\"qs3.query.group_by: {qs3.query.group_by}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the reproduction script to see the current behavior and confirm the issue.\n\n```bash\ncd /tmp && python /workspace/reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>2</returncode>\n<output>\npython: can't open file '/workspace/reproduce_issue.py': [Errno 2] No such file or directory\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to run it from the current directory. Let me fix that.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting QuerySet.ordered property with GROUP BY queries...\n\nTest 1: Regular queryset\nSQL: SELECT \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\" FROM \"test_app_foo\" ORDER BY \"test_app_foo\".\"name\" ASC\nqs.ordered: True\nqs.query.default_ordering: True\nqs.query.group_by: None\n\nTest 2: Annotated queryset with Count\nSQL: SELECT \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\", COUNT(\"test_app_foo\".\"uuid\") AS \"pk__count\" FROM \"test_app_foo\" GROUP BY \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\"\nqs2.ordered: True\nqs2.query.default_ordering: True\nqs2.query.group_by: True\n\nTest 3: Annotated queryset with explicit order_by\nSQL: SELECT \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\", COUNT(\"test_app_foo\".\"uuid\") AS \"pk__count\" FROM \"test_app_foo\" GROUP BY \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\" ORDER BY \"test_app_foo\".\"name\" ASC\nqs3.ordered: True\nqs3.query.default_ordering: True\nqs3.query.group_by: True\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! I've confirmed the issue. In Test 2, we can see that:\n1. The SQL query has GROUP BY but no ORDER BY clause\n2. `qs2.ordered` still returns `True` (which is incorrect)\n3. `qs2.query.group_by` is `True`\n\nThe problem is that the `ordered` property doesn't check if there's a GROUP BY without an explicit ORDER BY. When there's a GROUP BY, the default ordering from Meta.ordering is not applied unless explicitly specified.\n\nNow I need to fix the `ordered` property in the QuerySet class to handle this case. The fix should check if there's a GROUP BY and no explicit ordering, in which case it should return False.\n\n```bash\nnl -ba ./django/db/models/query.py | sed -n '1218,1235p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1218\t    def ordered(self):\n  1219\t        \"\"\"\n  1220\t        Return True if the QuerySet is ordered -- i.e. has an order_by()\n  1221\t        clause or a default ordering on the model (or is empty).\n  1222\t        \"\"\"\n  1223\t        if isinstance(self, EmptyQuerySet):\n  1224\t            return True\n  1225\t        if self.query.extra_order_by or self.query.order_by:\n  1226\t            return True\n  1227\t        elif self.query.default_ordering and self.query.get_meta().ordering:\n  1228\t            return True\n  1229\t        else:\n  1230\t            return False\n  1231\t\n  1232\t    @property\n  1233\t    def db(self):\n  1234\t        \"\"\"Return the database used if this query is executed now.\"\"\"\n  1235\t        if self._for_write:\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I need to modify the `ordered` property to check for GROUP BY. When there's a GROUP BY clause without explicit ordering (extra_order_by or order_by), the default ordering is not applied, so the property should return False. Let me update the implementation:\n\n```bash\nsed -i '1227,1228s/elif self.query.default_ordering and self.query.get_meta().ordering:/elif self.query.default_ordering and self.query.get_meta().ordering and not self.query.group_by:/' ./django/db/models/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, I've updated the `ordered` property. Now let me verify the change was applied correctly by viewing the updated code:\n\n```bash\nnl -ba ./django/db/models/query.py | sed -n '1218,1235p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1218\t    def ordered(self):\n  1219\t        \"\"\"\n  1220\t        Return True if the QuerySet is ordered -- i.e. has an order_by()\n  1221\t        clause or a default ordering on the model (or is empty).\n  1222\t        \"\"\"\n  1223\t        if isinstance(self, EmptyQuerySet):\n  1224\t            return True\n  1225\t        if self.query.extra_order_by or self.query.order_by:\n  1226\t            return True\n  1227\t        elif self.query.default_ordering and self.query.get_meta().ordering and not self.query.group_by:\n  1228\t            return True\n  1229\t        else:\n  1230\t            return False\n  1231\t\n  1232\t    @property\n  1233\t    def db(self):\n  1234\t        \"\"\"Return the database used if this query is executed now.\"\"\"\n  1235\t        if self._for_write:\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The change has been applied. Now I need to test if this fix works correctly. Let me run the reproduction script again to see if the `ordered` property now returns the correct value.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting QuerySet.ordered property with GROUP BY queries...\n\nTest 1: Regular queryset\nSQL: SELECT \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\" FROM \"test_app_foo\" ORDER BY \"test_app_foo\".\"name\" ASC\nqs.ordered: True\nqs.query.default_ordering: True\nqs.query.group_by: None\n\nTest 2: Annotated queryset with Count\nSQL: SELECT \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\", COUNT(\"test_app_foo\".\"uuid\") AS \"pk__count\" FROM \"test_app_foo\" GROUP BY \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\"\nqs2.ordered: False\nqs2.query.default_ordering: True\nqs2.query.group_by: True\n\nTest 3: Annotated queryset with explicit order_by\nSQL: SELECT \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\", COUNT(\"test_app_foo\".\"uuid\") AS \"pk__count\" FROM \"test_app_foo\" GROUP BY \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\" ORDER BY \"test_app_foo\".\"name\" ASC\nqs3.ordered: True\nqs3.query.default_ordering: True\nqs3.query.group_by: True\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix is working correctly:\n- Test 1: Regular queryset still returns `ordered=True` (correct, has ORDER BY from Meta.ordering)\n- Test 2: Annotated queryset with Count now returns `ordered=False` (correct, has GROUP BY but no ORDER BY)\n- Test 3: Annotated queryset with explicit order_by returns `ordered=True` (correct, has both GROUP BY and ORDER BY)\n\nLet me create a more comprehensive test to ensure our fix handles edge cases properly:\n\n```bash\ncat <<'EOF' > test_edge_cases.py\nimport os\nimport django\nfrom django.conf import settings\nfrom django.db import models\nfrom django.db.models import Count, Sum\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n    SECRET_KEY='test-secret-key'\n)\n\ndjango.setup()\n\n# Define test models\nclass ModelWithOrdering(models.Model):\n    id = models.AutoField(primary_key=True)\n    name = models.CharField(max_length=100)\n    value = models.IntegerField()\n    \n    class Meta:\n        app_label = 'test_app'\n        ordering = ['name']\n\nclass ModelWithoutOrdering(models.Model):\n    id = models.AutoField(primary_key=True)\n    name = models.CharField(max_length=100)\n    value = models.IntegerField()\n    \n    class Meta:\n        app_label = 'test_app'\n\n# Create the tables\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(ModelWithOrdering)\n    schema_editor.create_model(ModelWithoutOrdering)\n\nprint(\"Testing edge cases for QuerySet.ordered property...\")\nprint()\n\n# Test 1: Model with ordering, no GROUP BY\nqs1 = ModelWithOrdering.objects.all()\nprint(\"Test 1: Model with ordering, no GROUP BY\")\nprint(f\"ordered: {qs1.ordered} (should be True)\")\nprint()\n\n# Test 2: Model with ordering, GROUP BY from annotate\nqs2 = ModelWithOrdering.objects.annotate(Count('id'))\nprint(\"Test 2: Model with ordering, GROUP BY from annotate\")\nprint(f\"ordered: {qs2.ordered} (should be False)\")\nprint()\n\n# Test 3: Model with ordering, GROUP BY with explicit order_by\nqs3 = ModelWithOrdering.objects.annotate(Count('id')).order_by('name')\nprint(\"Test 3: Model with ordering, GROUP BY with explicit order_by\")\nprint(f\"ordered: {qs3.ordered} (should be True)\")\nprint()\n\n# Test 4: Model without ordering, no GROUP BY\nqs4 = ModelWithoutOrdering.objects.all()\nprint(\"Test 4: Model without ordering, no GROUP BY\")\nprint(f\"ordered: {qs4.ordered} (should be False)\")\nprint()\n\n# Test 5: Model without ordering, GROUP BY from annotate\nqs5 = ModelWithoutOrdering.objects.annotate(Count('id'))\nprint(\"Test 5: Model without ordering, GROUP BY from annotate\")\nprint(f\"ordered: {qs5.ordered} (should be False)\")\nprint()\n\n# Test 6: Model without ordering, GROUP BY with explicit order_by\nqs6 = ModelWithoutOrdering.objects.annotate(Count('id')).order_by('name')\nprint(\"Test 6: Model without ordering, GROUP BY with explicit order_by\")\nprint(f\"ordered: {qs6.ordered} (should be True)\")\nprint()\n\n# Test 7: Multiple annotations\nqs7 = ModelWithOrdering.objects.annotate(count=Count('id'), sum=Sum('value'))\nprint(\"Test 7: Multiple annotations with GROUP BY\")\nprint(f\"ordered: {qs7.ordered} (should be False)\")\nprint()\n\n# Test 8: Empty order_by() to clear default ordering\nqs8 = ModelWithOrdering.objects.order_by()\nprint(\"Test 8: Empty order_by() to clear default ordering\")\nprint(f\"ordered: {qs8.ordered} (should be False)\")\nprint()\n\n# Test 9: Values with GROUP BY\nqs9 = ModelWithOrdering.objects.values('name').annotate(Count('id'))\nprint(\"Test 9: Values with GROUP BY\")\nprint(f\"ordered: {qs9.ordered} (should be False)\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the edge case tests to ensure our fix handles all scenarios correctly:\n\n```bash\npython test_edge_cases.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting edge cases for QuerySet.ordered property...\n\nTest 1: Model with ordering, no GROUP BY\nordered: True (should be True)\n\nTest 2: Model with ordering, GROUP BY from annotate\nordered: False (should be False)\n\nTest 3: Model with ordering, GROUP BY with explicit order_by\nordered: True (should be True)\n\nTest 4: Model without ordering, no GROUP BY\nordered: False (should be False)\n\nTest 5: Model without ordering, GROUP BY from annotate\nordered: False (should be False)\n\nTest 6: Model without ordering, GROUP BY with explicit order_by\nordered: True (should be True)\n\nTest 7: Multiple annotations with GROUP BY\nordered: False (should be False)\n\nTest 8: Empty order_by() to clear default ordering\nordered: False (should be False)\n\nTest 9: Values with GROUP BY\nordered: False (should be False)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! All edge cases are passing correctly. Our fix properly handles:\n1. Models with and without default ordering\n2. GROUP BY queries from annotations\n3. Explicit order_by() with GROUP BY\n4. Multiple annotations\n5. Empty order_by() to clear ordering\n6. Values queries with GROUP BY\n\nThe fix is simple and effective: when there's a GROUP BY clause (`self.query.group_by` is truthy) and no explicit ordering, the default ordering from Meta.ordering is not applied, so `ordered` should return False.\n\nLet me also update the docstring to reflect this behavior:\n\n```bash\nsed -i '1220,1221s/Return True if the QuerySet is ordered -- i.e. has an order_by()/Return True if the QuerySet is ordered -- i.e. has an order_by()/' ./django/db/models/query.py && sed -i '1221s/clause or a default ordering on the model (or is empty)./clause or a default ordering on the model (or is empty).\\n        \\n        Note: When GROUP BY is used without explicit ordering, default\\n        model ordering is not applied, so ordered returns False./' ./django/db/models/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check if the docstring was updated correctly:\n\n```bash\nnl -ba ./django/db/models/query.py | sed -n '1218,1235p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1218\t    def ordered(self):\n  1219\t        \"\"\"\n  1220\t        Return True if the QuerySet is ordered -- i.e. has an order_by()\n  1221\t        clause or a default ordering on the model (or is empty).\n  1222\t        \n  1223\t        Note: When GROUP BY is used without explicit ordering, default\n  1224\t        model ordering is not applied, so ordered returns False.\n  1225\t        \"\"\"\n  1226\t        if isinstance(self, EmptyQuerySet):\n  1227\t            return True\n  1228\t        if self.query.extra_order_by or self.query.order_by:\n  1229\t            return True\n  1230\t        elif self.query.default_ordering and self.query.get_meta().ordering and not self.query.group_by:\n  1231\t            return True\n  1232\t        else:\n  1233\t            return False\n  1234\t\n  1235\t    @property\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! The docstring has been updated to explain the GROUP BY behavior. Now let me run one final test to make sure everything is working correctly with the actual Django ORM behavior:\n\n```bash\ncat <<'EOF' > final_test.py\nimport os\nimport django\nfrom django.conf import settings\nfrom django.db import models\nfrom django.db.models import Count\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n    SECRET_KEY='test-secret-key'\n)\n\ndjango.setup()\n\n# Define the exact model from the PR description\nclass Foo(models.Model):\n    uuid = models.CharField(max_length=100, primary_key=True)\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test_app'\n        ordering = ['name']\n\n# Create the table\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(Foo)\n\nprint(\"Reproducing the exact scenario from the PR description:\")\nprint()\n\n# First query\nqs = Foo.objects.all()\nprint(\"qs = Foo.objects.all()\")\nprint(f\"SQL => '{qs.query}'\")\nprint(f\"qs.ordered # => {qs.ordered}\")\nprint(f\"qs.query.default_ordering # => {qs.query.default_ordering}\")\nprint()\nprint(\"############################################\")\nprint()\n\n# Second query\nqs2 = Foo.objects.annotate(Count(\"pk\")).all()\nprint('qs2 = Foo.objects.annotate(Count(\"pk\")).all()')\nprint(f\"SQL => '{qs2.query}'\")\nprint(f\"qs2.ordered # => {qs2.ordered}\")\nprint(f\"qs2.query.default_ordering # => {qs2.query.default_ordering}\")\nprint()\nprint(\"FIXED: qs2.ordered now correctly returns False!\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the final test to confirm our fix addresses the exact issue from the PR:\n\n```bash\npython final_test.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nReproducing the exact scenario from the PR description:\n\nqs = Foo.objects.all()\nSQL => 'SELECT \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\" FROM \"test_app_foo\" ORDER BY \"test_app_foo\".\"name\" ASC'\nqs.ordered # => True\nqs.query.default_ordering # => True\n\n############################################\n\nqs2 = Foo.objects.annotate(Count(\"pk\")).all()\nSQL => 'SELECT \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\", COUNT(\"test_app_foo\".\"uuid\") AS \"pk__count\" FROM \"test_app_foo\" GROUP BY \"test_app_foo\".\"uuid\", \"test_app_foo\".\"name\"'\nqs2.ordered # => False\nqs2.query.default_ordering # => True\n\nFIXED: qs2.ordered now correctly returns False!\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix is working exactly as expected. The issue from the PR has been resolved:\n\n1. Before the fix: `qs2.ordered` returned `True` even though the SQL query had no ORDER BY clause\n2. After the fix: `qs2.ordered` correctly returns `False` when there's a GROUP BY without explicit ordering\n\nThe fix is minimal and targeted:\n- We added a check for `not self.query.group_by` in the condition that checks for default ordering\n- This ensures that when GROUP BY is present without explicit ordering, the `ordered` property returns `False`\n- The docstring has been updated to document this behavior\n\nLet me submit the changes:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/db/models/query.py b/django/db/models/query.py\nindex 85cd8311a7..cb362dbf56 100644\n--- a/django/db/models/query.py\n+++ b/django/db/models/query.py\n@@ -1219,12 +1219,15 @@ class QuerySet:\n         \"\"\"\n         Return True if the QuerySet is ordered -- i.e. has an order_by()\n         clause or a default ordering on the model (or is empty).\n+        \n+        Note: When GROUP BY is used without explicit ordering, default\n+        model ordering is not applied, so ordered returns False.\n         \"\"\"\n         if isinstance(self, EmptyQuerySet):\n             return True\n         if self.query.extra_order_by or self.query.order_by:\n             return True\n-        elif self.query.default_ordering and self.query.get_meta().ordering:\n+        elif self.query.default_ordering and self.query.get_meta().ordering and not self.query.group_by:\n             return True\n         else:\n             return False\ndiff --git a/final_test.py b/final_test.py\nnew file mode 100644\nindex 0000000000..cae87e72e7\n--- /dev/null\n+++ b/final_test.py\n@@ -0,0 +1,60 @@\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+    SECRET_KEY='test-secret-key'\n+)\n+\n+django.setup()\n+\n+# Define the exact model from the PR description\n+class Foo(models.Model):\n+    uuid = models.CharField(max_length=100, primary_key=True)\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test_app'\n+        ordering = ['name']\n+\n+# Create the table\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Foo)\n+\n+print(\"Reproducing the exact scenario from the PR description:\")\n+print()\n+\n+# First query\n+qs = Foo.objects.all()\n+print(\"qs = Foo.objects.all()\")\n+print(f\"SQL => '{qs.query}'\")\n+print(f\"qs.ordered # => {qs.ordered}\")\n+print(f\"qs.query.default_ordering # => {qs.query.default_ordering}\")\n+print()\n+print(\"############################################\")\n+print()\n+\n+# Second query\n+qs2 = Foo.objects.annotate(Count(\"pk\")).all()\n+print('qs2 = Foo.objects.annotate(Count(\"pk\")).all()')\n+print(f\"SQL => '{qs2.query}'\")\n+print(f\"qs2.ordered # => {qs2.ordered}\")\n+print(f\"qs2.query.default_ordering # => {qs2.query.default_ordering}\")\n+print()\n+print(\"FIXED: qs2.ordered now correctly returns False!\")\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..199580fae5\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,68 @@\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+    SECRET_KEY='test-secret-key'\n+)\n+\n+django.setup()\n+\n+# Define a test model\n+class Foo(models.Model):\n+    uuid = models.CharField(max_length=100, primary_key=True)\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test_app'\n+        ordering = ['name']\n+\n+# Create the table\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Foo)\n+\n+# Test the issue\n+print(\"Testing QuerySet.ordered property with GROUP BY queries...\")\n+print()\n+\n+# Test 1: Regular queryset\n+qs = Foo.objects.all()\n+print(\"Test 1: Regular queryset\")\n+print(f\"SQL: {qs.query}\")\n+print(f\"qs.ordered: {qs.ordered}\")\n+print(f\"qs.query.default_ordering: {qs.query.default_ordering}\")\n+print(f\"qs.query.group_by: {qs.query.group_by}\")\n+print()\n+\n+# Test 2: Annotated queryset with Count\n+qs2 = Foo.objects.annotate(Count(\"pk\")).all()\n+print(\"Test 2: Annotated queryset with Count\")\n+print(f\"SQL: {qs2.query}\")\n+print(f\"qs2.ordered: {qs2.ordered}\")\n+print(f\"qs2.query.default_ordering: {qs2.query.default_ordering}\")\n+print(f\"qs2.query.group_by: {qs2.query.group_by}\")\n+print()\n+\n+# Test 3: Annotated queryset with explicit order_by\n+qs3 = Foo.objects.annotate(Count(\"pk\")).order_by('name')\n+print(\"Test 3: Annotated queryset with explicit order_by\")\n+print(f\"SQL: {qs3.query}\")\n+print(f\"qs3.ordered: {qs3.ordered}\")\n+print(f\"qs3.query.default_ordering: {qs3.query.default_ordering}\")\n+print(f\"qs3.query.group_by: {qs3.query.group_by}\")\ndiff --git a/test_edge_cases.py b/test_edge_cases.py\nnew file mode 100644\nindex 0000000000..755b7508ca\n--- /dev/null\n+++ b/test_edge_cases.py\n@@ -0,0 +1,104 @@\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count, Sum\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+    SECRET_KEY='test-secret-key'\n+)\n+\n+django.setup()\n+\n+# Define test models\n+class ModelWithOrdering(models.Model):\n+    id = models.AutoField(primary_key=True)\n+    name = models.CharField(max_length=100)\n+    value = models.IntegerField()\n+    \n+    class Meta:\n+        app_label = 'test_app'\n+        ordering = ['name']\n+\n+class ModelWithoutOrdering(models.Model):\n+    id = models.AutoField(primary_key=True)\n+    name = models.CharField(max_length=100)\n+    value = models.IntegerField()\n+    \n+    class Meta:\n+        app_label = 'test_app'\n+\n+# Create the tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(ModelWithOrdering)\n+    schema_editor.create_model(ModelWithoutOrdering)\n+\n+print(\"Testing edge cases for QuerySet.ordered property...\")\n+print()\n+\n+# Test 1: Model with ordering, no GROUP BY\n+qs1 = ModelWithOrdering.objects.all()\n+print(\"Test 1: Model with ordering, no GROUP BY\")\n+print(f\"ordered: {qs1.ordered} (should be True)\")\n+print()\n+\n+# Test 2: Model with ordering, GROUP BY from annotate\n+qs2 = ModelWithOrdering.objects.annotate(Count('id'))\n+print(\"Test 2: Model with ordering, GROUP BY from annotate\")\n+print(f\"ordered: {qs2.ordered} (should be False)\")\n+print()\n+\n+# Test 3: Model with ordering, GROUP BY with explicit order_by\n+qs3 = ModelWithOrdering.objects.annotate(Count('id')).order_by('name')\n+print(\"Test 3: Model with ordering, GROUP BY with explicit order_by\")\n+print(f\"ordered: {qs3.ordered} (should be True)\")\n+print()\n+\n+# Test 4: Model without ordering, no GROUP BY\n+qs4 = ModelWithoutOrdering.objects.all()\n+print(\"Test 4: Model without ordering, no GROUP BY\")\n+print(f\"ordered: {qs4.ordered} (should be False)\")\n+print()\n+\n+# Test 5: Model without ordering, GROUP BY from annotate\n+qs5 = ModelWithoutOrdering.objects.annotate(Count('id'))\n+print(\"Test 5: Model without ordering, GROUP BY from annotate\")\n+print(f\"ordered: {qs5.ordered} (should be False)\")\n+print()\n+\n+# Test 6: Model without ordering, GROUP BY with explicit order_by\n+qs6 = ModelWithoutOrdering.objects.annotate(Count('id')).order_by('name')\n+print(\"Test 6: Model without ordering, GROUP BY with explicit order_by\")\n+print(f\"ordered: {qs6.ordered} (should be True)\")\n+print()\n+\n+# Test 7: Multiple annotations\n+qs7 = ModelWithOrdering.objects.annotate(count=Count('id'), sum=Sum('value'))\n+print(\"Test 7: Multiple annotations with GROUP BY\")\n+print(f\"ordered: {qs7.ordered} (should be False)\")\n+print()\n+\n+# Test 8: Empty order_by() to clear default ordering\n+qs8 = ModelWithOrdering.objects.order_by()\n+print(\"Test 8: Empty order_by() to clear default ordering\")\n+print(f\"ordered: {qs8.ordered} (should be False)\")\n+print()\n+\n+# Test 9: Values with GROUP BY\n+qs9 = ModelWithOrdering.objects.values('name').annotate(Count('id'))\n+print(\"Test 9: Values with GROUP BY\")\n+print(f\"ordered: {qs9.ordered} (should be False)\")"
+    }
+  ],
+  "instance_id": "django__django-13417"
+}

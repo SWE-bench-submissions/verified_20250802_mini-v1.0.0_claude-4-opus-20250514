@@ -1,0 +1,217 @@
+diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py
+index 33cc636b22..5036335bec 100644
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -748,7 +748,7 @@ class Query(BaseExpression):
+                     cur_model = source.related_model
+                 else:
+                     cur_model = source.remote_field.model
+-                opts = cur_model._meta
++                opts = cur_model._meta.concrete_model._meta
+                 # Even if we're "just passing through" this model, we must add
+                 # both the current model's pk and the related reference field
+                 # (if it's not a reverse relation) to the things we select.
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..a7a1bcdbe5
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,63 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++
++# Define the models as described in the PR
++class CustomModel(models.Model):
++    name = models.CharField(max_length=16)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class ProxyCustomModel(CustomModel):
++    class Meta:
++        proxy = True
++        app_label = 'test_app'
++
++class AnotherModel(models.Model):
++    custom = models.ForeignKey(
++        ProxyCustomModel,
++        on_delete=models.SET_NULL,
++        null=True,
++        blank=True,
++    )
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(CustomModel)
++    schema_editor.create_model(AnotherModel)
++
++# Try to reproduce the issue
++try:
++    print("Attempting to execute the problematic query...")
++    list(AnotherModel.objects.select_related("custom").only("custom__name").all())
++    print("Query executed successfully - no error!")
++except ValueError as e:
++    print(f"ValueError occurred: {e}")
++    print("This confirms the issue described in the PR.")
++except Exception as e:
++    print(f"Unexpected error: {type(e).__name__}: {e}")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..3cd0d09b61
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,129 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++
++# Test Case 1: Original issue - proxy model with select_related and only
++class CustomModel(models.Model):
++    name = models.CharField(max_length=16)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class ProxyCustomModel(CustomModel):
++    class Meta:
++        proxy = True
++        app_label = 'test_app'
++
++class AnotherModel(models.Model):
++    custom = models.ForeignKey(
++        ProxyCustomModel,
++        on_delete=models.SET_NULL,
++        null=True,
++        blank=True,
++    )
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test Case 2: Regular model (non-proxy) - should still work
++class RegularModel(models.Model):
++    title = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class RelatedToRegular(models.Model):
++    regular = models.ForeignKey(
++        RegularModel,
++        on_delete=models.CASCADE,
++    )
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test Case 3: Multiple levels of relationships with proxy
++class BaseModel(models.Model):
++    base_field = models.CharField(max_length=50)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class ProxyBase(BaseModel):
++    class Meta:
++        proxy = True
++        app_label = 'test_app'
++
++class MiddleModel(models.Model):
++    base = models.ForeignKey(ProxyBase, on_delete=models.CASCADE)
++    middle_field = models.CharField(max_length=50)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class TopModel(models.Model):
++    middle = models.ForeignKey(MiddleModel, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(CustomModel)
++    schema_editor.create_model(AnotherModel)
++    schema_editor.create_model(RegularModel)
++    schema_editor.create_model(RelatedToRegular)
++    schema_editor.create_model(BaseModel)
++    schema_editor.create_model(MiddleModel)
++    schema_editor.create_model(TopModel)
++
++# Run tests
++print("Test 1: Original issue - proxy model with select_related and only")
++try:
++    list(AnotherModel.objects.select_related("custom").only("custom__name").all())
++    print("✓ PASSED: Query executed successfully")
++except Exception as e:
++    print(f"✗ FAILED: {type(e).__name__}: {e}")
++
++print("\nTest 2: Regular model (non-proxy) - should still work")
++try:
++    list(RelatedToRegular.objects.select_related("regular").only("regular__title").all())
++    print("✓ PASSED: Query executed successfully")
++except Exception as e:
++    print(f"✗ FAILED: {type(e).__name__}: {e}")
++
++print("\nTest 3: Multiple levels with proxy model")
++try:
++    list(TopModel.objects.select_related("middle__base").only("middle__base__base_field").all())
++    print("✓ PASSED: Query executed successfully")
++except Exception as e:
++    print(f"✗ FAILED: {type(e).__name__}: {e}")
++
++print("\nTest 4: Only without select_related on proxy")
++try:
++    list(AnotherModel.objects.only("id").all())
++    print("✓ PASSED: Query executed successfully")
++except Exception as e:
++    print(f"✗ FAILED: {type(e).__name__}: {e}")
++
++print("\nAll tests completed!")

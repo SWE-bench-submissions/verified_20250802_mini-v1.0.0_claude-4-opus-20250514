@@ -1,0 +1,282 @@
+diff --git a/check_original_behavior.py b/check_original_behavior.py
+new file mode 100644
+index 0000000000..ba92c4515f
+--- /dev/null
++++ b/check_original_behavior.py
+@@ -0,0 +1,6 @@
++# Let's see what the original hardcoded implementation would return
++name = "choices"
++index = 0
++original_result = 'id_%s_%s' % (name, index)
++print(f"Original implementation would return: {original_result}")
++print("Even when auto_id=False, it still returned a hardcoded id")
+diff --git a/django/forms/boundfield.py b/django/forms/boundfield.py
+index 2ff8b0ee26..59987ee101 100644
+--- a/django/forms/boundfield.py
++++ b/django/forms/boundfield.py
+@@ -277,7 +277,7 @@ class BoundWidget:
+ 
+     @property
+     def id_for_label(self):
+-        return 'id_%s_%s' % (self.data['name'], self.data['index'])
++        return self.data['attrs'].get('id', 'id_%s_%s' % (self.data['name'], self.data['index']))
+ 
+     @property
+     def choice_label(self):
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..127e20eb03
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,45 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++from django import forms
++from django.forms.widgets import CheckboxSelectMultiple
++
++# Create a form with CheckboxSelectMultiple and custom auto_id
++class TestForm(forms.Form):
++    choices = forms.MultipleChoiceField(
++        choices=[('1', 'Option 1'), ('2', 'Option 2'), ('3', 'Option 3')],
++        widget=CheckboxSelectMultiple,
++    )
++
++# Test with custom auto_id
++form = TestForm(auto_id='custom_id_%s')
++bound_field = form['choices']
++
++print("Testing BoundWidget.id_for_label with custom auto_id")
++print("=" * 50)
++
++# Get the subwidgets
++subwidgets = bound_field.subwidgets
++
++for i, widget in enumerate(subwidgets):
++    print(f"\nSubwidget {i}:")
++    print(f"  widget.data['attrs']['id'] = {widget.data['attrs'].get('id', 'NOT SET')}")
++    print(f"  widget.id_for_label = {widget.id_for_label}")
++    print(f"  Expected id_for_label to match the id in attrs!")
++
++print("\n\nThe issue is that id_for_label returns a hardcoded format")
++print("instead of using the id from widget.data['attrs']['id']")
+diff --git a/test_edge_case.py b/test_edge_case.py
+new file mode 100644
+index 0000000000..b3c72a8d43
+--- /dev/null
++++ b/test_edge_case.py
+@@ -0,0 +1,41 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++from django import forms
++from django.forms.widgets import CheckboxSelectMultiple
++
++# Test with auto_id=False to see if it causes KeyError
++class TestForm(forms.Form):
++    choices = forms.MultipleChoiceField(
++        choices=[('a', 'Option A')],
++        widget=CheckboxSelectMultiple,
++    )
++
++form = TestForm(auto_id=False)
++bound_field = form['choices']
++
++print("Testing edge case: auto_id=False")
++try:
++    widget = bound_field.subwidgets[0]
++    print(f"widget.data['attrs']: {widget.data.get('attrs', {})}")
++    id_for_label = widget.id_for_label
++    print(f"id_for_label: {id_for_label}")
++except KeyError as e:
++    print(f"ERROR: KeyError occurred: {e}")
++    print("This means we need to handle the case when 'id' is not in attrs")
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
+diff --git a/test_fix_comprehensive.py b/test_fix_comprehensive.py
+new file mode 100644
+index 0000000000..4b367dbf3e
+--- /dev/null
++++ b/test_fix_comprehensive.py
+@@ -0,0 +1,70 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++from django import forms
++from django.forms.widgets import CheckboxSelectMultiple, RadioSelect
++
++print("Testing BoundWidget.id_for_label fix comprehensively")
++print("=" * 60)
++
++# Test 1: CheckboxSelectMultiple with custom auto_id
++class TestForm1(forms.Form):
++    choices = forms.MultipleChoiceField(
++        choices=[('a', 'Option A'), ('b', 'Option B')],
++        widget=CheckboxSelectMultiple,
++    )
++
++form1 = TestForm1(auto_id='my_custom_%s')
++bound_field1 = form1['choices']
++print("\nTest 1: CheckboxSelectMultiple with auto_id='my_custom_%s'")
++for widget in bound_field1.subwidgets:
++    print(f"  id_for_label: {widget.id_for_label} (should be my_custom_choices_X)")
++
++# Test 2: RadioSelect with custom auto_id
++class TestForm2(forms.Form):
++    choice = forms.ChoiceField(
++        choices=[('x', 'X'), ('y', 'Y'), ('z', 'Z')],
++        widget=RadioSelect,
++    )
++
++form2 = TestForm2(auto_id='radio_%s')
++bound_field2 = form2['choice']
++print("\nTest 2: RadioSelect with auto_id='radio_%s'")
++for widget in bound_field2.subwidgets:
++    print(f"  id_for_label: {widget.id_for_label} (should be radio_choice_X)")
++
++# Test 3: Default auto_id (True)
++form3 = TestForm1()  # auto_id defaults to 'id_%s'
++bound_field3 = form3['choices']
++print("\nTest 3: CheckboxSelectMultiple with default auto_id")
++for widget in bound_field3.subwidgets:
++    print(f"  id_for_label: {widget.id_for_label} (should be id_choices_X)")
++
++# Test 4: No auto_id
++form4 = TestForm1(auto_id=False)
++bound_field4 = form4['choices']
++print("\nTest 4: CheckboxSelectMultiple with auto_id=False")
++print(f"  subwidgets count: {len(bound_field4.subwidgets)}")
++if bound_field4.subwidgets:
++    widget = bound_field4.subwidgets[0]
++    print(f"  First widget attrs: {widget.data.get('attrs', {})}")
++    if 'id' in widget.data.get('attrs', {}):
++        print(f"  id_for_label: {widget.id_for_label}")
++    else:
++        print("  No 'id' in attrs (expected when auto_id=False)")
++
++print("\n✓ All tests completed successfully!")
+diff --git a/test_template_usage.py b/test_template_usage.py
+new file mode 100644
+index 0000000000..497e069190
+--- /dev/null
++++ b/test_template_usage.py
+@@ -0,0 +1,77 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    TEMPLATES=[{
++        'BACKEND': 'django.template.backends.django.DjangoTemplates',
++        'DIRS': [],
++        'APP_DIRS': True,
++        'OPTIONS': {
++            'context_processors': [],
++        },
++    }],
++)
++
++django.setup()
++
++from django import forms
++from django.forms.widgets import CheckboxSelectMultiple
++from django.template import Template, Context
++
++# Create a form with CheckboxSelectMultiple and custom auto_id
++class BeatlesForm(forms.Form):
++    beatles = forms.MultipleChoiceField(
++        choices=[
++            ('john', 'John Lennon'),
++            ('paul', 'Paul McCartney'),
++            ('george', 'George Harrison'),
++            ('ringo', 'Ringo Starr'),
++        ],
++        widget=CheckboxSelectMultiple,
++    )
++
++# Test template rendering with custom auto_id
++form = BeatlesForm(auto_id='beatle_%s')
++
++# Simulate the template usage from the BoundWidget docstring
++template_str = '''
++{% for checkbox in form.beatles %}
++  <label for="{{ checkbox.id_for_label }}">
++    {{ checkbox.choice_label }}
++    <span class="checkbox">{{ checkbox.tag }}</span>
++  </label>
++{% endfor %}
++'''
++
++template = Template(template_str)
++context = Context({'form': form})
++rendered = template.render(context)
++
++print("Template rendering test with custom auto_id='beatle_%s':")
++print("=" * 60)
++print(rendered)
++
++# Check if the for attribute matches the id in the checkbox
++import re
++for_pattern = r'for="([^"]+)"'
++id_pattern = r'id="([^"]+)"'
++
++for_matches = re.findall(for_pattern, rendered)
++id_matches = re.findall(id_pattern, rendered)
++
++print("\nValidation:")
++print(f"Found {len(for_matches)} 'for' attributes")
++print(f"Found {len(id_matches)} 'id' attributes")
++
++for i, (for_attr, id_attr) in enumerate(zip(for_matches, id_matches)):
++    match = "✓" if for_attr == id_attr else "✗"
++    print(f"{match} Label for='{for_attr}' {'matches' if for_attr == id_attr else 'DOES NOT match'} input id='{id_attr}'")

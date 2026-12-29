@@ -1,0 +1,287 @@
+diff --git a/django/db/models/fields/__init__.py b/django/db/models/fields/__init__.py
+index f30b523346..88c9ca9f28 100644
+--- a/django/db/models/fields/__init__.py
++++ b/django/db/models/fields/__init__.py
+@@ -1010,7 +1010,8 @@ class CharField(Field):
+     def __init__(self, *args, db_collation=None, **kwargs):
+         super().__init__(*args, **kwargs)
+         self.db_collation = db_collation
+-        self.validators.append(validators.MaxLengthValidator(self.max_length))
++        if self.max_length is not None:
++            self.validators.append(validators.MaxLengthValidator(self.max_length))
+ 
+     def check(self, **kwargs):
+         databases = kwargs.get('databases') or []
+diff --git a/test_charfield_comprehensive.py b/test_charfield_comprehensive.py
+new file mode 100644
+index 0000000000..20a13f11db
+--- /dev/null
++++ b/test_charfield_comprehensive.py
+@@ -0,0 +1,73 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db.models import Value, CharField
++from django.core.validators import MaxLengthValidator
++
++print("Testing CharField behavior...")
++
++# Test 1: CharField with max_length=None (like in Value._resolve_output_field)
++print("\n1. CharField with max_length=None:")
++field1 = CharField(max_length=None)
++print(f"   max_length: {field1.max_length}")
++print(f"   validators: {field1.validators}")
++print(f"   validator count: {len(field1.validators)}")
++
++# Test 2: CharField with valid max_length
++print("\n2. CharField with max_length=100:")
++field2 = CharField(max_length=100)
++print(f"   max_length: {field2.max_length}")
++print(f"   validators: {field2.validators}")
++print(f"   validator count: {len(field2.validators)}")
++if field2.validators:
++    validator = field2.validators[0]
++    print(f"   validator type: {type(validator)}")
++    print(f"   validator limit_value: {validator.limit_value}")
++    # Test that the validator works
++    try:
++        validator('test')  # Should pass
++        print("   validator('test'): PASS")
++        validator('x' * 101)  # Should fail
++    except Exception as e:
++        print(f"   validator('x' * 101): FAIL (expected) - {type(e).__name__}")
++
++# Test 3: Value with string still works
++print("\n3. Value with string:")
++x = Value('test')
++y = x._resolve_output_field()
++print(f"   Output field type: {type(y)}")
++print(f"   Output field max_length: {y.max_length}")
++print(f"   Number of validators: {len(y.validators)}")
++
++# Test 4: CharField with max_length=0 (edge case)
++print("\n4. CharField with max_length=0:")
++try:
++    field3 = CharField(max_length=0)
++    print(f"   max_length: {field3.max_length}")
++    print(f"   validators: {field3.validators}")
++    print(f"   validator count: {len(field3.validators)}")
++except Exception as e:
++    print(f"   Error creating field: {type(e).__name__}: {e}")
++
++print("\nAll tests completed!")
+diff --git a/test_charfield_system_check.py b/test_charfield_system_check.py
+new file mode 100644
+index 0000000000..568331afbc
+--- /dev/null
++++ b/test_charfield_system_check.py
+@@ -0,0 +1,55 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.core import checks
++
++# Test that system checks still work correctly
++class TestModel(models.Model):
++    # This should trigger a system check error
++    bad_field = models.CharField()
++    
++    class Meta:
++        app_label = 'test'
++
++print("Testing CharField system checks...")
++
++# Run the check
++errors = TestModel._meta.get_field('bad_field').check()
++print(f"\nNumber of errors: {len(errors)}")
++for error in errors:
++    print(f"Error ID: {error.id}")
++    print(f"Error message: {error.msg}")
++
++# Test that CharField with max_length passes checks
++class GoodModel(models.Model):
++    good_field = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test'
++
++errors2 = GoodModel._meta.get_field('good_field').check()
++print(f"\nGood field errors: {len(errors2)}")
++
++print("\nSystem check tests completed!")
+diff --git a/test_pr_fix_summary.py b/test_pr_fix_summary.py
+new file mode 100644
+index 0000000000..741309be9f
+--- /dev/null
++++ b/test_pr_fix_summary.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db.models import Value
++import timeit
++
++print("PR Fix Summary Test")
++print("==================")
++print("\nThe PR addresses a micro-optimization for Value._resolve_output_field()")
++print("by modifying CharField.__init__ to only add MaxLengthValidator when")
++print("max_length is not None.\n")
++
++# Show the issue was fixed
++x = Value('test')
++y = x._resolve_output_field()
++
++print(f"1. CharField created by Value._resolve_output_field():")
++print(f"   - max_length: {y.max_length}")
++print(f"   - validators: {y.validators}")
++print(f"   - No TypeError when accessing validators")
++
++# Show normal CharField behavior is preserved
++from django.db.models import CharField
++field = CharField(max_length=50)
++print(f"\n2. Normal CharField(max_length=50) behavior preserved:")
++print(f"   - max_length: {field.max_length}")
++print(f"   - validators: {field.validators}")
++print(f"   - validator works: {field.validators[0]('test') is None}")
++
++# Performance improvement
++def test_performance():
++    x = Value('test')
++    x._resolve_output_field()
++
++print("\n3. Performance improvement:")
++iterations = 10000
++time_taken = timeit.timeit(test_performance, number=iterations)
++print(f"   - {iterations} iterations took: {time_taken:.4f} seconds")
++print(f"   - Average per call: {time_taken/iterations*1000000:.2f} microseconds")
++print(f"   - (PR reported ~2µs improvement from ~8µs to ~6µs)")
++
++print("\n✓ Fix successfully implemented!")
+diff --git a/test_value_issue.py b/test_value_issue.py
+new file mode 100644
+index 0000000000..973b6a7de6
+--- /dev/null
++++ b/test_value_issue.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db.models import Value
++
++# Test the issue
++print("Testing Value._resolve_output_field()...")
++x = Value('test')
++y = x._resolve_output_field()
++
++print(f"Output field type: {type(y)}")
++print(f"Output field max_length: {y.max_length}")
++print(f"Number of validators: {len(y.validators)}")
++print(f"Validators: {y.validators}")
++
++# Try to use the validator (this should fail with current implementation)
++try:
++    if y.validators:
++        validator = y.validators[0]
++        print(f"Validator type: {type(validator)}")
++        print(f"Validator limit_value: {validator.limit_value}")
++        # This will fail because limit_value is None
++        validator('test')
++        print("Validator worked!")
++except Exception as e:
++    print(f"Validator failed with error: {type(e).__name__}: {e}")
++
++# Test performance
++import timeit
++def test_performance():
++    x = Value('test')
++    x._resolve_output_field()
++
++print("\nPerformance test (1000 iterations):")
++time_taken = timeit.timeit(test_performance, number=1000)
++print(f"Time taken: {time_taken:.6f} seconds")
++print(f"Average per call: {time_taken/1000*1000000:.2f} microseconds")

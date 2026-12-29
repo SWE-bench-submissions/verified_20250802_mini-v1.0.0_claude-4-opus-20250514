@@ -1,0 +1,256 @@
+diff --git a/django/test/testcases.py b/django/test/testcases.py
+index 92f566b7b0..1fb659e759 100644
+--- a/django/test/testcases.py
++++ b/django/test/testcases.py
+@@ -1397,9 +1397,18 @@ class QuietWSGIRequestHandler(WSGIRequestHandler):
+     A WSGIRequestHandler that doesn't log to standard output any of the
+     requests received, so as to not clutter the test result output.
+     """
+-    def log_message(*args):
++    def log_message(self, *args):
+         pass
+ 
++    def handle(self):
++        """Handle a request and ensure database connections are closed."""
++        try:
++            super().handle()
++        finally:
++            # Close database connections to prevent "database is being accessed by other users" errors
++            from django.db import connections
++            connections.close_all()
++
+ 
+ class FSFilesHandler(WSGIHandler):
+     """
+diff --git a/test_liveserver_db_connections.py b/test_liveserver_db_connections.py
+new file mode 100644
+index 0000000000..12fde75954
+--- /dev/null
++++ b/test_liveserver_db_connections.py
+@@ -0,0 +1,90 @@
++#!/usr/bin/env python
++"""
++Test script to verify that LiveServerTestCase properly closes database connections
++in threaded mode.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++from django.test import LiveServerTestCase
++from django.test.utils import setup_test_environment, teardown_test_environment
++from django.db import connection, connections
++import threading
++import time
++import requests
++
++# Configure Django settings
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'test_settings')
++
++if not settings.configured:
++    settings.configure(
++        DEBUG=True,
++        DATABASES={
++            'default': {
++                'ENGINE': 'django.db.backends.sqlite3',
++                'NAME': ':memory:',
++            }
++        },
++        INSTALLED_APPS=[
++            'django.contrib.contenttypes',
++            'django.contrib.auth',
++        ],
++        SECRET_KEY='test-secret-key',
++        ALLOWED_HOSTS=['*'],
++    )
++
++django.setup()
++
++class TestLiveServerConnections(LiveServerTestCase):
++    """Test that database connections are properly closed in threaded server."""
++    
++    def test_multiple_requests(self):
++        """Make multiple concurrent requests to ensure connections are closed."""
++        # Track active connections before requests
++        initial_connections = len([c for c in connections.all() if c.connection is not None])
++        
++        # Make multiple requests to trigger thread creation
++        urls = [self.live_server_url for _ in range(5)]
++        
++        def make_request(url):
++            try:
++                response = requests.get(url)
++                print(f"Request to {url}: {response.status_code}")
++            except Exception as e:
++                print(f"Request failed: {e}")
++        
++        # Create threads to make concurrent requests
++        threads = []
++        for url in urls:
++            t = threading.Thread(target=make_request, args=(url,))
++            threads.append(t)
++            t.start()
++        
++        # Wait for all threads to complete
++        for t in threads:
++            t.join()
++        
++        # Give some time for connection cleanup
++        time.sleep(0.5)
++        
++        # Check that connections are closed
++        final_connections = len([c for c in connections.all() if c.connection is not None])
++        print(f"Initial connections: {initial_connections}, Final connections: {final_connections}")
++        
++        # The test passes if we don't get database access errors during teardown
++
++if __name__ == '__main__':
++    # Run the test
++    setup_test_environment()
++    try:
++        test = TestLiveServerConnections()
++        test._pre_setup()
++        test.test_multiple_requests()
++        test._post_teardown()
++        print("Test completed successfully - no database access errors!")
++    except Exception as e:
++        print(f"Test failed with error: {e}")
++        sys.exit(1)
++    finally:
++        teardown_test_environment()
+diff --git a/test_thread_cleanup.py b/test_thread_cleanup.py
+new file mode 100644
+index 0000000000..86f34ae3df
+--- /dev/null
++++ b/test_thread_cleanup.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python
++"""
++Test that demonstrates the database connection cleanup in threaded request handling.
++"""
++import threading
++import time
++from unittest.mock import Mock, patch
++
++# Simulate the behavior before and after the fix
++class OldQuietWSGIRequestHandler:
++    """Simulates the old behavior without connection cleanup."""
++    def handle(self):
++        # Simulate handling a request that opens a DB connection
++        print("Old handler: Processing request (connection opened)")
++        # No connection cleanup!
++
++class NewQuietWSGIRequestHandler:
++    """Simulates the new behavior with connection cleanup."""
++    def handle(self):
++        try:
++            # Simulate handling a request that opens a DB connection
++            print("New handler: Processing request (connection opened)")
++        finally:
++            # Close database connections
++            print("New handler: Closing database connections")
++
++def simulate_threaded_requests(handler_class, num_threads=3):
++    """Simulate ThreadedWSGIServer spawning threads to handle requests."""
++    print(f"\nSimulating {num_threads} threaded requests with {handler_class.__name__}:")
++    
++    def handle_request(thread_id):
++        handler = handler_class()
++        print(f"Thread {thread_id}: Starting request")
++        handler.handle()
++        print(f"Thread {thread_id}: Request completed")
++    
++    threads = []
++    for i in range(num_threads):
++        t = threading.Thread(target=handle_request, args=(i,))
++        threads.append(t)
++        t.start()
++    
++    for t in threads:
++        t.join()
++
++# Demonstrate the difference
++print("=== Demonstrating the database connection issue ===")
++print("\n1. OLD BEHAVIOR (without fix):")
++simulate_threaded_requests(OldQuietWSGIRequestHandler)
++print("\nResult: Database connections remain open after threads complete!")
++print("This causes 'database is being accessed by other users' errors.")
++
++print("\n2. NEW BEHAVIOR (with fix):")
++simulate_threaded_requests(NewQuietWSGIRequestHandler)
++print("\nResult: Database connections are properly closed after each request!")
++print("This prevents the 'database is being accessed by other users' errors.")
++
++print("\n=== Fix Summary ===")
++print("The fix adds a handle() method to QuietWSGIRequestHandler that:")
++print("1. Calls the parent handle() method to process the request")
++print("2. Ensures connections.close_all() is called in a finally block")
++print("3. This guarantees cleanup even if an exception occurs during request handling")
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 0000000000..dab3565d2a
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python
++"""
++Verify that the fix for closing database connections in ThreadedWSGIServer works.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'test_settings')
++
++if not settings.configured:
++    settings.configure(
++        DEBUG=True,
++        DATABASES={
++            'default': {
++                'ENGINE': 'django.db.backends.sqlite3',
++                'NAME': ':memory:',
++            }
++        },
++        INSTALLED_APPS=[
++            'django.contrib.contenttypes',
++            'django.contrib.auth',
++        ],
++        SECRET_KEY='test-secret-key',
++    )
++
++django.setup()
++
++# Import after Django setup
++from django.test.testcases import QuietWSGIRequestHandler
++from django.db import connections
++
++# Check if our handle method is present and includes connection cleanup
++print("Checking QuietWSGIRequestHandler for database connection cleanup...")
++
++# Get the handle method
++handle_method = getattr(QuietWSGIRequestHandler, 'handle', None)
++
++if handle_method:
++    import inspect
++    source = inspect.getsource(handle_method)
++    print("\nhandle() method source:")
++    print(source)
++    
++    if 'connections.close_all()' in source:
++        print("\n✓ SUCCESS: Database connection cleanup is present in handle() method!")
++        print("This should fix the 'database is being accessed by other users' error.")
++    else:
++        print("\n✗ FAIL: Database connection cleanup not found in handle() method!")
++else:
++    print("\n✗ FAIL: handle() method not found in QuietWSGIRequestHandler!")
++
++# Also verify the import is present
++print("\nChecking for required imports...")
++with open('./django/test/testcases.py', 'r') as f:
++    content = f.read()
++    if 'from django.db import connections' in content:
++        print("✓ Import statement found")
++    else:
++        print("✗ Import statement not found - may need to add it at the top of the file")

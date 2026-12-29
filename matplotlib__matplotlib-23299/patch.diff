@@ -1,0 +1,199 @@
+diff --git a/fix_get_backend.py b/fix_get_backend.py
+new file mode 100644
+index 0000000000..bb7aee5645
+--- /dev/null
++++ b/fix_get_backend.py
+@@ -0,0 +1,51 @@
++# This script will show the fix for get_backend()
++
++import matplotlib.rcsetup as rcsetup
++
++def get_backend():
++    """
++    Return the name of the current backend.
++
++    See Also
++    --------
++    matplotlib.use
++    """
++    # Use dict.__getitem__ to avoid triggering backend resolution
++    backend = dict.__getitem__(rcParams, 'backend')
++    if backend is rcsetup._auto_backend_sentinel:
++        # If backend is auto, we need to determine what it would be
++        # without actually switching (which would close all figures)
++        import matplotlib.cbook as cbook
++        current_framework = cbook._get_running_interactive_framework()
++        mapping = {'qt': 'qtagg',
++                   'gtk3': 'gtk3agg',
++                   'gtk4': 'gtk4agg',
++                   'wx': 'wxagg',
++                   'tk': 'tkagg',
++                   'macosx': 'macosx',
++                   'headless': 'agg'}
++        
++        best_guess = mapping.get(current_framework, None)
++        if best_guess is not None:
++            candidates = [best_guess]
++        else:
++            candidates = []
++        candidates += [
++            "macosx", "qtagg", "gtk4agg", "gtk3agg", "tkagg", "wxagg"]
++        
++        # Try to find the first available backend without switching
++        for candidate in candidates:
++            try:
++                # Try to import the backend module to check if it's available
++                backend_mod = f"matplotlib.backends.backend_{candidate.lower()}"
++                __import__(backend_mod)
++                return candidate
++            except ImportError:
++                continue
++        else:
++            # Default to agg if nothing else is available
++            return "agg"
++    return backend
++
++print("Fixed get_backend() function:")
++print(get_backend)
+diff --git a/lib/matplotlib/__init__.py b/lib/matplotlib/__init__.py
+index c268a56724..a2da3940dd 100644
+--- a/lib/matplotlib/__init__.py
++++ b/lib/matplotlib/__init__.py
+@@ -1175,7 +1175,42 @@ def get_backend():
+     --------
+     matplotlib.use
+     """
+-    return rcParams['backend']
++    # Use dict.__getitem__ to avoid triggering backend resolution
++    backend = dict.__getitem__(rcParams, 'backend')
++    if backend is rcsetup._auto_backend_sentinel:
++        # If backend is auto, we need to determine what it would be
++        # without actually switching (which would close all figures)
++        import matplotlib.cbook as cbook
++        current_framework = cbook._get_running_interactive_framework()
++        mapping = {'qt': 'qtagg',
++                   'gtk3': 'gtk3agg',
++                   'gtk4': 'gtk4agg',
++                   'wx': 'wxagg',
++                   'tk': 'tkagg',
++                   'macosx': 'macosx',
++                   'headless': 'agg'}
++        
++        best_guess = mapping.get(current_framework, None)
++        if best_guess is not None:
++            candidates = [best_guess]
++        else:
++            candidates = []
++        candidates += [
++            "macosx", "qtagg", "gtk4agg", "gtk3agg", "tkagg", "wxagg"]
++        
++        # Try to find the first available backend without switching
++        for candidate in candidates:
++            try:
++                # Try to import the backend module to check if it's available
++                backend_mod = f"matplotlib.backends.backend_{candidate.lower()}"
++                __import__(backend_mod)
++                return candidate
++            except ImportError:
++                continue
++        else:
++            # Default to agg if nothing else is available
++            return "agg"
++    return backend
+ 
+ 
+ def interactive(b):
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..eabd135870
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,13 @@
++import matplotlib.pyplot as plt
++from matplotlib import get_backend, rc_context
++
++# fig1 = plt.figure()  # <- UNCOMMENT THIS LINE AND IT WILL WORK
++# plt.ion()            # <- ALTERNATIVELY, UNCOMMENT THIS LINE AND IT WILL ALSO WORK
++with rc_context():
++    fig2 = plt.figure()
++before = f'{id(plt._pylab_helpers.Gcf)} {plt._pylab_helpers.Gcf.figs!r}'
++get_backend()
++after = f'{id(plt._pylab_helpers.Gcf)} {plt._pylab_helpers.Gcf.figs!r}'
++
++assert before == after, '\n' + before + '\n' + after
++print("Test passed!")
+diff --git a/test_close_after_get_backend.py b/test_close_after_get_backend.py
+new file mode 100644
+index 0000000000..b6bd1fcdf8
+--- /dev/null
++++ b/test_close_after_get_backend.py
+@@ -0,0 +1,26 @@
++import matplotlib.pyplot as plt
++from matplotlib import get_backend, rc_context
++
++print("Test: plt.close() works after get_backend()")
++with rc_context():
++    fig = plt.figure()
++    
++# Verify figure exists
++assert len(plt._pylab_helpers.Gcf.figs) == 1, "Figure should exist"
++print(f"Figure created: {plt._pylab_helpers.Gcf.figs}")
++
++# Call get_backend
++backend = get_backend()
++print(f"Backend: {backend}")
++
++# Verify figure still exists after get_backend()
++assert len(plt._pylab_helpers.Gcf.figs) == 1, "Figure should still exist after get_backend()"
++
++# Try to close the figure
++plt.close(fig)
++
++# Verify figure was closed
++assert len(plt._pylab_helpers.Gcf.figs) == 0, "Figure should be closed"
++print("plt.close() worked correctly!")
++
++print("\nTest passed!")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..96c84aacad
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,37 @@
++import matplotlib.pyplot as plt
++from matplotlib import get_backend, rc_context
++
++print("Test 1: With first figure created outside rc_context")
++fig1 = plt.figure()
++with rc_context():
++    fig2 = plt.figure()
++before = f'{id(plt._pylab_helpers.Gcf)} {plt._pylab_helpers.Gcf.figs!r}'
++get_backend()
++after = f'{id(plt._pylab_helpers.Gcf)} {plt._pylab_helpers.Gcf.figs!r}'
++assert before == after, '\n' + before + '\n' + after
++print("Test 1 passed!")
++plt.close('all')
++
++print("\nTest 2: With plt.ion()")
++plt.ion()
++with rc_context():
++    fig3 = plt.figure()
++before = f'{id(plt._pylab_helpers.Gcf)} {plt._pylab_helpers.Gcf.figs!r}'
++get_backend()
++after = f'{id(plt._pylab_helpers.Gcf)} {plt._pylab_helpers.Gcf.figs!r}'
++assert before == after, '\n' + before + '\n' + after
++print("Test 2 passed!")
++plt.close('all')
++
++print("\nTest 3: Multiple figures in rc_context")
++with rc_context():
++    fig4 = plt.figure()
++    fig5 = plt.figure()
++    fig6 = plt.figure()
++before = f'{id(plt._pylab_helpers.Gcf)} {len(plt._pylab_helpers.Gcf.figs)} figures'
++backend = get_backend()
++after = f'{id(plt._pylab_helpers.Gcf)} {len(plt._pylab_helpers.Gcf.figs)} figures'
++assert before == after, '\n' + before + '\n' + after
++print(f"Test 3 passed! Backend is: {backend}")
++
++print("\nAll tests passed!")

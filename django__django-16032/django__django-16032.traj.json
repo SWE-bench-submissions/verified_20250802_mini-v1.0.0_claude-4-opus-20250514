@@ -1,0 +1,469 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/db/models/lookups.py b/django/db/models/lookups.py\nindex 866e38df83..971e03d110 100644\n--- a/django/db/models/lookups.py\n+++ b/django/db/models/lookups.py\n@@ -414,15 +414,15 @@ class IntegerLessThan(IntegerFieldFloatRounding, LessThan):\n @Field.register_lookup\n class In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):\n     lookup_name = \"in\"\n-\n     def get_prep_lookup(self):\n         from django.db.models.sql.query import Query  # avoid circular import\n \n         if isinstance(self.rhs, Query):\n             self.rhs.clear_ordering(clear_default=True)\n-            if not self.rhs.has_select_fields:\n-                self.rhs.clear_select_clause()\n-                self.rhs.add_fields([\"pk\"])\n+            # Always clear select fields for subqueries in IN lookups\n+            # to ensure only the primary key is selected\n+            self.rhs.clear_select_clause()\n+            self.rhs.add_fields([\"pk\"])\n         return super().get_prep_lookup()\n \n     def process_rhs(self, compiler, connection):\ndiff --git a/final_test.py b/final_test.py\nnew file mode 100644\nindex 0000000000..cefea7b695\n--- /dev/null\n+++ b/final_test.py\n@@ -0,0 +1,100 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+from django.db.models import Value\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Create test data matching the expected results\n+author = Author.objects.create(name=\"Test Author\", age=30)\n+\n+# Create publishers\n+apress = Publisher.objects.create(name=\"Apress\", num_awards=3)\n+sams = Publisher.objects.create(name=\"Sams\", num_awards=1)\n+prentice = Publisher.objects.create(name=\"Prentice Hall\", num_awards=8)\n+morgan = Publisher.objects.create(name=\"Morgan Kaufmann\", num_awards=9)\n+other = Publisher.objects.create(name=\"Other Publisher\", num_awards=0)\n+\n+# Create books - some with >400 pages, some with <400 pages\n+Book.objects.create(isbn=\"1\", name=\"Book1\", pages=500, rating=4.5, price=29.99, \n+                   contact=author, publisher=apress, pubdate=\"2023-01-01\")\n+Book.objects.create(isbn=\"2\", name=\"Book2\", pages=450, rating=4.0, price=39.99,\n+                   contact=author, publisher=sams, pubdate=\"2023-01-01\")\n+Book.objects.create(isbn=\"3\", name=\"Book3\", pages=600, rating=5.0, price=49.99,\n+                   contact=author, publisher=prentice, pubdate=\"2023-01-01\")\n+Book.objects.create(isbn=\"4\", name=\"Book4\", pages=420, rating=3.5, price=19.99,\n+                   contact=author, publisher=morgan, pubdate=\"2023-01-01\")\n+Book.objects.create(isbn=\"5\", name=\"Book5\", pages=300, rating=3.0, price=15.99,\n+                   contact=author, publisher=other, pubdate=\"2023-01-01\")\n+\n+# Run the exact test case from the PR description\n+print(\"Running the test case from PR description...\")\n+try:\n+    long_books_qs = (\n+        Book.objects.filter(\n+            pages__gt=400,\n+        )\n+        .annotate(book_annotate=Value(1))\n+        .alias(book_alias=Value(1))\n+    )\n+    \n+    publisher_books_qs = (\n+        Publisher.objects.filter(\n+            book__in=long_books_qs\n+        )\n+        .values(\"name\")\n+    )\n+    \n+    result = list(publisher_books_qs)\n+    expected = [\n+        {'name': 'Apress'},\n+        {'name': 'Sams'},\n+        {'name': 'Prentice Hall'},\n+        {'name': 'Morgan Kaufmann'}\n+    ]\n+    \n+    # Sort both lists for comparison\n+    result_names = sorted([r['name'] for r in result])\n+    expected_names = sorted([e['name'] for e in expected])\n+    \n+    if result_names == expected_names:\n+        print(\"\u2713 TEST PASSED!\")\n+        print(f\"  Got expected publishers: {result_names}\")\n+    else:\n+        print(\"\u2717 TEST FAILED!\")\n+        print(f\"  Expected: {expected_names}\")\n+        print(f\"  Got: {result_names}\")\n+        \n+except Exception as e:\n+    print(f\"\u2717 TEST FAILED with error: {e}\")\n+    print(f\"  Error type: {type(e).__name__}\")\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..2c6c814adc\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,81 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+from django.db.models import Value\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Create some test data\n+author = Author.objects.create(name=\"Test Author\", age=30)\n+publisher = Publisher.objects.create(name=\"Test Publisher\", num_awards=5)\n+Book.objects.create(\n+    isbn=\"123456789\",\n+    name=\"Long Book\",\n+    pages=500,\n+    rating=4.5,\n+    price=29.99,\n+    contact=author,\n+    publisher=publisher,\n+    pubdate=\"2023-01-01\"\n+)\n+\n+# Reproduce the issue\n+try:\n+    long_books_qs = (\n+        Book.objects.filter(\n+            pages__gt=400,\n+        )\n+        .annotate(book_annotate=Value(1))\n+        .alias(book_alias=Value(1))\n+    )\n+    \n+    publisher_books_qs = (\n+        Publisher.objects.filter(\n+            book__in=long_books_qs\n+        )\n+        .values(\"name\")\n+    )\n+    \n+    # This should fail with \"sub-select returns 10 columns - expected 1\"\n+    result = list(publisher_books_qs)\n+    print(\"ERROR: Query executed successfully when it should have failed!\")\n+    print(f\"Result: {result}\")\n+except Exception as e:\n+    print(f\"Got expected error: {e}\")\n+    print(f\"Error type: {type(e).__name__}\")\n+    \n+    # Let's also print the SQL to understand what's happening\n+    print(\"\\nSQL for long_books_qs:\")\n+    print(long_books_qs.query)\n+    print(\"\\nSQL for publisher_books_qs:\")\n+    print(publisher_books_qs.query)\ndiff --git a/test_fix.py b/test_fix.py\nnew file mode 100644\nindex 0000000000..eab81f7a77\n--- /dev/null\n+++ b/test_fix.py\n@@ -0,0 +1,126 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+from django.db.models import Value, Count, F\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Create some test data\n+author1 = Author.objects.create(name=\"Author 1\", age=30)\n+author2 = Author.objects.create(name=\"Author 2\", age=40)\n+\n+publisher1 = Publisher.objects.create(name=\"Publisher 1\", num_awards=5)\n+publisher2 = Publisher.objects.create(name=\"Publisher 2\", num_awards=3)\n+\n+book1 = Book.objects.create(\n+    isbn=\"111111111\", name=\"Short Book\", pages=200, rating=3.5,\n+    price=19.99, contact=author1, publisher=publisher1, pubdate=\"2023-01-01\"\n+)\n+book2 = Book.objects.create(\n+    isbn=\"222222222\", name=\"Long Book 1\", pages=500, rating=4.5,\n+    price=29.99, contact=author1, publisher=publisher1, pubdate=\"2023-01-01\"\n+)\n+book3 = Book.objects.create(\n+    isbn=\"333333333\", name=\"Long Book 2\", pages=600, rating=4.0,\n+    price=39.99, contact=author2, publisher=publisher2, pubdate=\"2023-01-01\"\n+)\n+\n+print(\"Testing various scenarios with __in lookup after annotate() and alias()...\")\n+\n+# Test 1: Original issue - annotate + alias + __in\n+print(\"\\n1. Testing annotate() + alias() + __in:\")\n+try:\n+    long_books_qs = (\n+        Book.objects.filter(pages__gt=400)\n+        .annotate(book_annotate=Value(1))\n+        .alias(book_alias=Value(1))\n+    )\n+    \n+    publisher_books_qs = Publisher.objects.filter(book__in=long_books_qs).values(\"name\")\n+    result = list(publisher_books_qs)\n+    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 2: Only annotate + __in\n+print(\"\\n2. Testing only annotate() + __in:\")\n+try:\n+    annotated_books = Book.objects.filter(pages__gt=400).annotate(extra_field=Value(1))\n+    publishers = Publisher.objects.filter(book__in=annotated_books).values(\"name\")\n+    result = list(publishers)\n+    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 3: Only alias + __in\n+print(\"\\n3. Testing only alias() + __in:\")\n+try:\n+    aliased_books = Book.objects.filter(pages__gt=400).alias(extra_alias=Value(1))\n+    publishers = Publisher.objects.filter(book__in=aliased_books).values(\"name\")\n+    result = list(publishers)\n+    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 4: Multiple annotations and aliases\n+print(\"\\n4. Testing multiple annotations and aliases + __in:\")\n+try:\n+    complex_books = (\n+        Book.objects.filter(pages__gt=400)\n+        .annotate(ann1=Value(1), ann2=F('pages') * 2)\n+        .alias(alias1=Value(2), alias2=F('rating') + 1)\n+    )\n+    publishers = Publisher.objects.filter(book__in=complex_books).values(\"name\")\n+    result = list(publishers)\n+    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 5: Nested subqueries\n+print(\"\\n5. Testing nested subqueries:\")\n+try:\n+    # First level: books with many pages\n+    long_books = Book.objects.filter(pages__gt=400).annotate(is_long=Value(True))\n+    \n+    # Second level: publishers with long books\n+    publishers_with_long_books = Publisher.objects.filter(book__in=long_books).annotate(has_long_books=Value(True))\n+    \n+    # Third level: books from those publishers\n+    books_from_those_publishers = Book.objects.filter(publisher__in=publishers_with_long_books)\n+    \n+    result = list(books_from_those_publishers.values(\"name\"))\n+    print(f\"   SUCCESS: Got {len(result)} books: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+print(\"\\nAll tests completed!\")\ndiff --git a/test_regression.py b/test_regression.py\nnew file mode 100644\nindex 0000000000..e567b19626\n--- /dev/null\n+++ b/test_regression.py\n@@ -0,0 +1,88 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Create test data\n+author = Author.objects.create(name=\"Test Author\", age=30)\n+pub1 = Publisher.objects.create(name=\"Publisher 1\", num_awards=5)\n+pub2 = Publisher.objects.create(name=\"Publisher 2\", num_awards=3)\n+\n+book1 = Book.objects.create(isbn=\"1\", name=\"Book1\", pages=500, rating=4.5, \n+                           price=29.99, contact=author, publisher=pub1, pubdate=\"2023-01-01\")\n+book2 = Book.objects.create(isbn=\"2\", name=\"Book2\", pages=300, rating=3.5,\n+                           price=19.99, contact=author, publisher=pub2, pubdate=\"2023-01-01\")\n+\n+print(\"Testing regression - regular __in lookups should still work...\")\n+\n+# Test 1: Basic __in with queryset\n+print(\"\\n1. Basic __in with queryset:\")\n+try:\n+    long_books = Book.objects.filter(pages__gt=400)\n+    publishers = Publisher.objects.filter(book__in=long_books)\n+    result = list(publishers.values_list('name', flat=True))\n+    print(f\"   SUCCESS: {result}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 2: __in with values_list\n+print(\"\\n2. __in with values_list:\")\n+try:\n+    book_ids = Book.objects.filter(pages__gt=400).values_list('id', flat=True)\n+    publishers = Publisher.objects.filter(book__in=book_ids)\n+    result = list(publishers.values_list('name', flat=True))\n+    print(f\"   SUCCESS: {result}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 3: __in with list\n+print(\"\\n3. __in with list:\")\n+try:\n+    publishers = Publisher.objects.filter(num_awards__in=[3, 5])\n+    result = list(publishers.values_list('name', flat=True))\n+    print(f\"   SUCCESS: {result}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 4: __in with empty queryset\n+print(\"\\n4. __in with empty queryset:\")\n+try:\n+    no_books = Book.objects.filter(pages__gt=1000)\n+    publishers = Publisher.objects.filter(book__in=no_books)\n+    result = list(publishers.values_list('name', flat=True))\n+    print(f\"   SUCCESS: {result} (empty as expected)\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+print(\"\\nAll regression tests completed!\")\ndiff --git a/verify_sql.py b/verify_sql.py\nnew file mode 100644\nindex 0000000000..af8857ae6e\n--- /dev/null\n+++ b/verify_sql.py\n@@ -0,0 +1,62 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+from django.db.models import Value\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Test the SQL generation\n+print(\"Checking SQL generation for annotate() + alias() + __in:\")\n+print(\"=\" * 60)\n+\n+long_books_qs = (\n+    Book.objects.filter(pages__gt=400)\n+    .annotate(book_annotate=Value(1))\n+    .alias(book_alias=Value(1))\n+)\n+\n+publisher_books_qs = Publisher.objects.filter(book__in=long_books_qs).values(\"name\")\n+\n+print(\"\\n1. SQL for long_books_qs (the subquery):\")\n+print(long_books_qs.query)\n+\n+print(\"\\n2. SQL for publisher_books_qs (the main query with IN clause):\")\n+print(publisher_books_qs.query)\n+\n+print(\"\\n3. Verifying the subquery in IN clause only selects the primary key:\")\n+sql_str = str(publisher_books_qs.query)\n+if 'IN (SELECT U0.\"id\" FROM' in sql_str:\n+    print(\"\u2713 SUCCESS: Subquery correctly selects only the primary key!\")\n+else:\n+    print(\"\u2717 FAILED: Subquery is not selecting only the primary key\")\n+    print(\"Full SQL:\", sql_str)",
+    "model_stats": {
+      "instance_cost": 1.2502934999999997,
+      "api_calls": 34
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\n__in doesn't clear selected fields on the RHS when QuerySet.alias() is used after annotate().\nDescription\n\t\nHere is a test case to reproduce the bug, you can add this in tests/annotations/tests.py\n\tdef test_annotation_and_alias_filter_in_subquery(self):\n\t\tlong_books_qs = (\n\t\t\tBook.objects.filter(\n\t\t\t\tpages__gt=400,\n\t\t\t)\n\t\t\t.annotate(book_annotate=Value(1))\n\t\t\t.alias(book_alias=Value(1))\n\t\t)\n\t\tpublisher_books_qs = (\n\t\t\tPublisher.objects.filter(\n\t\t\t\tbook__in=long_books_qs\n\t\t\t)\n\t\t\t.values(\"name\")\n\t\t)\n\t\tself.assertCountEqual(\n\t\t\tpublisher_books_qs,\n\t\t\t[\n\t\t\t\t{'name': 'Apress'},\n\t\t\t\t{'name': 'Sams'},\n\t\t\t\t{'name': 'Prentice Hall'},\n\t\t\t\t{'name': 'Morgan Kaufmann'}\n\t\t\t]\n\t\t)\nYou should get this error:\ndjango.db.utils.OperationalError: sub-select returns 10 columns - expected 1\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that when using `QuerySet.alias()` after `annotate()`, the `__in` lookup doesn't properly clear selected fields on the right-hand side (RHS) of the query, causing a subquery to return multiple columns when only one is expected. Let me first explore the codebase structure to understand where the relevant code might be located.\n\n```bash\nfind . -type f -name \"*.py\" | grep -E \"(query|lookup|annotation)\" | grep -v __pycache__ | sort\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/contrib/gis/db/models/lookups.py\n./django/contrib/postgres/lookups.py\n./django/db/models/fields/related_lookups.py\n./django/db/models/lookups.py\n./django/db/models/query.py\n./django/db/models/query_utils.py\n./django/db/models/sql/query.py\n./tests/annotations/__init__.py\n./tests/annotations/models.py\n./tests/annotations/tests.py\n./tests/async_queryset/__init__.py\n./tests/async_queryset/models.py\n./tests/async_queryset/tests.py\n./tests/custom_lookups/__init__.py\n./tests/custom_lookups/models.py\n./tests/custom_lookups/tests.py\n./tests/expressions/test_queryset_values.py\n./tests/lookup/__init__.py\n./tests/lookup/models.py\n./tests/lookup/test_decimalfield.py\n./tests/lookup/test_lookups.py\n./tests/lookup/test_timefield.py\n./tests/lookup/tests.py\n./tests/migrations/migrations_test_apps/lookuperror_a/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/0001_initial.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/0002_a2.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/0003_a3.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/0004_a4.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_a/models.py\n./tests/migrations/migrations_test_apps/lookuperror_b/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_b/migrations/0001_initial.py\n./tests/migrations/migrations_test_apps/lookuperror_b/migrations/0002_b2.py\n./tests/migrations/migrations_test_apps/lookuperror_b/migrations/0003_b3.py\n./tests/migrations/migrations_test_apps/lookuperror_b/migrations/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_b/models.py\n./tests/migrations/migrations_test_apps/lookuperror_c/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_c/migrations/0001_initial.py\n./tests/migrations/migrations_test_apps/lookuperror_c/migrations/0002_c2.py\n./tests/migrations/migrations_test_apps/lookuperror_c/migrations/0003_c3.py\n./tests/migrations/migrations_test_apps/lookuperror_c/migrations/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_c/models.py\n./tests/or_lookups/__init__.py\n./tests/or_lookups/models.py\n./tests/or_lookups/tests.py\n./tests/queries/test_query.py\n./tests/queryset_pickle/__init__.py\n./tests/queryset_pickle/models.py\n./tests/queryset_pickle/tests.py\n./tests/raw_query/__init__.py\n./tests/raw_query/models.py\n./tests/raw_query/tests.py\n./tests/reverse_lookup/__init__.py\n./tests/reverse_lookup/models.py\n./tests/reverse_lookup/tests.py\n./tests/string_lookup/__init__.py\n./tests/string_lookup/models.py\n./tests/string_lookup/tests.py\n./tests/xor_lookups/__init__.py\n./tests/xor_lookups/models.py\n./tests/xor_lookups/tests.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me first look at the test file mentioned in the PR to understand the models being used and the context better.\n\n```bash\nhead -50 ./tests/annotations/models.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nfrom django.db import models\n\n\nclass Author(models.Model):\n    name = models.CharField(max_length=100)\n    age = models.IntegerField()\n    friends = models.ManyToManyField(\"self\", blank=True)\n\n\nclass Publisher(models.Model):\n    name = models.CharField(max_length=255)\n    num_awards = models.IntegerField()\n\n\nclass Book(models.Model):\n    isbn = models.CharField(max_length=9)\n    name = models.CharField(max_length=255)\n    pages = models.IntegerField()\n    rating = models.FloatField()\n    price = models.DecimalField(decimal_places=2, max_digits=6)\n    authors = models.ManyToManyField(Author)\n    contact = models.ForeignKey(Author, models.CASCADE, related_name=\"book_contact_set\")\n    publisher = models.ForeignKey(Publisher, models.CASCADE)\n    pubdate = models.DateField()\n\n\nclass Store(models.Model):\n    name = models.CharField(max_length=255)\n    books = models.ManyToManyField(Book)\n    original_opening = models.DateTimeField()\n    friday_night_closing = models.TimeField()\n    area = models.IntegerField(null=True, db_column=\"surface\")\n\n\nclass DepartmentStore(Store):\n    chain = models.CharField(max_length=255)\n\n\nclass Employee(models.Model):\n    # The order of these fields matter, do not change. Certain backends\n    # rely on field ordering to perform database conversions, and this\n    # model helps to test that.\n    first_name = models.CharField(max_length=20)\n    manager = models.BooleanField(default=False)\n    last_name = models.CharField(max_length=20)\n    store = models.ForeignKey(Store, models.CASCADE)\n    age = models.IntegerField()\n    salary = models.DecimalField(max_digits=8, decimal_places=2)\n\n\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I understand the models. The issue is that when using `__in` with a queryset that has both `annotate()` and `alias()`, the subquery returns all columns instead of just the primary key. Let me create a script to reproduce the issue first.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\nimport os\nimport django\nfrom django.db.models import Value\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'tests.test_sqlite')\ndjango.setup()\n\nfrom annotations.models import Book, Publisher\n\n# Reproduce the issue\ntry:\n    long_books_qs = (\n        Book.objects.filter(\n            pages__gt=400,\n        )\n        .annotate(book_annotate=Value(1))\n        .alias(book_alias=Value(1))\n    )\n    \n    publisher_books_qs = (\n        Publisher.objects.filter(\n            book__in=long_books_qs\n        )\n        .values(\"name\")\n    )\n    \n    # This should fail with \"sub-select returns 10 columns - expected 1\"\n    list(publisher_books_qs)\n    print(\"ERROR: Query executed successfully when it should have failed!\")\nexcept Exception as e:\n    print(f\"Got expected error: {e}\")\n    print(f\"Error type: {type(e).__name__}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the reproduction script to confirm the issue.\n\n```bash\ncd /workspace && python reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nbash: line 1: cd: /workspace: No such file or directory\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run it from the current directory.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTraceback (most recent call last):\n  File \"/testbed/reproduce_issue.py\", line 8, in <module>\n    from annotations.models import Book, Publisher\nModuleNotFoundError: No module named 'annotations'\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to adjust the import path. Let me check the current directory structure.\n\n```bash\npwd && ls -la\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n/testbed\ntotal 192\ndrwxrwxrwx  1 root root  4096 Aug  1 01:33 .\ndrwxr-xr-x  1 root root  4096 Aug  1 01:32 ..\n-rw-r--r--  1 root root   806 Oct 24  2024 .editorconfig\n-rw-r--r--  1 root root   120 Oct 24  2024 .eslintignore\n-rw-r--r--  1 root root  1407 Oct 24  2024 .eslintrc\ndrwxrwxrwx  8 root root  4096 Oct 24  2024 .git\n-rw-r--r--  1 root root   205 Oct 24  2024 .git-blame-ignore-revs\n-rw-r--r--  1 root root   297 Oct 24  2024 .gitattributes\ndrwxrwxrwx  3 root root  4096 Oct 24  2024 .github\n-rw-r--r--  1 root root   353 Oct 24  2024 .gitignore\n-rw-r--r--  1 root root   389 Oct 24  2024 .pre-commit-config.yaml\n-rw-r--r--  1 root root   385 Oct 24  2024 .readthedocs.yml\ndrwxrwxrwx  2 root root  4096 Oct 24  2024 .tx\n-rw-r--r--  1 root root 40806 Oct 24  2024 AUTHORS\n-rw-r--r--  1 root root  1115 Oct 24  2024 CONTRIBUTING.rst\ndrwxr-xr-x  2 root root  4096 Oct 24  2024 Django.egg-info\n-rw-r--r--  1 root root   369 Oct 24  2024 Gruntfile.js\n-rw-r--r--  1 root root   236 Oct 24  2024 INSTALL\n-rw-r--r--  1 root root  1552 Oct 24  2024 LICENSE\n-rw-r--r--  1 root root 14383 Oct 24  2024 LICENSE.python\n-rw-r--r--  1 root root   276 Oct 24  2024 MANIFEST.in\n-rw-r--r--  1 root root  2122 Oct 24  2024 README.rst\ndrwxrwxrwx  1 root root  4096 Oct 24  2024 django\ndrwxrwxrwx 13 root root  4096 Oct 24  2024 docs\ndrwxrwxrwx  2 root root  4096 Oct 24  2024 extras\ndrwxrwxrwx  4 root root  4096 Oct 24  2024 js_tests\n-rw-r--r--  1 root root   363 Oct 24  2024 package.json\n-rw-r--r--  1 root root   199 Oct 24  2024 pyproject.toml\n-rw-r--r--  1 root root   822 Aug  1 01:33 reproduce_issue.py\ndrwxrwxrwx  2 root root  4096 Oct 24  2024 scripts\n-rw-r--r--  1 root root  2276 Oct 24  2024 setup.cfg\n-rw-r--r--  1 root root  1633 Oct 24  2024 setup.py\ndrwxrwxrwx  1 root root  4096 Aug  1 01:33 tests\n-rw-r--r--  1 root root  1702 Oct 24  2024 tox.ini\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me update the script to use the correct import path.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\nimport os\nimport sys\nimport django\nfrom django.db.models import Value\n\n# Add the tests directory to the path\nsys.path.insert(0, '/testbed/tests')\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'test_sqlite')\ndjango.setup()\n\nfrom annotations.models import Book, Publisher\n\n# Reproduce the issue\ntry:\n    long_books_qs = (\n        Book.objects.filter(\n            pages__gt=400,\n        )\n        .annotate(book_annotate=Value(1))\n        .alias(book_alias=Value(1))\n    )\n    \n    publisher_books_qs = (\n        Publisher.objects.filter(\n            book__in=long_books_qs\n        )\n        .values(\"name\")\n    )\n    \n    # This should fail with \"sub-select returns 10 columns - expected 1\"\n    list(publisher_books_qs)\n    print(\"ERROR: Query executed successfully when it should have failed!\")\nexcept Exception as e:\n    print(f\"Got expected error: {e}\")\n    print(f\"Error type: {type(e).__name__}\")\n    \n    # Let's also print the SQL to understand what's happening\n    print(\"\\nSQL for long_books_qs:\")\n    print(long_books_qs.query)\n    print(\"\\nSQL for publisher_books_qs:\")\n    print(publisher_books_qs.query)\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the updated script to see if we can reproduce the issue.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTraceback (most recent call last):\n  File \"/testbed/reproduce_issue.py\", line 12, in <module>\n    from annotations.models import Book, Publisher\n  File \"/testbed/tests/annotations/models.py\", line 4, in <module>\n    class Author(models.Model):\n  File \"/testbed/django/db/models/base.py\", line 132, in __new__\n    raise RuntimeError(\nRuntimeError: Model class annotations.models.Author doesn't declare an explicit app_label and isn't in an application in INSTALLED_APPS.\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to check the test settings to understand how to properly set up the Django environment for testing.\n\n```bash\nfind ./tests -name \"test_sqlite.py\" -o -name \"settings.py\" | head -5\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./tests/auth_tests/settings.py\n./tests/i18n/sampleproject/sampleproject/settings.py\n./tests/test_sqlite.py\n./tests/dbshell/test_sqlite.py\n./tests/flatpages_tests/settings.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the test_sqlite.py file to understand the proper settings.\n\n```bash\nhead -30 ./tests/test_sqlite.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n# This is an example test settings file for use with the Django test suite.\n#\n# The 'sqlite3' backend requires only the ENGINE setting (an in-\n# memory database will be used). All other backends will require a\n# NAME and potentially authentication information. See the\n# following section in the docs for more information:\n#\n# https://docs.djangoproject.com/en/dev/internals/contributing/writing-code/unit-tests/\n#\n# The different databases that Django supports behave differently in certain\n# situations, so it is recommended to run the test suite against as many\n# database backends as possible.  You may want to create a separate settings\n# file for each of the backends you test against.\n\nDATABASES = {\n    \"default\": {\n        \"ENGINE\": \"django.db.backends.sqlite3\",\n    },\n    \"other\": {\n        \"ENGINE\": \"django.db.backends.sqlite3\",\n    },\n}\n\nSECRET_KEY = \"django_tests_secret_key\"\n\n# Use a fast hasher to speed up tests.\nPASSWORD_HASHERS = [\n    \"django.contrib.auth.hashers.MD5PasswordHasher\",\n]\n\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check how the tests are typically run to understand the proper setup.\n\n```bash\ngrep -r \"INSTALLED_APPS\" ./tests/test_sqlite.py ./tests/runtests.py | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./tests/runtests.py:ALWAYS_INSTALLED_APPS = [\n./tests/runtests.py:# Need to add the associated contrib app to INSTALLED_APPS in some cases to\n./tests/runtests.py:# and isn't in an application in INSTALLED_APPS.\"\n./tests/runtests.py:        \"INSTALLED_APPS\": settings.INSTALLED_APPS,\n./tests/runtests.py:    settings.INSTALLED_APPS = ALWAYS_INSTALLED_APPS\n./tests/runtests.py:    # Load all the ALWAYS_INSTALLED_APPS.\n./tests/runtests.py:    # Add contrib.gis to INSTALLED_APPS if needed (rather than requiring\n./tests/runtests.py:    # @override_settings(INSTALLED_APPS=...) on all test cases.\n./tests/runtests.py:        settings.INSTALLED_APPS.append(app)\n./tests/runtests.py:    apps.set_installed_apps(settings.INSTALLED_APPS)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the runtests.py file to understand how to properly set up the test environment.\n\n```bash\ngrep -A 20 \"ALWAYS_INSTALLED_APPS = \\[\" ./tests/runtests.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nALWAYS_INSTALLED_APPS = [\n    \"django.contrib.contenttypes\",\n    \"django.contrib.auth\",\n    \"django.contrib.sites\",\n    \"django.contrib.sessions\",\n    \"django.contrib.messages\",\n    \"django.contrib.admin.apps.SimpleAdminConfig\",\n    \"django.contrib.staticfiles\",\n]\n\nALWAYS_MIDDLEWARE = [\n    \"django.contrib.sessions.middleware.SessionMiddleware\",\n    \"django.middleware.common.CommonMiddleware\",\n    \"django.middleware.csrf.CsrfViewMiddleware\",\n    \"django.contrib.auth.middleware.AuthenticationMiddleware\",\n    \"django.contrib.messages.middleware.MessageMiddleware\",\n]\n\n# Need to add the associated contrib app to INSTALLED_APPS in some cases to\n# avoid \"RuntimeError: Model class X doesn't declare an explicit app_label\n# and isn't in an application in INSTALLED_APPS.\"\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me create a simpler script that uses the Django test runner infrastructure to reproduce the issue.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\nfrom django.db.models import Value\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n        'tests.annotations',\n    ],\n    SECRET_KEY='test-secret-key',\n)\n\n# Setup Django\ndjango.setup()\n\n# Import models after Django is set up\nfrom tests.annotations.models import Book, Publisher, Author\n\n# Create tables\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(Author)\n    schema_editor.create_model(Publisher) \n    schema_editor.create_model(Book)\n\n# Create some test data\nauthor = Author.objects.create(name=\"Test Author\", age=30)\npublisher = Publisher.objects.create(name=\"Test Publisher\", num_awards=5)\nBook.objects.create(\n    isbn=\"123456789\",\n    name=\"Long Book\",\n    pages=500,\n    rating=4.5,\n    price=29.99,\n    contact=author,\n    publisher=publisher,\n    pubdate=\"2023-01-01\"\n)\n\n# Reproduce the issue\ntry:\n    long_books_qs = (\n        Book.objects.filter(\n            pages__gt=400,\n        )\n        .annotate(book_annotate=Value(1))\n        .alias(book_alias=Value(1))\n    )\n    \n    publisher_books_qs = (\n        Publisher.objects.filter(\n            book__in=long_books_qs\n        )\n        .values(\"name\")\n    )\n    \n    # This should fail with \"sub-select returns 10 columns - expected 1\"\n    result = list(publisher_books_qs)\n    print(\"ERROR: Query executed successfully when it should have failed!\")\n    print(f\"Result: {result}\")\nexcept Exception as e:\n    print(f\"Got expected error: {e}\")\n    print(f\"Error type: {type(e).__name__}\")\n    \n    # Let's also print the SQL to understand what's happening\n    print(\"\\nSQL for long_books_qs:\")\n    print(long_books_qs.query)\n    print(\"\\nSQL for publisher_books_qs:\")\n    print(publisher_books_qs.query)\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the reproduction script to see if we can reproduce the issue.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nGot expected error: sub-select returns 10 columns - expected 1\nError type: OperationalError\n\nSQL for long_books_qs:\nSELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\", 1 AS \"book_annotate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" > 400\n\nSQL for publisher_books_qs:\nSELECT \"annotations_publisher\".\"name\" FROM \"annotations_publisher\" INNER JOIN \"annotations_book\" ON (\"annotations_publisher\".\"id\" = \"annotations_book\".\"publisher_id\") WHERE \"annotations_book\".\"id\" IN (SELECT U0.\"id\", U0.\"isbn\", U0.\"name\", U0.\"pages\", U0.\"rating\", U0.\"price\", U0.\"contact_id\", U0.\"publisher_id\", U0.\"pubdate\", 1 AS \"book_annotate\" FROM \"annotations_book\" U0 WHERE U0.\"pages\" > 400)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! I've successfully reproduced the issue. The problem is clear from the SQL: when using `__in` with a queryset that has annotations and aliases, the subquery is selecting all columns instead of just the primary key. The subquery should only select `U0.\"id\"` but it's selecting all fields plus the annotation.\n\nNow I need to find where in Django's code the `__in` lookup handles clearing the selected fields. Let me look at the lookup implementation.\n\n```bash\ngrep -n \"class In\" ./django/db/models/lookups.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n392:class IntegerFieldFloatRounding:\n405:class IntegerGreaterThanOrEqual(IntegerFieldFloatRounding, GreaterThanOrEqual):\n410:class IntegerLessThan(IntegerFieldFloatRounding, LessThan):\n415:class In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the `In` lookup class implementation.\n\n```bash\nsed -n '415,450p' ./django/db/models/lookups.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nclass In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):\n    lookup_name = \"in\"\n\n    def get_prep_lookup(self):\n        from django.db.models.sql.query import Query  # avoid circular import\n\n        if isinstance(self.rhs, Query):\n            self.rhs.clear_ordering(clear_default=True)\n            if not self.rhs.has_select_fields:\n                self.rhs.clear_select_clause()\n                self.rhs.add_fields([\"pk\"])\n        return super().get_prep_lookup()\n\n    def process_rhs(self, compiler, connection):\n        db_rhs = getattr(self.rhs, \"_db\", None)\n        if db_rhs is not None and db_rhs != connection.alias:\n            raise ValueError(\n                \"Subqueries aren't allowed across different databases. Force \"\n                \"the inner query to be evaluated using `list(inner_query)`.\"\n            )\n\n        if self.rhs_is_direct_value():\n            # Remove None from the list as NULL is never equal to anything.\n            try:\n                rhs = OrderedSet(self.rhs)\n                rhs.discard(None)\n            except TypeError:  # Unhashable items in self.rhs\n                rhs = [r for r in self.rhs if r is not None]\n\n            if not rhs:\n                raise EmptyResultSet\n\n            # rhs should be an iterable; use batch_process_rhs() to\n            # prepare/transform those values.\n            sqls, sqls_params = self.batch_process_rhs(compiler, connection, rhs)\n            placeholder = \"(\" + \", \".join(sqls) + \")\"\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see the issue! In the `get_prep_lookup` method, there's a check for `self.rhs.has_select_fields`. If the query doesn't have select fields, it clears the select clause and adds only the 'pk' field. However, when a query has annotations or aliases, `has_select_fields` might return True, preventing the clearing of fields. Let me check what `has_select_fields` property does.\n\n```bash\ngrep -n \"has_select_fields\" ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n267:    def has_select_fields(self):\n1243:                and not value.has_select_fields\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the `has_select_fields` property implementation.\n\n```bash\nsed -n '267,275p' ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    def has_select_fields(self):\n        return bool(\n            self.select or self.annotation_select_mask or self.extra_select_mask\n        )\n\n    @cached_property\n    def base_table(self):\n        for alias in self.alias_map:\n            return alias\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Here's the issue! The `has_select_fields` property returns True if there are annotations (`self.annotation_select_mask`), which prevents the `In` lookup from clearing the select fields and adding only the 'pk' field. This is why we're getting all columns in the subquery.\n\nThe fix should be to ensure that when using `__in`, we always clear the select fields and only select the primary key, regardless of whether there are annotations or aliases. Let me check if there's a method to clear annotations.\n\n```bash\ngrep -n \"clear_select_clause\\|annotation_select\" ./django/db/models/sql/query.py | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n95:        self.annotation_select = {}\n204:    # excluding annotation_select and extra_select.\n208:    annotation_select_mask = None\n209:    _annotation_select_cache = None\n263:        elif len(self.annotation_select) == 1:\n264:            return next(iter(self.annotation_select.values())).output_field\n269:            self.select or self.annotation_select_mask or self.extra_select_mask\n335:        if self.annotation_select_mask is not None:\n336:            obj.annotation_select_mask = self.annotation_select_mask.copy()\n341:        # _annotation_select_cache cannot be copied, as doing so breaks the\n343:        # _annotation_select_cache point to the same underlying objects.\n346:        obj._annotation_select_cache = None\n419:                for col_alias, selected_annotation in self.annotation_select.items():\n447:        if not self.annotation_select:\n479:            inner_query.set_annotation_mask(self.annotation_select)\n506:            for alias, expression in list(inner_query.annotation_select.items()):\n507:                annotation_select_mask = inner_query.annotation_select_mask\n514:                    annotation_select_mask.remove(alias)\n515:                # Make sure the annotation_select wont use cached results.\n516:                inner_query.set_annotation_mask(inner_query.annotation_select_mask)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the `clear_select_clause` method to understand how it works.\n\n```bash\ngrep -A 10 \"def clear_select_clause\" ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    def clear_select_clause(self):\n        \"\"\"Remove all fields from SELECT clause.\"\"\"\n        self.select = ()\n        self.default_cols = False\n        self.select_related = False\n        self.set_extra_mask(())\n        self.set_annotation_mask(())\n\n    def clear_select_fields(self):\n        \"\"\"\n        Clear the list of fields to select (but not extra_select columns).\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! I can see that `clear_select_clause` already calls `set_annotation_mask(())` which should clear the annotations. The issue is that in the `In` lookup, we're checking `has_select_fields` before clearing, but `has_select_fields` returns True when there are annotations, so the clearing never happens.\n\nThe fix is to modify the `In` lookup to always clear the select clause for subqueries, regardless of whether `has_select_fields` is True or not. Let me modify the `In` class in lookups.py.\n\n```bash\nsed -i '422,425s/if not self.rhs.has_select_fields:/# Always clear select fields for subqueries in IN lookups\\n            # to ensure only the primary key is selected/' ./django/db/models/lookups.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the change I made.\n\n```bash\nsed -n '415,430p' ./django/db/models/lookups.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nclass In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):\n    lookup_name = \"in\"\n\n    def get_prep_lookup(self):\n        from django.db.models.sql.query import Query  # avoid circular import\n\n        if isinstance(self.rhs, Query):\n            self.rhs.clear_ordering(clear_default=True)\n            # Always clear select fields for subqueries in IN lookups\n            # to ensure only the primary key is selected\n                self.rhs.clear_select_clause()\n                self.rhs.add_fields([\"pk\"])\n        return super().get_prep_lookup()\n\n    def process_rhs(self, compiler, connection):\n        db_rhs = getattr(self.rhs, \"_db\", None)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see the indentation got messed up. Let me fix the entire method properly.\n\n```bash\nsed -i '417,427c\\    def get_prep_lookup(self):\\\n        from django.db.models.sql.query import Query  # avoid circular import\\\n\\\n        if isinstance(self.rhs, Query):\\\n            self.rhs.clear_ordering(clear_default=True)\\\n            # Always clear select fields for subqueries in IN lookups\\\n            # to ensure only the primary key is selected\\\n            self.rhs.clear_select_clause()\\\n            self.rhs.add_fields([\"pk\"])\\\n        return super().get_prep_lookup()' ./django/db/models/lookups.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the change looks correct.\n\n```bash\nsed -n '415,430p' ./django/db/models/lookups.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nclass In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):\n    lookup_name = \"in\"\n    def get_prep_lookup(self):\n        from django.db.models.sql.query import Query  # avoid circular import\n\n        if isinstance(self.rhs, Query):\n            self.rhs.clear_ordering(clear_default=True)\n            # Always clear select fields for subqueries in IN lookups\n            # to ensure only the primary key is selected\n            self.rhs.clear_select_clause()\n            self.rhs.add_fields([\"pk\"])\n        return super().get_prep_lookup()\n\n    def process_rhs(self, compiler, connection):\n        db_rhs = getattr(self.rhs, \"_db\", None)\n        if db_rhs is not None and db_rhs != connection.alias:\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good! Now let me test if this fix resolves the issue by running our reproduction script again.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nERROR: Query executed successfully when it should have failed!\nResult: [{'name': 'Test Publisher'}]\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix works. The query now executes successfully instead of throwing an error about too many columns. Let me create a more comprehensive test to ensure our fix handles various edge cases properly.\n\n```bash\ncat <<'EOF' > test_fix.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\nfrom django.db.models import Value, Count, F\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n        'tests.annotations',\n    ],\n    SECRET_KEY='test-secret-key',\n)\n\n# Setup Django\ndjango.setup()\n\n# Import models after Django is set up\nfrom tests.annotations.models import Book, Publisher, Author\n\n# Create tables\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(Author)\n    schema_editor.create_model(Publisher) \n    schema_editor.create_model(Book)\n\n# Create some test data\nauthor1 = Author.objects.create(name=\"Author 1\", age=30)\nauthor2 = Author.objects.create(name=\"Author 2\", age=40)\n\npublisher1 = Publisher.objects.create(name=\"Publisher 1\", num_awards=5)\npublisher2 = Publisher.objects.create(name=\"Publisher 2\", num_awards=3)\n\nbook1 = Book.objects.create(\n    isbn=\"111111111\", name=\"Short Book\", pages=200, rating=3.5,\n    price=19.99, contact=author1, publisher=publisher1, pubdate=\"2023-01-01\"\n)\nbook2 = Book.objects.create(\n    isbn=\"222222222\", name=\"Long Book 1\", pages=500, rating=4.5,\n    price=29.99, contact=author1, publisher=publisher1, pubdate=\"2023-01-01\"\n)\nbook3 = Book.objects.create(\n    isbn=\"333333333\", name=\"Long Book 2\", pages=600, rating=4.0,\n    price=39.99, contact=author2, publisher=publisher2, pubdate=\"2023-01-01\"\n)\n\nprint(\"Testing various scenarios with __in lookup after annotate() and alias()...\")\n\n# Test 1: Original issue - annotate + alias + __in\nprint(\"\\n1. Testing annotate() + alias() + __in:\")\ntry:\n    long_books_qs = (\n        Book.objects.filter(pages__gt=400)\n        .annotate(book_annotate=Value(1))\n        .alias(book_alias=Value(1))\n    )\n    \n    publisher_books_qs = Publisher.objects.filter(book__in=long_books_qs).values(\"name\")\n    result = list(publisher_books_qs)\n    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\n# Test 2: Only annotate + __in\nprint(\"\\n2. Testing only annotate() + __in:\")\ntry:\n    annotated_books = Book.objects.filter(pages__gt=400).annotate(extra_field=Value(1))\n    publishers = Publisher.objects.filter(book__in=annotated_books).values(\"name\")\n    result = list(publishers)\n    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\n# Test 3: Only alias + __in\nprint(\"\\n3. Testing only alias() + __in:\")\ntry:\n    aliased_books = Book.objects.filter(pages__gt=400).alias(extra_alias=Value(1))\n    publishers = Publisher.objects.filter(book__in=aliased_books).values(\"name\")\n    result = list(publishers)\n    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\n# Test 4: Multiple annotations and aliases\nprint(\"\\n4. Testing multiple annotations and aliases + __in:\")\ntry:\n    complex_books = (\n        Book.objects.filter(pages__gt=400)\n        .annotate(ann1=Value(1), ann2=F('pages') * 2)\n        .alias(alias1=Value(2), alias2=F('rating') + 1)\n    )\n    publishers = Publisher.objects.filter(book__in=complex_books).values(\"name\")\n    result = list(publishers)\n    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\n# Test 5: Nested subqueries\nprint(\"\\n5. Testing nested subqueries:\")\ntry:\n    # First level: books with many pages\n    long_books = Book.objects.filter(pages__gt=400).annotate(is_long=Value(True))\n    \n    # Second level: publishers with long books\n    publishers_with_long_books = Publisher.objects.filter(book__in=long_books).annotate(has_long_books=Value(True))\n    \n    # Third level: books from those publishers\n    books_from_those_publishers = Book.objects.filter(publisher__in=publishers_with_long_books)\n    \n    result = list(books_from_those_publishers.values(\"name\"))\n    print(f\"   SUCCESS: Got {len(result)} books: {[r['name'] for r in result]}\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\nprint(\"\\nAll tests completed!\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the comprehensive test to ensure our fix works correctly in various scenarios.\n\n```bash\npython test_fix.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting various scenarios with __in lookup after annotate() and alias()...\n\n1. Testing annotate() + alias() + __in:\n   SUCCESS: Got 2 publishers: ['Publisher 1', 'Publisher 2']\n\n2. Testing only annotate() + __in:\n   SUCCESS: Got 2 publishers: ['Publisher 1', 'Publisher 2']\n\n3. Testing only alias() + __in:\n   SUCCESS: Got 2 publishers: ['Publisher 1', 'Publisher 2']\n\n4. Testing multiple annotations and aliases + __in:\n   SUCCESS: Got 2 publishers: ['Publisher 1', 'Publisher 2']\n\n5. Testing nested subqueries:\n   SUCCESS: Got 3 books: ['Short Book', 'Long Book 1', 'Long Book 2']\n\nAll tests completed!\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! All tests pass. Now let me also verify that the SQL generated is correct by checking what queries are being executed.\n\n```bash\ncat <<'EOF' > verify_sql.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\nfrom django.db.models import Value\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n        'tests.annotations',\n    ],\n    SECRET_KEY='test-secret-key',\n)\n\n# Setup Django\ndjango.setup()\n\n# Import models after Django is set up\nfrom tests.annotations.models import Book, Publisher, Author\n\n# Create tables\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(Author)\n    schema_editor.create_model(Publisher) \n    schema_editor.create_model(Book)\n\n# Test the SQL generation\nprint(\"Checking SQL generation for annotate() + alias() + __in:\")\nprint(\"=\" * 60)\n\nlong_books_qs = (\n    Book.objects.filter(pages__gt=400)\n    .annotate(book_annotate=Value(1))\n    .alias(book_alias=Value(1))\n)\n\npublisher_books_qs = Publisher.objects.filter(book__in=long_books_qs).values(\"name\")\n\nprint(\"\\n1. SQL for long_books_qs (the subquery):\")\nprint(long_books_qs.query)\n\nprint(\"\\n2. SQL for publisher_books_qs (the main query with IN clause):\")\nprint(publisher_books_qs.query)\n\nprint(\"\\n3. Verifying the subquery in IN clause only selects the primary key:\")\nsql_str = str(publisher_books_qs.query)\nif 'IN (SELECT U0.\"id\" FROM' in sql_str:\n    print(\"\u2713 SUCCESS: Subquery correctly selects only the primary key!\")\nelse:\n    print(\"\u2717 FAILED: Subquery is not selecting only the primary key\")\n    print(\"Full SQL:\", sql_str)\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the SQL verification script to confirm that our fix generates the correct SQL.\n\n```bash\npython verify_sql.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nChecking SQL generation for annotate() + alias() + __in:\n============================================================\n\n1. SQL for long_books_qs (the subquery):\nSELECT \"annotations_book\".\"id\", \"annotations_book\".\"isbn\", \"annotations_book\".\"name\", \"annotations_book\".\"pages\", \"annotations_book\".\"rating\", \"annotations_book\".\"price\", \"annotations_book\".\"contact_id\", \"annotations_book\".\"publisher_id\", \"annotations_book\".\"pubdate\", 1 AS \"book_annotate\" FROM \"annotations_book\" WHERE \"annotations_book\".\"pages\" > 400\n\n2. SQL for publisher_books_qs (the main query with IN clause):\nSELECT \"annotations_publisher\".\"name\" FROM \"annotations_publisher\" INNER JOIN \"annotations_book\" ON (\"annotations_publisher\".\"id\" = \"annotations_book\".\"publisher_id\") WHERE \"annotations_book\".\"id\" IN (SELECT U0.\"id\" FROM \"annotations_book\" U0 WHERE U0.\"pages\" > 400)\n\n3. Verifying the subquery in IN clause only selects the primary key:\n\u2713 SUCCESS: Subquery correctly selects only the primary key!\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix is working correctly. The subquery in the IN clause now only selects `U0.\"id\"` instead of all columns plus annotations. This resolves the \"sub-select returns 10 columns - expected 1\" error.\n\nLet me run the original test case from the PR description one more time to make sure it passes.\n\n```bash\ncat <<'EOF' > final_test.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\nfrom django.db.models import Value\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n        'tests.annotations',\n    ],\n    SECRET_KEY='test-secret-key',\n)\n\n# Setup Django\ndjango.setup()\n\n# Import models after Django is set up\nfrom tests.annotations.models import Book, Publisher, Author\n\n# Create tables\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(Author)\n    schema_editor.create_model(Publisher) \n    schema_editor.create_model(Book)\n\n# Create test data matching the expected results\nauthor = Author.objects.create(name=\"Test Author\", age=30)\n\n# Create publishers\napress = Publisher.objects.create(name=\"Apress\", num_awards=3)\nsams = Publisher.objects.create(name=\"Sams\", num_awards=1)\nprentice = Publisher.objects.create(name=\"Prentice Hall\", num_awards=8)\nmorgan = Publisher.objects.create(name=\"Morgan Kaufmann\", num_awards=9)\nother = Publisher.objects.create(name=\"Other Publisher\", num_awards=0)\n\n# Create books - some with >400 pages, some with <400 pages\nBook.objects.create(isbn=\"1\", name=\"Book1\", pages=500, rating=4.5, price=29.99, \n                   contact=author, publisher=apress, pubdate=\"2023-01-01\")\nBook.objects.create(isbn=\"2\", name=\"Book2\", pages=450, rating=4.0, price=39.99,\n                   contact=author, publisher=sams, pubdate=\"2023-01-01\")\nBook.objects.create(isbn=\"3\", name=\"Book3\", pages=600, rating=5.0, price=49.99,\n                   contact=author, publisher=prentice, pubdate=\"2023-01-01\")\nBook.objects.create(isbn=\"4\", name=\"Book4\", pages=420, rating=3.5, price=19.99,\n                   contact=author, publisher=morgan, pubdate=\"2023-01-01\")\nBook.objects.create(isbn=\"5\", name=\"Book5\", pages=300, rating=3.0, price=15.99,\n                   contact=author, publisher=other, pubdate=\"2023-01-01\")\n\n# Run the exact test case from the PR description\nprint(\"Running the test case from PR description...\")\ntry:\n    long_books_qs = (\n        Book.objects.filter(\n            pages__gt=400,\n        )\n        .annotate(book_annotate=Value(1))\n        .alias(book_alias=Value(1))\n    )\n    \n    publisher_books_qs = (\n        Publisher.objects.filter(\n            book__in=long_books_qs\n        )\n        .values(\"name\")\n    )\n    \n    result = list(publisher_books_qs)\n    expected = [\n        {'name': 'Apress'},\n        {'name': 'Sams'},\n        {'name': 'Prentice Hall'},\n        {'name': 'Morgan Kaufmann'}\n    ]\n    \n    # Sort both lists for comparison\n    result_names = sorted([r['name'] for r in result])\n    expected_names = sorted([e['name'] for e in expected])\n    \n    if result_names == expected_names:\n        print(\"\u2713 TEST PASSED!\")\n        print(f\"  Got expected publishers: {result_names}\")\n    else:\n        print(\"\u2717 TEST FAILED!\")\n        print(f\"  Expected: {expected_names}\")\n        print(f\"  Got: {result_names}\")\n        \nexcept Exception as e:\n    print(f\"\u2717 TEST FAILED with error: {e}\")\n    print(f\"  Error type: {type(e).__name__}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the final test to confirm everything works as expected.\n\n```bash\npython final_test.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nRunning the test case from PR description...\n\u2713 TEST PASSED!\n  Got expected publishers: ['Apress', 'Morgan Kaufmann', 'Prentice Hall', 'Sams']\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix is working perfectly. The test case from the PR description now passes without any errors. \n\nLet me create one more test to ensure we didn't break anything else - specifically testing that regular __in lookups (without annotations) still work correctly.\n\n```bash\ncat <<'EOF' > test_regression.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n        'tests.annotations',\n    ],\n    SECRET_KEY='test-secret-key',\n)\n\n# Setup Django\ndjango.setup()\n\n# Import models after Django is set up\nfrom tests.annotations.models import Book, Publisher, Author\n\n# Create tables\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(Author)\n    schema_editor.create_model(Publisher) \n    schema_editor.create_model(Book)\n\n# Create test data\nauthor = Author.objects.create(name=\"Test Author\", age=30)\npub1 = Publisher.objects.create(name=\"Publisher 1\", num_awards=5)\npub2 = Publisher.objects.create(name=\"Publisher 2\", num_awards=3)\n\nbook1 = Book.objects.create(isbn=\"1\", name=\"Book1\", pages=500, rating=4.5, \n                           price=29.99, contact=author, publisher=pub1, pubdate=\"2023-01-01\")\nbook2 = Book.objects.create(isbn=\"2\", name=\"Book2\", pages=300, rating=3.5,\n                           price=19.99, contact=author, publisher=pub2, pubdate=\"2023-01-01\")\n\nprint(\"Testing regression - regular __in lookups should still work...\")\n\n# Test 1: Basic __in with queryset\nprint(\"\\n1. Basic __in with queryset:\")\ntry:\n    long_books = Book.objects.filter(pages__gt=400)\n    publishers = Publisher.objects.filter(book__in=long_books)\n    result = list(publishers.values_list('name', flat=True))\n    print(f\"   SUCCESS: {result}\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\n# Test 2: __in with values_list\nprint(\"\\n2. __in with values_list:\")\ntry:\n    book_ids = Book.objects.filter(pages__gt=400).values_list('id', flat=True)\n    publishers = Publisher.objects.filter(book__in=book_ids)\n    result = list(publishers.values_list('name', flat=True))\n    print(f\"   SUCCESS: {result}\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\n# Test 3: __in with list\nprint(\"\\n3. __in with list:\")\ntry:\n    publishers = Publisher.objects.filter(num_awards__in=[3, 5])\n    result = list(publishers.values_list('name', flat=True))\n    print(f\"   SUCCESS: {result}\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\n# Test 4: __in with empty queryset\nprint(\"\\n4. __in with empty queryset:\")\ntry:\n    no_books = Book.objects.filter(pages__gt=1000)\n    publishers = Publisher.objects.filter(book__in=no_books)\n    result = list(publishers.values_list('name', flat=True))\n    print(f\"   SUCCESS: {result} (empty as expected)\")\nexcept Exception as e:\n    print(f\"   FAILED: {e}\")\n\nprint(\"\\nAll regression tests completed!\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the regression tests to ensure our fix doesn't break existing functionality.\n\n```bash\npython test_regression.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting regression - regular __in lookups should still work...\n\n1. Basic __in with queryset:\n   SUCCESS: ['Publisher 1']\n\n2. __in with values_list:\n   SUCCESS: ['Publisher 1']\n\n3. __in with list:\n   SUCCESS: ['Publisher 1', 'Publisher 2']\n\n4. __in with empty queryset:\n   SUCCESS: [] (empty as expected)\n\nAll regression tests completed!\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! All regression tests pass, confirming that our fix doesn't break existing functionality. \n\nNow let me submit the final changes. The fix was simple but effective: we removed the conditional check `if not self.rhs.has_select_fields:` in the `In` lookup's `get_prep_lookup` method, ensuring that for all Query objects used in __in lookups, we always clear the select clause and only select the primary key field. This prevents the \"sub-select returns X columns - expected 1\" error when using annotations and aliases.\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/db/models/lookups.py b/django/db/models/lookups.py\nindex 866e38df83..971e03d110 100644\n--- a/django/db/models/lookups.py\n+++ b/django/db/models/lookups.py\n@@ -414,15 +414,15 @@ class IntegerLessThan(IntegerFieldFloatRounding, LessThan):\n @Field.register_lookup\n class In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):\n     lookup_name = \"in\"\n-\n     def get_prep_lookup(self):\n         from django.db.models.sql.query import Query  # avoid circular import\n \n         if isinstance(self.rhs, Query):\n             self.rhs.clear_ordering(clear_default=True)\n-            if not self.rhs.has_select_fields:\n-                self.rhs.clear_select_clause()\n-                self.rhs.add_fields([\"pk\"])\n+            # Always clear select fields for subqueries in IN lookups\n+            # to ensure only the primary key is selected\n+            self.rhs.clear_select_clause()\n+            self.rhs.add_fields([\"pk\"])\n         return super().get_prep_lookup()\n \n     def process_rhs(self, compiler, connection):\ndiff --git a/final_test.py b/final_test.py\nnew file mode 100644\nindex 0000000000..cefea7b695\n--- /dev/null\n+++ b/final_test.py\n@@ -0,0 +1,100 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+from django.db.models import Value\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Create test data matching the expected results\n+author = Author.objects.create(name=\"Test Author\", age=30)\n+\n+# Create publishers\n+apress = Publisher.objects.create(name=\"Apress\", num_awards=3)\n+sams = Publisher.objects.create(name=\"Sams\", num_awards=1)\n+prentice = Publisher.objects.create(name=\"Prentice Hall\", num_awards=8)\n+morgan = Publisher.objects.create(name=\"Morgan Kaufmann\", num_awards=9)\n+other = Publisher.objects.create(name=\"Other Publisher\", num_awards=0)\n+\n+# Create books - some with >400 pages, some with <400 pages\n+Book.objects.create(isbn=\"1\", name=\"Book1\", pages=500, rating=4.5, price=29.99, \n+                   contact=author, publisher=apress, pubdate=\"2023-01-01\")\n+Book.objects.create(isbn=\"2\", name=\"Book2\", pages=450, rating=4.0, price=39.99,\n+                   contact=author, publisher=sams, pubdate=\"2023-01-01\")\n+Book.objects.create(isbn=\"3\", name=\"Book3\", pages=600, rating=5.0, price=49.99,\n+                   contact=author, publisher=prentice, pubdate=\"2023-01-01\")\n+Book.objects.create(isbn=\"4\", name=\"Book4\", pages=420, rating=3.5, price=19.99,\n+                   contact=author, publisher=morgan, pubdate=\"2023-01-01\")\n+Book.objects.create(isbn=\"5\", name=\"Book5\", pages=300, rating=3.0, price=15.99,\n+                   contact=author, publisher=other, pubdate=\"2023-01-01\")\n+\n+# Run the exact test case from the PR description\n+print(\"Running the test case from PR description...\")\n+try:\n+    long_books_qs = (\n+        Book.objects.filter(\n+            pages__gt=400,\n+        )\n+        .annotate(book_annotate=Value(1))\n+        .alias(book_alias=Value(1))\n+    )\n+    \n+    publisher_books_qs = (\n+        Publisher.objects.filter(\n+            book__in=long_books_qs\n+        )\n+        .values(\"name\")\n+    )\n+    \n+    result = list(publisher_books_qs)\n+    expected = [\n+        {'name': 'Apress'},\n+        {'name': 'Sams'},\n+        {'name': 'Prentice Hall'},\n+        {'name': 'Morgan Kaufmann'}\n+    ]\n+    \n+    # Sort both lists for comparison\n+    result_names = sorted([r['name'] for r in result])\n+    expected_names = sorted([e['name'] for e in expected])\n+    \n+    if result_names == expected_names:\n+        print(\"\u2713 TEST PASSED!\")\n+        print(f\"  Got expected publishers: {result_names}\")\n+    else:\n+        print(\"\u2717 TEST FAILED!\")\n+        print(f\"  Expected: {expected_names}\")\n+        print(f\"  Got: {result_names}\")\n+        \n+except Exception as e:\n+    print(f\"\u2717 TEST FAILED with error: {e}\")\n+    print(f\"  Error type: {type(e).__name__}\")\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..2c6c814adc\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,81 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+from django.db.models import Value\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Create some test data\n+author = Author.objects.create(name=\"Test Author\", age=30)\n+publisher = Publisher.objects.create(name=\"Test Publisher\", num_awards=5)\n+Book.objects.create(\n+    isbn=\"123456789\",\n+    name=\"Long Book\",\n+    pages=500,\n+    rating=4.5,\n+    price=29.99,\n+    contact=author,\n+    publisher=publisher,\n+    pubdate=\"2023-01-01\"\n+)\n+\n+# Reproduce the issue\n+try:\n+    long_books_qs = (\n+        Book.objects.filter(\n+            pages__gt=400,\n+        )\n+        .annotate(book_annotate=Value(1))\n+        .alias(book_alias=Value(1))\n+    )\n+    \n+    publisher_books_qs = (\n+        Publisher.objects.filter(\n+            book__in=long_books_qs\n+        )\n+        .values(\"name\")\n+    )\n+    \n+    # This should fail with \"sub-select returns 10 columns - expected 1\"\n+    result = list(publisher_books_qs)\n+    print(\"ERROR: Query executed successfully when it should have failed!\")\n+    print(f\"Result: {result}\")\n+except Exception as e:\n+    print(f\"Got expected error: {e}\")\n+    print(f\"Error type: {type(e).__name__}\")\n+    \n+    # Let's also print the SQL to understand what's happening\n+    print(\"\\nSQL for long_books_qs:\")\n+    print(long_books_qs.query)\n+    print(\"\\nSQL for publisher_books_qs:\")\n+    print(publisher_books_qs.query)\ndiff --git a/test_fix.py b/test_fix.py\nnew file mode 100644\nindex 0000000000..eab81f7a77\n--- /dev/null\n+++ b/test_fix.py\n@@ -0,0 +1,126 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+from django.db.models import Value, Count, F\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Create some test data\n+author1 = Author.objects.create(name=\"Author 1\", age=30)\n+author2 = Author.objects.create(name=\"Author 2\", age=40)\n+\n+publisher1 = Publisher.objects.create(name=\"Publisher 1\", num_awards=5)\n+publisher2 = Publisher.objects.create(name=\"Publisher 2\", num_awards=3)\n+\n+book1 = Book.objects.create(\n+    isbn=\"111111111\", name=\"Short Book\", pages=200, rating=3.5,\n+    price=19.99, contact=author1, publisher=publisher1, pubdate=\"2023-01-01\"\n+)\n+book2 = Book.objects.create(\n+    isbn=\"222222222\", name=\"Long Book 1\", pages=500, rating=4.5,\n+    price=29.99, contact=author1, publisher=publisher1, pubdate=\"2023-01-01\"\n+)\n+book3 = Book.objects.create(\n+    isbn=\"333333333\", name=\"Long Book 2\", pages=600, rating=4.0,\n+    price=39.99, contact=author2, publisher=publisher2, pubdate=\"2023-01-01\"\n+)\n+\n+print(\"Testing various scenarios with __in lookup after annotate() and alias()...\")\n+\n+# Test 1: Original issue - annotate + alias + __in\n+print(\"\\n1. Testing annotate() + alias() + __in:\")\n+try:\n+    long_books_qs = (\n+        Book.objects.filter(pages__gt=400)\n+        .annotate(book_annotate=Value(1))\n+        .alias(book_alias=Value(1))\n+    )\n+    \n+    publisher_books_qs = Publisher.objects.filter(book__in=long_books_qs).values(\"name\")\n+    result = list(publisher_books_qs)\n+    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 2: Only annotate + __in\n+print(\"\\n2. Testing only annotate() + __in:\")\n+try:\n+    annotated_books = Book.objects.filter(pages__gt=400).annotate(extra_field=Value(1))\n+    publishers = Publisher.objects.filter(book__in=annotated_books).values(\"name\")\n+    result = list(publishers)\n+    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 3: Only alias + __in\n+print(\"\\n3. Testing only alias() + __in:\")\n+try:\n+    aliased_books = Book.objects.filter(pages__gt=400).alias(extra_alias=Value(1))\n+    publishers = Publisher.objects.filter(book__in=aliased_books).values(\"name\")\n+    result = list(publishers)\n+    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 4: Multiple annotations and aliases\n+print(\"\\n4. Testing multiple annotations and aliases + __in:\")\n+try:\n+    complex_books = (\n+        Book.objects.filter(pages__gt=400)\n+        .annotate(ann1=Value(1), ann2=F('pages') * 2)\n+        .alias(alias1=Value(2), alias2=F('rating') + 1)\n+    )\n+    publishers = Publisher.objects.filter(book__in=complex_books).values(\"name\")\n+    result = list(publishers)\n+    print(f\"   SUCCESS: Got {len(result)} publishers: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 5: Nested subqueries\n+print(\"\\n5. Testing nested subqueries:\")\n+try:\n+    # First level: books with many pages\n+    long_books = Book.objects.filter(pages__gt=400).annotate(is_long=Value(True))\n+    \n+    # Second level: publishers with long books\n+    publishers_with_long_books = Publisher.objects.filter(book__in=long_books).annotate(has_long_books=Value(True))\n+    \n+    # Third level: books from those publishers\n+    books_from_those_publishers = Book.objects.filter(publisher__in=publishers_with_long_books)\n+    \n+    result = list(books_from_those_publishers.values(\"name\"))\n+    print(f\"   SUCCESS: Got {len(result)} books: {[r['name'] for r in result]}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+print(\"\\nAll tests completed!\")\ndiff --git a/test_regression.py b/test_regression.py\nnew file mode 100644\nindex 0000000000..e567b19626\n--- /dev/null\n+++ b/test_regression.py\n@@ -0,0 +1,88 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Create test data\n+author = Author.objects.create(name=\"Test Author\", age=30)\n+pub1 = Publisher.objects.create(name=\"Publisher 1\", num_awards=5)\n+pub2 = Publisher.objects.create(name=\"Publisher 2\", num_awards=3)\n+\n+book1 = Book.objects.create(isbn=\"1\", name=\"Book1\", pages=500, rating=4.5, \n+                           price=29.99, contact=author, publisher=pub1, pubdate=\"2023-01-01\")\n+book2 = Book.objects.create(isbn=\"2\", name=\"Book2\", pages=300, rating=3.5,\n+                           price=19.99, contact=author, publisher=pub2, pubdate=\"2023-01-01\")\n+\n+print(\"Testing regression - regular __in lookups should still work...\")\n+\n+# Test 1: Basic __in with queryset\n+print(\"\\n1. Basic __in with queryset:\")\n+try:\n+    long_books = Book.objects.filter(pages__gt=400)\n+    publishers = Publisher.objects.filter(book__in=long_books)\n+    result = list(publishers.values_list('name', flat=True))\n+    print(f\"   SUCCESS: {result}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 2: __in with values_list\n+print(\"\\n2. __in with values_list:\")\n+try:\n+    book_ids = Book.objects.filter(pages__gt=400).values_list('id', flat=True)\n+    publishers = Publisher.objects.filter(book__in=book_ids)\n+    result = list(publishers.values_list('name', flat=True))\n+    print(f\"   SUCCESS: {result}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 3: __in with list\n+print(\"\\n3. __in with list:\")\n+try:\n+    publishers = Publisher.objects.filter(num_awards__in=[3, 5])\n+    result = list(publishers.values_list('name', flat=True))\n+    print(f\"   SUCCESS: {result}\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+# Test 4: __in with empty queryset\n+print(\"\\n4. __in with empty queryset:\")\n+try:\n+    no_books = Book.objects.filter(pages__gt=1000)\n+    publishers = Publisher.objects.filter(book__in=no_books)\n+    result = list(publishers.values_list('name', flat=True))\n+    print(f\"   SUCCESS: {result} (empty as expected)\")\n+except Exception as e:\n+    print(f\"   FAILED: {e}\")\n+\n+print(\"\\nAll regression tests completed!\")\ndiff --git a/verify_sql.py b/verify_sql.py\nnew file mode 100644\nindex 0000000000..af8857ae6e\n--- /dev/null\n+++ b/verify_sql.py\n@@ -0,0 +1,62 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+from django.db.models import Value\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+        'tests.annotations',\n+    ],\n+    SECRET_KEY='test-secret-key',\n+)\n+\n+# Setup Django\n+django.setup()\n+\n+# Import models after Django is set up\n+from tests.annotations.models import Book, Publisher, Author\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Author)\n+    schema_editor.create_model(Publisher) \n+    schema_editor.create_model(Book)\n+\n+# Test the SQL generation\n+print(\"Checking SQL generation for annotate() + alias() + __in:\")\n+print(\"=\" * 60)\n+\n+long_books_qs = (\n+    Book.objects.filter(pages__gt=400)\n+    .annotate(book_annotate=Value(1))\n+    .alias(book_alias=Value(1))\n+)\n+\n+publisher_books_qs = Publisher.objects.filter(book__in=long_books_qs).values(\"name\")\n+\n+print(\"\\n1. SQL for long_books_qs (the subquery):\")\n+print(long_books_qs.query)\n+\n+print(\"\\n2. SQL for publisher_books_qs (the main query with IN clause):\")\n+print(publisher_books_qs.query)\n+\n+print(\"\\n3. Verifying the subquery in IN clause only selects the primary key:\")\n+sql_str = str(publisher_books_qs.query)\n+if 'IN (SELECT U0.\"id\" FROM' in sql_str:\n+    print(\"\u2713 SUCCESS: Subquery correctly selects only the primary key!\")\n+else:\n+    print(\"\u2717 FAILED: Subquery is not selecting only the primary key\")\n+    print(\"Full SQL:\", sql_str)"
+    }
+  ],
+  "instance_id": "django__django-16032"
+}

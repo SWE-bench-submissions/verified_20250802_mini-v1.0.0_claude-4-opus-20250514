@@ -1,0 +1,187 @@
+diff --git a/astropy/modeling/separable.py b/astropy/modeling/separable.py
+index a308e27297..45bea36085 100644
+--- a/astropy/modeling/separable.py
++++ b/astropy/modeling/separable.py
+@@ -242,7 +242,7 @@ def _cstack(left, right):
+         cright = _coord_matrix(right, 'right', noutp)
+     else:
+         cright = np.zeros((noutp, right.shape[1]))
+-        cright[-right.shape[0]:, -right.shape[1]:] = 1
++        cright[-right.shape[0]:, -right.shape[1]:] = right
+ 
+     return np.hstack([cleft, cright])
+ 
+diff --git a/pyproject.toml b/pyproject.toml
+index 3364d30740..02dddbe713 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1,5 +1,5 @@
+ [build-system]
+-requires = ["setuptools",
++requires = ["setuptools==68.0.0",
+             "setuptools_scm>=6.2",
+             "wheel",
+             "cython==0.29.22",
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..062be81817
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,40 @@
++from astropy.modeling import models as m
++from astropy.modeling.separable import separability_matrix
++import numpy as np
++
++# Test case 1: Simple compound model
++cm = m.Linear1D(10) & m.Linear1D(5)
++print("Test 1 - Simple compound model (Linear1D & Linear1D):")
++print("cm = m.Linear1D(10) & m.Linear1D(5)")
++result1 = separability_matrix(cm)
++print("separability_matrix(cm):")
++print(result1)
++print()
++
++# Test case 2: More complex model
++model2 = m.Pix2Sky_TAN() & m.Linear1D(10) & m.Linear1D(5)
++print("Test 2 - Complex model (Pix2Sky_TAN & Linear1D & Linear1D):")
++print("model2 = m.Pix2Sky_TAN() & m.Linear1D(10) & m.Linear1D(5)")
++result2 = separability_matrix(model2)
++print("separability_matrix(model2):")
++print(result2)
++print()
++
++# Test case 3: Nested compound model (the problematic case)
++model3 = m.Pix2Sky_TAN() & cm
++print("Test 3 - Nested compound model (Pix2Sky_TAN & cm):")
++print("model3 = m.Pix2Sky_TAN() & cm")
++print("where cm = m.Linear1D(10) & m.Linear1D(5)")
++result3 = separability_matrix(model3)
++print("separability_matrix(model3):")
++print(result3)
++print()
++
++# Compare results 2 and 3 - they should be the same
++print("Are results 2 and 3 equal?", np.array_equal(result2, result3))
++print()
++print("Expected for result3:")
++print("array([[ True,  True, False, False],")
++print("       [ True,  True, False, False],")
++print("       [False, False,  True, False],")
++print("       [False, False, False,  True]])")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..100a363c1d
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,57 @@
++from astropy.modeling import models as m
++from astropy.modeling.separable import separability_matrix
++import numpy as np
++
++print("Testing various edge cases for nested compound models:")
++print("="*60)
++
++# Test 1: Double nesting
++print("\nTest 1: Double nesting")
++cm1 = m.Linear1D(10) & m.Linear1D(5)
++cm2 = m.Shift(1) & cm1
++cm3 = m.Scale(2) & cm2
++print("cm1 = Linear1D(10) & Linear1D(5)")
++print("cm2 = Shift(1) & cm1")
++print("cm3 = Scale(2) & cm2")
++result = separability_matrix(cm3)
++print("separability_matrix(cm3):")
++print(result)
++expected = np.array([[True, False, False, False],
++                     [False, True, False, False],
++                     [False, False, True, False],
++                     [False, False, False, True]])
++print("Is diagonal as expected?", np.array_equal(result, expected))
++
++# Test 2: Nested on left side
++print("\nTest 2: Nested on left side")
++cm = m.Linear1D(10) & m.Linear1D(5)
++model = cm & m.Pix2Sky_TAN()
++print("cm = Linear1D(10) & Linear1D(5)")
++print("model = cm & Pix2Sky_TAN()")
++result = separability_matrix(model)
++print("separability_matrix(model):")
++print(result)
++
++# Test 3: Multiple levels of nesting with different operators
++print("\nTest 3: Nested with pipe operator")
++cm1 = m.Linear1D(10) & m.Linear1D(5)
++cm2 = m.Scale(1) & m.Scale(2)
++model = cm1 | cm2
++print("cm1 = Linear1D(10) & Linear1D(5)")
++print("cm2 = Scale(1) & Scale(2)")
++print("model = cm1 | cm2")
++result = separability_matrix(model)
++print("separability_matrix(model):")
++print(result)
++
++# Test 4: Complex nested structure
++print("\nTest 4: Complex nested structure")
++inner = m.Shift(1) & m.Shift(2)
++middle = inner & m.Scale(3)
++outer = m.Rotation2D(45) & middle
++print("inner = Shift(1) & Shift(2)")
++print("middle = inner & Scale(3)")
++print("outer = Rotation2D(45) & middle")
++result = separability_matrix(outer)
++print("separability_matrix(outer):")
++print(result)
+diff --git a/test_nested_compound_fix.py b/test_nested_compound_fix.py
+new file mode 100644
+index 0000000000..3ceb8fbf60
+--- /dev/null
++++ b/test_nested_compound_fix.py
+@@ -0,0 +1,48 @@
++"""
++Test to verify the fix for nested CompoundModels separability matrix issue.
++This test specifically checks that nested compound models produce the same
++separability matrix as their non-nested equivalents.
++"""
++from astropy.modeling import models as m
++from astropy.modeling.separable import separability_matrix
++import numpy as np
++
++def test_nested_compound_separability():
++    """Test that nested compound models have correct separability matrices."""
++    
++    # Create a simple compound model
++    cm = m.Linear1D(10) & m.Linear1D(5)
++    
++    # Create two equivalent models - one nested, one not
++    # Non-nested version
++    model_flat = m.Pix2Sky_TAN() & m.Linear1D(10) & m.Linear1D(5)
++    
++    # Nested version (should be equivalent)
++    model_nested = m.Pix2Sky_TAN() & cm
++    
++    # Get separability matrices
++    sep_flat = separability_matrix(model_flat)
++    sep_nested = separability_matrix(model_nested)
++    
++    # They should be identical
++    assert np.array_equal(sep_flat, sep_nested), \
++        f"Nested and flat models should have same separability matrix.\n" \
++        f"Flat:\n{sep_flat}\nNested:\n{sep_nested}"
++    
++    # Check the expected pattern
++    expected = np.array([
++        [ True,  True, False, False],
++        [ True,  True, False, False],
++        [False, False,  True, False],
++        [False, False, False,  True]
++    ])
++    
++    assert np.array_equal(sep_nested, expected), \
++        f"Separability matrix doesn't match expected pattern.\n" \
++        f"Expected:\n{expected}\nGot:\n{sep_nested}"
++    
++    print("✓ Nested compound model separability test passed!")
++    return True
++
++if __name__ == "__main__":
++    test_nested_compound_separability()

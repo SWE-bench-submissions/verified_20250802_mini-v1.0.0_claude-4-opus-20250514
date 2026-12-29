@@ -1,0 +1,527 @@
+diff --git a/django/template/library.py b/django/template/library.py
+index 20bc86dac8..2f74556268 100644
+--- a/django/template/library.py
++++ b/django/template/library.py
+@@ -261,7 +261,7 @@ def parse_bits(parser, bits, params, varargs, varkw, defaults,
+         if kwarg:
+             # The kwarg was successfully extracted
+             param, value = kwarg.popitem()
+-            if param not in params and param not in unhandled_kwargs and varkw is None:
++            if param not in params and param not in kwonly and varkw is None:
+                 # An unexpected keyword argument was supplied
+                 raise TemplateSyntaxError(
+                     "'%s' received unexpected keyword argument '%s'" %
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..5030177aa2
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=['django.contrib.contenttypes'],
++    TEMPLATES=[{
++        'BACKEND': 'django.template.backends.django.DjangoTemplates',
++        'OPTIONS': {
++            'libraries': {
++                'test_tags': 'test_tags',
++            }
++        }
++    }]
++)
++django.setup()
++
++# Create test_tags.py module
++with open('test_tags.py', 'w') as f:
++    f.write('''
++from django import template
++
++register = template.Library()
++
++@register.simple_tag
++def hello(*, greeting='hello'):
++    return f'{greeting} world'
++
++@register.simple_tag  
++def hi(*, greeting):
++    return f'{greeting} world'
++''')
++
++# Import after creating the file
++from django.template import Template, Context
++
++# Test 1: keyword-only arg with default
++print("Test 1: keyword-only arg with default value")
++try:
++    t = Template("{% load test_tags %}{% hello greeting='hi' %}")
++    result = t.render(Context())
++    print(f"Success: {result}")
++except Exception as e:
++    print(f"Error: {e}")
++
++# Test 2: duplicate keyword argument  
++print("\nTest 2: duplicate keyword argument")
++try:
++    t = Template("{% load test_tags %}{% hi greeting='hi' greeting='hello' %}")
++    result = t.render(Context())
++    print(f"Result: {result}")
++except Exception as e:
++    print(f"Error: {e}")
++    
++# Clean up
++os.remove('test_tags.py')
+diff --git a/test_backwards_compat.py b/test_backwards_compat.py
+new file mode 100644
+index 0000000000..5923bbcc9b
+--- /dev/null
++++ b/test_backwards_compat.py
+@@ -0,0 +1,101 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=['django.contrib.contenttypes'],
++    TEMPLATES=[{
++        'BACKEND': 'django.template.backends.django.DjangoTemplates',
++        'OPTIONS': {
++            'libraries': {
++                'test_tags': 'test_tags',
++            }
++        }
++    }]
++)
++django.setup()
++
++# Create test_tags.py module
++with open('test_tags.py', 'w') as f:
++    f.write('''
++from django import template
++
++register = template.Library()
++
++# Regular positional args
++@register.simple_tag
++def tag1(arg1, arg2):
++    return f'{arg1} {arg2}'
++
++# Positional with defaults
++@register.simple_tag
++def tag2(arg1, arg2='default'):
++    return f'{arg1} {arg2}'
++
++# Mixed positional and keyword
++@register.simple_tag
++def tag3(arg1, arg2, key1='default1', key2='default2'):
++    return f'{arg1} {arg2} {key1} {key2}'
++
++# With *args
++@register.simple_tag
++def tag4(*args):
++    return ' '.join(str(arg) for arg in args)
++
++# With *args and **kwargs
++@register.simple_tag
++def tag5(*args, **kwargs):
++    return f'args={args} kwargs={kwargs}'
++''')
++
++from django.template import Template, Context
++
++tests = [
++    # Regular positional
++    ("{% load test_tags %}{% tag1 'hello' 'world' %}", "hello world"),
++    ("{% load test_tags %}{% tag1 arg1='hello' arg2='world' %}", "hello world"),
++    
++    # Positional with defaults
++    ("{% load test_tags %}{% tag2 'hello' %}", "hello default"),
++    ("{% load test_tags %}{% tag2 'hello' 'world' %}", "hello world"),
++    ("{% load test_tags %}{% tag2 arg1='hello' %}", "hello default"),
++    ("{% load test_tags %}{% tag2 arg1='hello' arg2='world' %}", "hello world"),
++    
++    # Mixed
++    ("{% load test_tags %}{% tag3 'a' 'b' %}", "a b default1 default2"),
++    ("{% load test_tags %}{% tag3 'a' 'b' key1='c' %}", "a b c default2"),
++    ("{% load test_tags %}{% tag3 'a' 'b' key1='c' key2='d' %}", "a b c d"),
++    
++    # Varargs
++    ("{% load test_tags %}{% tag4 'a' 'b' 'c' %}", "a b c"),
++    ("{% load test_tags %}{% tag5 'a' 'b' key='value' %}", "args=('a', 'b') kwargs={'key': 'value'}"),
++]
++
++print("Testing backwards compatibility...")
++all_passed = True
++for i, (template_str, expected) in enumerate(tests, 1):
++    try:
++        t = Template(template_str)
++        result = t.render(Context())
++        # Handle HTML escaping in the comparison
++        if result.replace('&#x27;', "'") == expected or result == expected:
++            print(f"Test {i}: PASS")
++        else:
++            print(f"Test {i}: FAIL - Expected '{expected}', got '{result}'")
++            all_passed = False
++    except Exception as e:
++        print(f"Test {i}: ERROR - {e}")
++        all_passed = False
++
++if all_passed:
++    print("\nAll backwards compatibility tests passed!")
++else:
++    print("\nSome tests failed!")
++
++# Clean up
++os.remove('test_tags.py')
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..d80338842f
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,116 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=['django.contrib.contenttypes'],
++    TEMPLATES=[{
++        'BACKEND': 'django.template.backends.django.DjangoTemplates',
++        'OPTIONS': {
++            'libraries': {
++                'test_tags': 'test_tags',
++            }
++        }
++    }]
++)
++django.setup()
++
++# Create test_tags.py module
++with open('test_tags.py', 'w') as f:
++    f.write('''
++from django import template
++
++register = template.Library()
++
++# Test 1: keyword-only with default
++@register.simple_tag
++def tag1(*, greeting='hello'):
++    return f'{greeting} world'
++
++# Test 2: keyword-only without default
++@register.simple_tag  
++def tag2(*, greeting):
++    return f'{greeting} world'
++
++# Test 3: mixed positional and keyword-only with defaults
++@register.simple_tag
++def tag3(name, *, greeting='hello', punctuation='!'):
++    return f'{greeting} {name}{punctuation}'
++
++# Test 4: inclusion tag with keyword-only default
++@register.inclusion_tag('dummy.html')
++def tag4(*, title='Default Title'):
++    return {'title': title}
++
++# Test 5: tag that accepts **kwargs
++@register.simple_tag
++def tag5(**kwargs):
++    return str(kwargs)
++''')
++
++# Create dummy template
++with open('dummy.html', 'w') as f:
++    f.write('{{ title }}')
++
++from django.template import Template, Context
++
++tests = [
++    # Test keyword-only with default
++    ("{% load test_tags %}{% tag1 %}", "hello world"),
++    ("{% load test_tags %}{% tag1 greeting='hi' %}", "hi world"),
++    
++    # Test keyword-only without default
++    ("{% load test_tags %}{% tag2 greeting='hello' %}", "hello world"),
++    
++    # Test mixed args
++    ("{% load test_tags %}{% tag3 'Alice' %}", "hello Alice!"),
++    ("{% load test_tags %}{% tag3 'Bob' greeting='hi' %}", "hi Bob!"),
++    ("{% load test_tags %}{% tag3 'Charlie' greeting='hey' punctuation='.' %}", "hey Charlie."),
++    
++    # Test inclusion tag
++    ("{% load test_tags %}{% tag4 %}", "Default Title"),
++    ("{% load test_tags %}{% tag4 title='Custom Title' %}", "Custom Title"),
++    
++    # Test **kwargs tag
++    ("{% load test_tags %}{% tag5 any='value' other='data' %}", "{'any': 'value', 'other': 'data'}"),
++]
++
++print("Running comprehensive tests...")
++for i, (template_str, expected) in enumerate(tests, 1):
++    try:
++        t = Template(template_str)
++        result = t.render(Context())
++        if result == expected:
++            print(f"Test {i}: PASS")
++        else:
++            print(f"Test {i}: FAIL - Expected '{expected}', got '{result}'")
++    except Exception as e:
++        print(f"Test {i}: ERROR - {e}")
++
++# Test error cases
++error_tests = [
++    ("{% load test_tags %}{% tag1 unexpected='value' %}", "unexpected keyword argument"),
++    ("{% load test_tags %}{% tag2 %}", "did not receive value"),
++    ("{% load test_tags %}{% tag2 greeting='hi' greeting='hello' %}", "multiple values"),
++]
++
++print("\nTesting error cases...")
++for i, (template_str, expected_error) in enumerate(error_tests, 1):
++    try:
++        t = Template(template_str)
++        result = t.render(Context())
++        print(f"Error test {i}: FAIL - Expected error but got result: {result}")
++    except Exception as e:
++        if expected_error in str(e):
++            print(f"Error test {i}: PASS - Got expected error")
++        else:
++            print(f"Error test {i}: FAIL - Got '{e}' but expected '{expected_error}'")
++
++# Clean up
++os.remove('test_tags.py')
++os.remove('dummy.html')
+diff --git a/test_inclusion_tag.py b/test_inclusion_tag.py
+new file mode 100644
+index 0000000000..31f50cf583
+--- /dev/null
++++ b/test_inclusion_tag.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    INSTALLED_APPS=['django.contrib.contenttypes'],
++    TEMPLATES=[{
++        'BACKEND': 'django.template.backends.django.DjangoTemplates',
++        'DIRS': ['.'],  # Look for templates in current directory
++        'OPTIONS': {
++            'libraries': {
++                'test_tags': 'test_tags',
++            }
++        }
++    }]
++)
++django.setup()
++
++# Create dummy template
++with open('result.html', 'w') as f:
++    f.write('{{ greeting }} {{ name }}!')
++
++# Create test_tags.py module
++with open('test_tags.py', 'w') as f:
++    f.write('''
++from django import template
++
++register = template.Library()
++
++# Inclusion tag with keyword-only arg with default
++@register.inclusion_tag('result.html')
++def greet(*, greeting='Hello', name='World'):
++    return {'greeting': greeting, 'name': name}
++''')
++
++from django.template import Template, Context
++
++tests = [
++    # Test default values
++    ("{% load test_tags %}{% greet %}", "Hello World!"),
++    
++    # Test passing one keyword arg
++    ("{% load test_tags %}{% greet greeting='Hi' %}", "Hi World!"),
++    ("{% load test_tags %}{% greet name='Django' %}", "Hello Django!"),
++    
++    # Test passing both keyword args
++    ("{% load test_tags %}{% greet greeting='Hey' name='Python' %}", "Hey Python!"),
++]
++
++print("Testing inclusion tags with keyword-only args...")
++for i, (template_str, expected) in enumerate(tests, 1):
++    try:
++        t = Template(template_str)
++        result = t.render(Context())
++        if result == expected:
++            print(f"Test {i}: PASS")
++        else:
++            print(f"Test {i}: FAIL - Expected '{expected}', got '{result}'")
++    except Exception as e:
++        print(f"Test {i}: ERROR - {e}")
++
++# Test error case
++print("\nTesting error case...")
++try:
++    t = Template("{% load test_tags %}{% greet greeting='Hi' greeting='Hello' %}")
++    result = t.render(Context())
++    print(f"Error test: FAIL - Expected error but got: {result}")
++except Exception as e:
++    if "multiple values" in str(e):
++        print(f"Error test: PASS - Got expected error about multiple values")
++    else:
++        print(f"Error test: FAIL - Got unexpected error: {e}")
++
++# Clean up
++os.remove('test_tags.py')
++os.remove('result.html')
+diff --git a/test_parse_bits.py b/test_parse_bits.py
+new file mode 100644
+index 0000000000..4e255f30e4
+--- /dev/null
++++ b/test_parse_bits.py
+@@ -0,0 +1,56 @@
++#!/usr/bin/env python
++import os
++import sys
++
++# Add Django to path
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from django.template.library import parse_bits
++from django.template import Parser, Token
++
++# Mock parser and token
++class MockParser:
++    def compile_filter(self, bit):
++        return bit
++
++# Test case 1: keyword-only argument with default
++print("Test 1: keyword-only argument with default")
++try:
++    parser = MockParser()
++    # Simulate parsing: {% hello greeting='hi' %}
++    bits = ["greeting='hi'"]
++    params = []  # No positional params
++    varargs = None
++    varkw = None
++    defaults = None
++    kwonly = ['greeting']  # keyword-only param
++    kwonly_defaults = {'greeting': 'hello'}  # with default
++    takes_context = False
++    name = 'hello'
++    
++    args, kwargs = parse_bits(parser, bits, params, varargs, varkw, defaults,
++                              kwonly, kwonly_defaults, takes_context, name)
++    print(f"Success! Args: {args}, Kwargs: {kwargs}")
++except Exception as e:
++    print(f"Error: {e}")
++
++# Test case 2: duplicate keyword argument
++print("\nTest 2: duplicate keyword argument")
++try:
++    parser = MockParser()
++    # Simulate parsing: {% hi greeting='hi' greeting='hello' %}
++    bits = ["greeting='hi'", "greeting='hello'"]
++    params = []
++    varargs = None
++    varkw = None
++    defaults = None
++    kwonly = ['greeting']
++    kwonly_defaults = {}  # no default
++    takes_context = False
++    name = 'hi'
++    
++    args, kwargs = parse_bits(parser, bits, params, varargs, varkw, defaults,
++                              kwonly, kwonly_defaults, takes_context, name)
++    print(f"Args: {args}, Kwargs: {kwargs}")
++except Exception as e:
++    print(f"Error (expected): {e}")
+diff --git a/test_template_tag_issue.py b/test_template_tag_issue.py
+new file mode 100644
+index 0000000000..e80d1beb15
+--- /dev/null
++++ b/test_template_tag_issue.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    TEMPLATES=[{
++        'BACKEND': 'django.template.backends.django.DjangoTemplates',
++        'DIRS': [],
++        'APP_DIRS': True,
++        'OPTIONS': {
++            'context_processors': [],
++        },
++    }],
++    SECRET_KEY='test-secret-key',
++)
++
++django.setup()
++
++from django.template import Template, Context
++from django.template.library import Library
++
++# Create a test library
++register = Library()
++
++# Test case 1: simple_tag with keyword-only argument with default
++@register.simple_tag
++def hello(*, greeting='hello'):
++    return f'{greeting} world'
++
++# Test case 2: simple_tag with keyword-only argument without default
++@register.simple_tag
++def hi(*, greeting):
++    return f'{greeting} world'
++
++# Test the tags
++try:
++    # This should work but currently raises an error
++    template1 = Template("{% load test_tags %}{% hello greeting='hi' %}")
++    context = Context()
++    # Add our register to the builtins so the template can find it
++    from django.template import engines
++    engine = engines.all()[0]
++    engine.builtins.append(register)
++    result1 = template1.render(context)
++    print(f"Test 1 passed: {result1}")
++except Exception as e:
++    print(f"Test 1 failed: {e}")
++
++try:
++    # This should raise the correct error about multiple values
++    template2 = Template("{% load test_tags %}{% hi greeting='hi' greeting='hello' %}")
++    result2 = template2.render(context)
++    print(f"Test 2 result: {result2}")
++except Exception as e:
++    print(f"Test 2 error (expected): {e}")

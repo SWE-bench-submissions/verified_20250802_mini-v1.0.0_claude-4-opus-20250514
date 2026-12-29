@@ -1,0 +1,367 @@
+diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py
+index ce18098fd2..18e96c19ff 100644
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -1124,7 +1124,11 @@ class Query(BaseExpression):
+ 
+     def check_filterable(self, expression):
+         """Raise an error if expression cannot be used in a WHERE clause."""
+-        if not getattr(expression, 'filterable', True):
++        # Import here to avoid circular imports
++        from django.db.models.expressions import BaseExpression
++        
++        # Only check filterable attribute for expressions, not model instances
++        if isinstance(expression, BaseExpression) and not getattr(expression, 'filterable', True):
+             raise NotSupportedError(
+                 expression.__class__.__name__ + ' is disallowed in the filter '
+                 'clause.'
+@@ -1132,7 +1136,6 @@ class Query(BaseExpression):
+         if hasattr(expression, 'get_source_expressions'):
+             for expr in expression.get_source_expressions():
+                 self.check_filterable(expr)
+-
+     def build_lookup(self, lookups, lhs, rhs):
+         """
+         Try to extract transforms and lookup from given lhs.
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..44a7c32af0
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,67 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define test models
++class ProductMetaDataType(models.Model):
++    label = models.CharField(max_length=255, unique=True, blank=False, null=False)
++    filterable = models.BooleanField(default=False)
++
++    class Meta:
++        app_label = 'test_app'
++
++class Product(models.Model):
++    name = models.CharField(max_length=255)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class ProductMetaData(models.Model):
++    product = models.ForeignKey(Product, on_delete=models.CASCADE)
++    value = models.TextField()
++    metadata_type = models.ForeignKey(ProductMetaDataType, on_delete=models.CASCADE)
++
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(ProductMetaDataType)
++    schema_editor.create_model(Product) 
++    schema_editor.create_model(ProductMetaData)
++
++# Create test data
++brand_metadata = ProductMetaDataType.objects.create(label="Brand", filterable=False)
++product = Product.objects.create(name="Test Product")
++metadata = ProductMetaData.objects.create(
++    product=product,
++    value="Dark Vador",
++    metadata_type=brand_metadata
++)
++
++# Try to filter - this should raise NotSupportedError
++try:
++    result = ProductMetaData.objects.filter(value="Dark Vador", metadata_type=brand_metadata)
++    print(f"Query succeeded, found {result.count()} results")
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..45a706321c
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,81 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Edge case 1: Model with filterable property (not field)
++class ModelWithFilterableProperty(models.Model):
++    name = models.CharField(max_length=255)
++    
++    @property
++    def filterable(self):
++        return False
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Edge case 2: Model with filterable method
++class ModelWithFilterableMethod(models.Model):
++    name = models.CharField(max_length=255)
++    
++    def filterable(self):
++        return False
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test model that references the above
++class TestModel(models.Model):
++    prop_ref = models.ForeignKey(ModelWithFilterableProperty, on_delete=models.CASCADE)
++    method_ref = models.ForeignKey(ModelWithFilterableMethod, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(ModelWithFilterableProperty)
++    schema_editor.create_model(ModelWithFilterableMethod)
++    schema_editor.create_model(TestModel)
++
++# Create test data
++prop_obj = ModelWithFilterableProperty.objects.create(name="Property Test")
++method_obj = ModelWithFilterableMethod.objects.create(name="Method Test")
++test_obj = TestModel.objects.create(prop_ref=prop_obj, method_ref=method_obj)
++
++print("Testing edge cases...")
++
++# Test with property
++try:
++    result = TestModel.objects.filter(prop_ref=prop_obj)
++    print("PASS: Filter with model having filterable property: {} results".format(result.count()))
++except Exception as e:
++    print("FAIL: Filter with model having filterable property failed: {}".format(e))
++
++# Test with method
++try:
++    result = TestModel.objects.filter(method_ref=method_obj)
++    print("PASS: Filter with model having filterable method: {} results".format(result.count()))
++except Exception as e:
++    print("FAIL: Filter with model having filterable method failed: {}".format(e))
++
++print("\nAll edge case tests completed!")
+diff --git a/test_filterable_fix.py b/test_filterable_fix.py
+new file mode 100644
+index 0000000000..099474d3c5
+--- /dev/null
++++ b/test_filterable_fix.py
+@@ -0,0 +1,120 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import F, Q, Window, Sum
++from django.db.models.expressions import BaseExpression
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Test 1: Model with filterable=False field
++class ModelWithFilterableFalse(models.Model):
++    label = models.CharField(max_length=255)
++    filterable = models.BooleanField(default=False)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test 2: Model with filterable=True field  
++class ModelWithFilterableTrue(models.Model):
++    label = models.CharField(max_length=255)
++    filterable = models.BooleanField(default=True)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test 3: Model without filterable field
++class RegularModel(models.Model):
++    name = models.CharField(max_length=255)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test 4: Related model
++class RelatedModel(models.Model):
++    regular = models.ForeignKey(RegularModel, on_delete=models.CASCADE)
++    with_false = models.ForeignKey(ModelWithFilterableFalse, on_delete=models.CASCADE)
++    with_true = models.ForeignKey(ModelWithFilterableTrue, on_delete=models.CASCADE)
++    value = models.CharField(max_length=255)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(ModelWithFilterableFalse)
++    schema_editor.create_model(ModelWithFilterableTrue)
++    schema_editor.create_model(RegularModel)
++    schema_editor.create_model(RelatedModel)
++
++# Create test data
++obj_false = ModelWithFilterableFalse.objects.create(label="Test False", filterable=False)
++obj_true = ModelWithFilterableTrue.objects.create(label="Test True", filterable=True)
++regular = RegularModel.objects.create(name="Regular")
++
++related = RelatedModel.objects.create(
++    regular=regular,
++    with_false=obj_false,
++    with_true=obj_true,
++    value="test"
++)
++
++print("Testing various filter scenarios...")
++
++# Test filtering with model instance that has filterable=False
++try:
++    result = RelatedModel.objects.filter(with_false=obj_false)
++    print("PASS: Filter with filterable=False model instance: {} results".format(result.count()))
++except Exception as e:
++    print("FAIL: Filter with filterable=False model instance failed: {}".format(e))
++
++# Test filtering with model instance that has filterable=True
++try:
++    result = RelatedModel.objects.filter(with_true=obj_true)
++    print("PASS: Filter with filterable=True model instance: {} results".format(result.count()))
++except Exception as e:
++    print("FAIL: Filter with filterable=True model instance failed: {}".format(e))
++
++# Test filtering with regular model instance
++try:
++    result = RelatedModel.objects.filter(regular=regular)
++    print("PASS: Filter with regular model instance: {} results".format(result.count()))
++except Exception as e:
++    print("FAIL: Filter with regular model instance failed: {}".format(e))
++
++# Test with Q objects
++try:
++    result = RelatedModel.objects.filter(Q(with_false=obj_false) | Q(with_true=obj_true))
++    print("PASS: Filter with Q objects: {} results".format(result.count()))
++except Exception as e:
++    print("FAIL: Filter with Q objects failed: {}".format(e))
++
++# Test that Window expressions still raise error (they have filterable=False)
++try:
++    from django.db.models import Count
++    # This should fail because Window expressions are not filterable
++    result = RelatedModel.objects.filter(
++        value=Window(expression=Count('id'))
++    )
++    print("FAIL: Window expression should have failed but didn't")
++except Exception as e:
++    print("PASS: Window expression correctly raised error: {}".format(type(e).__name__))
++
++print("\nAll tests completed!")
+diff --git a/test_window_filter.py b/test_window_filter.py
+new file mode 100644
+index 0000000000..7395b7cce9
+--- /dev/null
++++ b/test_window_filter.py
+@@ -0,0 +1,50 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import Window, Sum
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Simple model for testing
++class TestModel(models.Model):
++    value = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Create test data
++TestModel.objects.create(value=10)
++TestModel.objects.create(value=20)
++
++print("Testing Window expression in filter...")
++
++# Test that Window expressions still raise NotSupportedError
++try:
++    result = TestModel.objects.annotate(
++        window_sum=Window(expression=Sum('value'))
++    ).filter(window_sum__gt=15)
++    print("FAIL: Window expression should have raised NotSupportedError")
++except Exception as e:
++    print("PASS: Window expression correctly raised {}: {}".format(type(e).__name__, e))

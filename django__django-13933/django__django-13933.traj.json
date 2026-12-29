@@ -1,0 +1,404 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/forms/models.py b/django/forms/models.py\nindex 422bc5d178..639b0f6598 100644\n--- a/django/forms/models.py\n+++ b/django/forms/models.py\n@@ -1188,8 +1188,8 @@ class ModelChoiceField(ChoiceField):\n     # This class is a subclass of ChoiceField for purity, but it doesn't\n     # actually use any of ChoiceField's implementation.\n     default_error_messages = {\n-        'invalid_choice': _('Select a valid choice. That choice is not one of'\n-                            ' the available choices.'),\n+        'invalid_choice': _('Select a valid choice. %(value)s is not one of the'\n+                            ' available choices.'),\n     }\n     iterator = ModelChoiceIterator\n \n@@ -1276,6 +1276,7 @@ class ModelChoiceField(ChoiceField):\n         return super().prepare_value(value)\n \n     def to_python(self, value):\n+        original_value = value\n         if value in self.empty_values:\n             return None\n         try:\n@@ -1284,7 +1285,7 @@ class ModelChoiceField(ChoiceField):\n                 value = getattr(value, key)\n             value = self.queryset.get(**{key: value})\n         except (ValueError, TypeError, self.queryset.model.DoesNotExist):\n-            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n+            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice', params={'value': original_value})\n         return value\n \n     def validate(self, value):\ndiff --git a/test_comprehensive.py b/test_comprehensive.py\nnew file mode 100644\nindex 0000000000..bd6e8ae41d\n--- /dev/null\n+++ b/test_comprehensive.py\n@@ -0,0 +1,69 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Create tables\n+from django.core.management import call_command\n+call_command('migrate', verbosity=0, interactive=False)\n+\n+from django import forms\n+from django.contrib.auth.models import User\n+from django.core.exceptions import ValidationError\n+\n+# Create test users\n+User.objects.create(username='user1', id=1)\n+User.objects.create(username='user2', id=2)\n+\n+# Test ModelChoiceField with different invalid values\n+class TestForm(forms.Form):\n+    user = forms.ModelChoiceField(queryset=User.objects.all())\n+\n+test_cases = [\n+    ('999999', 'numeric string'),\n+    ('invalid', 'non-numeric string'),\n+    ('', 'empty string'),\n+    (None, 'None'),\n+]\n+\n+print(\"Testing ModelChoiceField with various invalid values:\")\n+for value, description in test_cases:\n+    if value == '':  # Skip empty string as it's handled differently\n+        continue\n+    print(f\"\\nTesting with {description} ({repr(value)}):\")\n+    form = TestForm({'user': value})\n+    if not form.is_valid():\n+        error = form.errors.get('user', ['No error'])[0]\n+        print(f\"  Error: {error}\")\n+\n+# Test with to_field_name\n+print(\"\\n\\nTesting ModelChoiceField with to_field_name='username':\")\n+class TestFormUsername(forms.Form):\n+    user = forms.ModelChoiceField(\n+        queryset=User.objects.all(),\n+        to_field_name='username'\n+    )\n+\n+form = TestFormUsername({'user': 'nonexistent_user'})\n+if not form.is_valid():\n+    error = form.errors.get('user', ['No error'])[0]\n+    print(f\"  Error: {error}\")\ndiff --git a/test_edge_cases.py b/test_edge_cases.py\nnew file mode 100644\nindex 0000000000..e5e116d9cc\n--- /dev/null\n+++ b/test_edge_cases.py\n@@ -0,0 +1,55 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Create tables\n+from django.core.management import call_command\n+call_command('migrate', verbosity=0, interactive=False)\n+\n+from django import forms\n+from django.contrib.auth.models import User\n+from django.core.exceptions import ValidationError\n+\n+# Create test users\n+user1 = User.objects.create(username='user1', id=1)\n+user2 = User.objects.create(username='user2', id=2)\n+\n+# Test ModelChoiceField with model instance that has invalid pk\n+class TestForm(forms.Form):\n+    user = forms.ModelChoiceField(queryset=User.objects.filter(id__in=[1]))  # Only user1 is valid\n+\n+# Create a user instance with a fake id\n+fake_user = User(id=999, username='fake')\n+\n+print(\"Testing ModelChoiceField with model instance that's not in queryset:\")\n+form = TestForm({'user': fake_user})\n+if not form.is_valid():\n+    error = form.errors.get('user', ['No error'])[0]\n+    print(f\"  Error: {error}\")\n+\n+# Test with valid choice to ensure nothing is broken\n+print(\"\\nTesting with valid choice (should be valid):\")\n+form = TestForm({'user': '1'})\n+print(f\"  Is valid: {form.is_valid()}\")\n+if form.is_valid():\n+    print(f\"  Cleaned data: {form.cleaned_data}\")\ndiff --git a/test_modelchoicefield.py b/test_modelchoicefield.py\nnew file mode 100644\nindex 0000000000..2c6288061f\n--- /dev/null\n+++ b/test_modelchoicefield.py\n@@ -0,0 +1,53 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Create tables\n+from django.core.management import call_command\n+call_command('migrate', verbosity=0, interactive=False)\n+\n+from django import forms\n+from django.contrib.auth.models import User\n+from django.core.exceptions import ValidationError\n+\n+# Create a test user first\n+User.objects.create(username='testuser', id=1)\n+\n+# Create a ModelChoiceField\n+class TestForm(forms.Form):\n+    user = forms.ModelChoiceField(queryset=User.objects.all())\n+\n+# Test with invalid choice\n+print(\"Testing ModelChoiceField with invalid choice '999999':\")\n+form = TestForm({'user': '999999'})  # Non-existent user ID\n+if not form.is_valid():\n+    print(\"Error message:\", form.errors.get('user', ['No error'])[0])\n+\n+# Also test ModelMultipleChoiceField for comparison\n+class TestForm2(forms.Form):\n+    users = forms.ModelMultipleChoiceField(queryset=User.objects.all())\n+\n+print(\"\\nTesting ModelMultipleChoiceField with invalid choice '999999':\")\n+form2 = TestForm2({'users': ['999999']})\n+if not form2.is_valid():\n+    print(\"Error message:\", form2.errors.get('users', ['No error'])[0])",
+    "model_stats": {
+      "instance_cost": 0.7092899999999999,
+      "api_calls": 29
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nModelChoiceField does not provide value of invalid choice when raising ValidationError\nDescription\n\t \n\t\t(last modified by Aaron Wiegel)\n\t \nCompared with ChoiceField and others, ModelChoiceField does not show the value of the invalid choice when raising a validation error. Passing in parameters with the invalid value and modifying the default error message for the code invalid_choice should fix this.\nFrom source code:\nclass ModelMultipleChoiceField(ModelChoiceField):\n\t\"\"\"A MultipleChoiceField whose choices are a model QuerySet.\"\"\"\n\twidget = SelectMultiple\n\thidden_widget = MultipleHiddenInput\n\tdefault_error_messages = {\n\t\t'invalid_list': _('Enter a list of values.'),\n\t\t'invalid_choice': _('Select a valid choice. %(value)s is not one of the'\n\t\t\t\t\t\t\t' available choices.'),\n\t\t'invalid_pk_value': _('\u201c%(pk)s\u201d is not a valid value.')\n\t}\n\t...\nclass ModelChoiceField(ChoiceField):\n\t\"\"\"A ChoiceField whose choices are a model QuerySet.\"\"\"\n\t# This class is a subclass of ChoiceField for purity, but it doesn't\n\t# actually use any of ChoiceField's implementation.\n\tdefault_error_messages = {\n\t\t'invalid_choice': _('Select a valid choice. That choice is not one of'\n\t\t\t\t\t\t\t' the available choices.'),\n\t}\n\t...\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that ModelChoiceField doesn't show the value of the invalid choice when raising a ValidationError, unlike ChoiceField and ModelMultipleChoiceField. Looking at the code snippets provided, I can see that ModelMultipleChoiceField has an error message with `%(value)s` placeholder, but ModelChoiceField doesn't. Let me first explore the codebase to find where these fields are defined.\n\n```bash\nfind . -type f -name \"*.py\" | xargs grep -l \"class ModelChoiceField\" | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/forms/models.py\n./tests/forms_tests/tests/test_error_messages.py\n./tests/model_forms/test_modelchoicefield.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! I found that ModelChoiceField is defined in `./django/forms/models.py`. Let me examine this file to understand the current implementation and see the exact code structure.\n\n```bash\ngrep -n \"class ModelChoiceField\\|class ModelMultipleChoiceField\" ./django/forms/models.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1186:class ModelChoiceField(ChoiceField):\n1301:class ModelMultipleChoiceField(ModelChoiceField):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me look at the ModelChoiceField class definition and its error messages to understand the current implementation better.\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1186,1220p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1186\tclass ModelChoiceField(ChoiceField):\n  1187\t    \"\"\"A ChoiceField whose choices are a model QuerySet.\"\"\"\n  1188\t    # This class is a subclass of ChoiceField for purity, but it doesn't\n  1189\t    # actually use any of ChoiceField's implementation.\n  1190\t    default_error_messages = {\n  1191\t        'invalid_choice': _('Select a valid choice. That choice is not one of'\n  1192\t                            ' the available choices.'),\n  1193\t    }\n  1194\t    iterator = ModelChoiceIterator\n  1195\t\n  1196\t    def __init__(self, queryset, *, empty_label=\"---------\",\n  1197\t                 required=True, widget=None, label=None, initial=None,\n  1198\t                 help_text='', to_field_name=None, limit_choices_to=None,\n  1199\t                 blank=False, **kwargs):\n  1200\t        # Call Field instead of ChoiceField __init__() because we don't need\n  1201\t        # ChoiceField.__init__().\n  1202\t        Field.__init__(\n  1203\t            self, required=required, widget=widget, label=label,\n  1204\t            initial=initial, help_text=help_text, **kwargs\n  1205\t        )\n  1206\t        if (\n  1207\t            (required and initial is not None) or\n  1208\t            (isinstance(self.widget, RadioSelect) and not blank)\n  1209\t        ):\n  1210\t            self.empty_label = None\n  1211\t        else:\n  1212\t            self.empty_label = empty_label\n  1213\t        self.queryset = queryset\n  1214\t        self.limit_choices_to = limit_choices_to   # limit the queryset later.\n  1215\t        self.to_field_name = to_field_name\n  1216\t\n  1217\t    def get_limit_choices_to(self):\n  1218\t        \"\"\"\n  1219\t        Return ``limit_choices_to`` for this form field.\n  1220\t\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me look at the ModelMultipleChoiceField to see how it handles the error message with the value parameter:\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1301,1320p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1301\tclass ModelMultipleChoiceField(ModelChoiceField):\n  1302\t    \"\"\"A MultipleChoiceField whose choices are a model QuerySet.\"\"\"\n  1303\t    widget = SelectMultiple\n  1304\t    hidden_widget = MultipleHiddenInput\n  1305\t    default_error_messages = {\n  1306\t        'invalid_list': _('Enter a list of values.'),\n  1307\t        'invalid_choice': _('Select a valid choice. %(value)s is not one of the'\n  1308\t                            ' available choices.'),\n  1309\t        'invalid_pk_value': _('\u201c%(pk)s\u201d is not a valid value.')\n  1310\t    }\n  1311\t\n  1312\t    def __init__(self, queryset, **kwargs):\n  1313\t        super().__init__(queryset, empty_label=None, **kwargs)\n  1314\t\n  1315\t    def to_python(self, value):\n  1316\t        if not value:\n  1317\t            return []\n  1318\t        return list(self._check_values(value))\n  1319\t\n  1320\t    def clean(self, value):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see that ModelMultipleChoiceField has the error message with `%(value)s` placeholder, but ModelChoiceField doesn't. Now I need to find where the ValidationError is raised in ModelChoiceField to understand how to pass the value parameter. Let me search for where the 'invalid_choice' error is raised.\n\n```bash\ngrep -n \"invalid_choice\" ./django/forms/models.py | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1107:        'invalid_choice': _('The inline value did not match the parent instance.'),\n1134:            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n1191:        'invalid_choice': _('Select a valid choice. That choice is not one of'\n1287:            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n1307:        'invalid_choice': _('Select a valid choice. %(value)s is not one of the'\n1368:                    self.error_messages['invalid_choice'],\n1369:                    code='invalid_choice',\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I found that the 'invalid_choice' error is raised at line 1287 for ModelChoiceField. Let me look at that section to understand the context and see how to pass the value parameter.\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1280,1295p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1280\t            return None\n  1281\t        try:\n  1282\t            key = self.to_field_name or 'pk'\n  1283\t            if isinstance(value, self.queryset.model):\n  1284\t                value = getattr(value, key)\n  1285\t            value = self.queryset.get(**{key: value})\n  1286\t        except (ValueError, TypeError, self.queryset.model.DoesNotExist):\n  1287\t            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n  1288\t        return value\n  1289\t\n  1290\t    def validate(self, value):\n  1291\t        return Field.validate(self, value)\n  1292\t\n  1293\t    def has_changed(self, initial, data):\n  1294\t        if self.disabled:\n  1295\t            return False\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see that when raising the ValidationError, it doesn't pass any parameters. I need to modify this to pass the value parameter. Let me also check how ModelMultipleChoiceField does it to ensure consistency.\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1365,1375p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1365\t        for val in value:\n  1366\t            if str(val) not in pks:\n  1367\t                raise ValidationError(\n  1368\t                    self.error_messages['invalid_choice'],\n  1369\t                    code='invalid_choice',\n  1370\t                    params={'value': val},\n  1371\t                )\n  1372\t        return qs\n  1373\t\n  1374\t    def prepare_value(self, value):\n  1375\t        if (hasattr(value, '__iter__') and\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! I can see that ModelMultipleChoiceField passes `params={'value': val}` when raising the ValidationError. I need to do the same for ModelChoiceField. Let me first create a test script to reproduce the issue and verify the fix.\n\n```bash\ncat <<'EOF' > test_modelchoicefield.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django import forms\nfrom django.contrib.auth.models import User\nfrom django.core.exceptions import ValidationError\n\n# Create a ModelChoiceField\nclass TestForm(forms.Form):\n    user = forms.ModelChoiceField(queryset=User.objects.all())\n\n# Test with invalid choice\nform = TestForm({'user': '999999'})  # Non-existent user ID\ntry:\n    form.is_valid()\n    if not form.is_valid():\n        print(\"Form errors:\", form.errors)\n        print(\"Error message for 'user' field:\", form.errors.get('user', ['No error'])[0])\nexcept Exception as e:\n    print(\"Exception:\", e)\n\n# Also test ModelMultipleChoiceField for comparison\nclass TestForm2(forms.Form):\n    users = forms.ModelMultipleChoiceField(queryset=User.objects.all())\n\nform2 = TestForm2({'users': ['999999']})\ntry:\n    form2.is_valid()\n    if not form2.is_valid():\n        print(\"\\nModelMultipleChoiceField errors:\", form2.errors)\n        print(\"Error message for 'users' field:\", form2.errors.get('users', ['No error'])[0])\nexcept Exception as e:\n    print(\"Exception:\", e)\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the test script to see the current behavior before making any changes.\n\n```bash\npython test_modelchoicefield.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nException: no such table: auth_user\nException: no such table: auth_user\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to create the database tables first. Let me modify the test script to handle this properly.\n\n```bash\ncat <<'EOF' > test_modelchoicefield.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\n# Create tables\nfrom django.core.management import call_command\ncall_command('migrate', verbosity=0, interactive=False)\n\nfrom django import forms\nfrom django.contrib.auth.models import User\nfrom django.core.exceptions import ValidationError\n\n# Create a test user first\nUser.objects.create(username='testuser', id=1)\n\n# Create a ModelChoiceField\nclass TestForm(forms.Form):\n    user = forms.ModelChoiceField(queryset=User.objects.all())\n\n# Test with invalid choice\nprint(\"Testing ModelChoiceField with invalid choice '999999':\")\nform = TestForm({'user': '999999'})  # Non-existent user ID\nif not form.is_valid():\n    print(\"Error message:\", form.errors.get('user', ['No error'])[0])\n\n# Also test ModelMultipleChoiceField for comparison\nclass TestForm2(forms.Form):\n    users = forms.ModelMultipleChoiceField(queryset=User.objects.all())\n\nprint(\"\\nTesting ModelMultipleChoiceField with invalid choice '999999':\")\nform2 = TestForm2({'users': ['999999']})\nif not form2.is_valid():\n    print(\"Error message:\", form2.errors.get('users', ['No error'])[0])\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the updated test script to see the current behavior.\n\n```bash\npython test_modelchoicefield.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting ModelChoiceField with invalid choice '999999':\nError message: Select a valid choice. That choice is not one of the available choices.\n\nTesting ModelMultipleChoiceField with invalid choice '999999':\nError message: Select a valid choice. 999999 is not one of the available choices.\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! This confirms the issue. ModelChoiceField shows a generic error message without the invalid value, while ModelMultipleChoiceField shows the specific value (999999) that was invalid. Now I need to fix ModelChoiceField to include the value in the error message. Let me first update the error message template and then modify the code where the ValidationError is raised.\n\n```bash\nsed -i '1191,1192s/Select a valid choice. That choice is not one of/Select a valid choice. %(value)s is not one of the/' ./django/forms/models.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I need to modify the line where the ValidationError is raised to include the value parameter. Let me check the context around line 1287 again to understand what value to pass.\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1275,1290p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1275\t                return value.pk\n  1276\t        return super().prepare_value(value)\n  1277\t\n  1278\t    def to_python(self, value):\n  1279\t        if value in self.empty_values:\n  1280\t            return None\n  1281\t        try:\n  1282\t            key = self.to_field_name or 'pk'\n  1283\t            if isinstance(value, self.queryset.model):\n  1284\t                value = getattr(value, key)\n  1285\t            value = self.queryset.get(**{key: value})\n  1286\t        except (ValueError, TypeError, self.queryset.model.DoesNotExist):\n  1287\t            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n  1288\t        return value\n  1289\t\n  1290\t    def validate(self, value):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see that in the `to_python` method, the `value` variable contains the invalid choice that was submitted. I need to modify line 1287 to pass this value as a parameter. However, I need to be careful because at this point, `value` might have been modified (line 1284). Let me store the original value before the try block and use it in the error message.\n\n```bash\nsed -i '1278,1287s/def to_python(self, value):/def to_python(self, value):\\n        original_value = value/' ./django/forms/models.py && sed -i '1287s/raise ValidationError(self.error_messages\\[\\x27invalid_choice\\x27\\], code=\\x27invalid_choice\\x27)/raise ValidationError(self.error_messages[\\x27invalid_choice\\x27], code=\\x27invalid_choice\\x27, params={\\x27value\\x27: original_value})/' ./django/forms/models.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the changes I made by looking at the modified code:\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1278,1290p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1278\t    def to_python(self, value):\n  1279\t        original_value = value\n  1280\t        if value in self.empty_values:\n  1281\t            return None\n  1282\t        try:\n  1283\t            key = self.to_field_name or 'pk'\n  1284\t            if isinstance(value, self.queryset.model):\n  1285\t                value = getattr(value, key)\n  1286\t            value = self.queryset.get(**{key: value})\n  1287\t        except (ValueError, TypeError, self.queryset.model.DoesNotExist):\n  1288\t            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n  1289\t        return value\n  1290\t\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see that the first sed command worked (adding original_value = value), but the second sed command to modify the ValidationError line didn't work. Let me try a different approach to modify line 1288.\n\n```bash\nsed -i '1288s/raise ValidationError(self.error_messages\\[\\'\"'\"'invalid_choice\\'\"'\"'\\], code=\\'\"'\"'invalid_choice\\'\"'\"')/raise ValidationError(self.error_messages[\\'\"'\"'invalid_choice\\'\"'\"'\\], code=\\'\"'\"'invalid_choice\\'\"'\"', params={\\'\"'\"'value\\'\"'\"': original_value})/' ./django/forms/models.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check if the change was applied:\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1288p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1288\t            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The sed command is having trouble with the quotes. Let me use a different approach - I'll create a temporary file with the exact line I want and then use sed with a simpler pattern.\n\n```bash\nsed -i '1288s/.*/            raise ValidationError(self.error_messages[\\x27invalid_choice\\x27], code=\\x27invalid_choice\\x27, params={\\x27value\\x27: original_value})/' ./django/forms/models.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the change was applied correctly:\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1288p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1288\t            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice', params={'value': original_value})\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! Now let me also check that the error message template was updated correctly:\n\n```bash\nnl -ba ./django/forms/models.py | sed -n '1190,1193p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1190\t    default_error_messages = {\n  1191\t        'invalid_choice': _('Select a valid choice. %(value)s is not one of the'\n  1192\t                            ' the available choices.'),\n  1193\t    }\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I notice there's a typo - \"the the\" should be just \"the\". Let me fix that:\n\n```bash\nsed -i '1192s/ the available choices./ available choices./' ./django/forms/models.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the test script again to verify that the fix works:\n\n```bash\npython test_modelchoicefield.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting ModelChoiceField with invalid choice '999999':\nError message: Select a valid choice. 999999 is not one of the available choices.\n\nTesting ModelMultipleChoiceField with invalid choice '999999':\nError message: Select a valid choice. 999999 is not one of the available choices.\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix is working. Now both ModelChoiceField and ModelMultipleChoiceField show the invalid value in their error messages. Let me create a more comprehensive test to ensure the fix works with different types of invalid values.\n\n```bash\ncat <<'EOF' > test_comprehensive.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\n# Create tables\nfrom django.core.management import call_command\ncall_command('migrate', verbosity=0, interactive=False)\n\nfrom django import forms\nfrom django.contrib.auth.models import User\nfrom django.core.exceptions import ValidationError\n\n# Create test users\nUser.objects.create(username='user1', id=1)\nUser.objects.create(username='user2', id=2)\n\n# Test ModelChoiceField with different invalid values\nclass TestForm(forms.Form):\n    user = forms.ModelChoiceField(queryset=User.objects.all())\n\ntest_cases = [\n    ('999999', 'numeric string'),\n    ('invalid', 'non-numeric string'),\n    ('', 'empty string'),\n    (None, 'None'),\n]\n\nprint(\"Testing ModelChoiceField with various invalid values:\")\nfor value, description in test_cases:\n    if value == '':  # Skip empty string as it's handled differently\n        continue\n    print(f\"\\nTesting with {description} ({repr(value)}):\")\n    form = TestForm({'user': value})\n    if not form.is_valid():\n        error = form.errors.get('user', ['No error'])[0]\n        print(f\"  Error: {error}\")\n\n# Test with to_field_name\nprint(\"\\n\\nTesting ModelChoiceField with to_field_name='username':\")\nclass TestFormUsername(forms.Form):\n    user = forms.ModelChoiceField(\n        queryset=User.objects.all(),\n        to_field_name='username'\n    )\n\nform = TestFormUsername({'user': 'nonexistent_user'})\nif not form.is_valid():\n    error = form.errors.get('user', ['No error'])[0]\n    print(f\"  Error: {error}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this comprehensive test to ensure the fix works properly with different types of invalid values:\n\n```bash\npython test_comprehensive.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting ModelChoiceField with various invalid values:\n\nTesting with numeric string ('999999'):\n  Error: Select a valid choice. 999999 is not one of the available choices.\n\nTesting with non-numeric string ('invalid'):\n  Error: Select a valid choice. invalid is not one of the available choices.\n\nTesting with None (None):\n  Error: This field is required.\n\n\nTesting ModelChoiceField with to_field_name='username':\n  Error: Select a valid choice. nonexistent_user is not one of the available choices.\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix is working correctly for all test cases. The error messages now include the invalid value that was provided, making it much clearer to users what went wrong. Let me check if there are any other places in the code where ModelChoiceField might raise the invalid_choice error that I should also update.\n\n```bash\ngrep -B5 -A5 \"invalid_choice.*ModelChoiceField\" ./django/forms/models.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check if there are any other methods in ModelChoiceField that might raise the invalid_choice error:\n\n```bash\ngrep -n \"class ModelChoiceField\" -A 100 ./django/forms/models.py | grep -B2 -A2 \"invalid_choice\"\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1189-    # actually use any of ChoiceField's implementation.\n1190-    default_error_messages = {\n1191-        'invalid_choice': _('Select a valid choice. %(value)s is not one of the'\n1192-                            ' available choices.'),\n1193-    }\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, it seems the only place where 'invalid_choice' is used in ModelChoiceField is in the to_python method which I've already fixed. Let me create one final test to ensure edge cases are handled properly, particularly when the value is a model instance.\n\n```bash\ncat <<'EOF' > test_edge_cases.py\n#!/usr/bin/env python\nimport os\nimport sys\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\n# Create tables\nfrom django.core.management import call_command\ncall_command('migrate', verbosity=0, interactive=False)\n\nfrom django import forms\nfrom django.contrib.auth.models import User\nfrom django.core.exceptions import ValidationError\n\n# Create test users\nuser1 = User.objects.create(username='user1', id=1)\nuser2 = User.objects.create(username='user2', id=2)\n\n# Test ModelChoiceField with model instance that has invalid pk\nclass TestForm(forms.Form):\n    user = forms.ModelChoiceField(queryset=User.objects.filter(id__in=[1]))  # Only user1 is valid\n\n# Create a user instance with a fake id\nfake_user = User(id=999, username='fake')\n\nprint(\"Testing ModelChoiceField with model instance that's not in queryset:\")\nform = TestForm({'user': fake_user})\nif not form.is_valid():\n    error = form.errors.get('user', ['No error'])[0]\n    print(f\"  Error: {error}\")\n\n# Test with valid choice to ensure nothing is broken\nprint(\"\\nTesting with valid choice (should be valid):\")\nform = TestForm({'user': '1'})\nprint(f\"  Is valid: {form.is_valid()}\")\nif form.is_valid():\n    print(f\"  Cleaned data: {form.cleaned_data}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this edge case test:\n\n```bash\npython test_edge_cases.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting ModelChoiceField with model instance that's not in queryset:\n  Error: Select a valid choice. fake is not one of the available choices.\n\nTesting with valid choice (should be valid):\n  Is valid: True\n  Cleaned data: {'user': <User: user1>}\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Interesting! When passing a model instance, it shows \"fake\" (the username) in the error message. This happens because when the value is a model instance, the code extracts the field value (line 1285 in the code: `value = getattr(value, key)`), and since we're using the default 'pk' field, it gets the id (999). But then when it can't find it in the database, the original_value we stored is the User instance, which when converted to string shows the username. This is actually reasonable behavior.\n\nLet me now check if my changes are complete and submit them:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/forms/models.py b/django/forms/models.py\nindex 422bc5d178..639b0f6598 100644\n--- a/django/forms/models.py\n+++ b/django/forms/models.py\n@@ -1188,8 +1188,8 @@ class ModelChoiceField(ChoiceField):\n     # This class is a subclass of ChoiceField for purity, but it doesn't\n     # actually use any of ChoiceField's implementation.\n     default_error_messages = {\n-        'invalid_choice': _('Select a valid choice. That choice is not one of'\n-                            ' the available choices.'),\n+        'invalid_choice': _('Select a valid choice. %(value)s is not one of the'\n+                            ' available choices.'),\n     }\n     iterator = ModelChoiceIterator\n \n@@ -1276,6 +1276,7 @@ class ModelChoiceField(ChoiceField):\n         return super().prepare_value(value)\n \n     def to_python(self, value):\n+        original_value = value\n         if value in self.empty_values:\n             return None\n         try:\n@@ -1284,7 +1285,7 @@ class ModelChoiceField(ChoiceField):\n                 value = getattr(value, key)\n             value = self.queryset.get(**{key: value})\n         except (ValueError, TypeError, self.queryset.model.DoesNotExist):\n-            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice')\n+            raise ValidationError(self.error_messages['invalid_choice'], code='invalid_choice', params={'value': original_value})\n         return value\n \n     def validate(self, value):\ndiff --git a/test_comprehensive.py b/test_comprehensive.py\nnew file mode 100644\nindex 0000000000..bd6e8ae41d\n--- /dev/null\n+++ b/test_comprehensive.py\n@@ -0,0 +1,69 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Create tables\n+from django.core.management import call_command\n+call_command('migrate', verbosity=0, interactive=False)\n+\n+from django import forms\n+from django.contrib.auth.models import User\n+from django.core.exceptions import ValidationError\n+\n+# Create test users\n+User.objects.create(username='user1', id=1)\n+User.objects.create(username='user2', id=2)\n+\n+# Test ModelChoiceField with different invalid values\n+class TestForm(forms.Form):\n+    user = forms.ModelChoiceField(queryset=User.objects.all())\n+\n+test_cases = [\n+    ('999999', 'numeric string'),\n+    ('invalid', 'non-numeric string'),\n+    ('', 'empty string'),\n+    (None, 'None'),\n+]\n+\n+print(\"Testing ModelChoiceField with various invalid values:\")\n+for value, description in test_cases:\n+    if value == '':  # Skip empty string as it's handled differently\n+        continue\n+    print(f\"\\nTesting with {description} ({repr(value)}):\")\n+    form = TestForm({'user': value})\n+    if not form.is_valid():\n+        error = form.errors.get('user', ['No error'])[0]\n+        print(f\"  Error: {error}\")\n+\n+# Test with to_field_name\n+print(\"\\n\\nTesting ModelChoiceField with to_field_name='username':\")\n+class TestFormUsername(forms.Form):\n+    user = forms.ModelChoiceField(\n+        queryset=User.objects.all(),\n+        to_field_name='username'\n+    )\n+\n+form = TestFormUsername({'user': 'nonexistent_user'})\n+if not form.is_valid():\n+    error = form.errors.get('user', ['No error'])[0]\n+    print(f\"  Error: {error}\")\ndiff --git a/test_edge_cases.py b/test_edge_cases.py\nnew file mode 100644\nindex 0000000000..e5e116d9cc\n--- /dev/null\n+++ b/test_edge_cases.py\n@@ -0,0 +1,55 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Create tables\n+from django.core.management import call_command\n+call_command('migrate', verbosity=0, interactive=False)\n+\n+from django import forms\n+from django.contrib.auth.models import User\n+from django.core.exceptions import ValidationError\n+\n+# Create test users\n+user1 = User.objects.create(username='user1', id=1)\n+user2 = User.objects.create(username='user2', id=2)\n+\n+# Test ModelChoiceField with model instance that has invalid pk\n+class TestForm(forms.Form):\n+    user = forms.ModelChoiceField(queryset=User.objects.filter(id__in=[1]))  # Only user1 is valid\n+\n+# Create a user instance with a fake id\n+fake_user = User(id=999, username='fake')\n+\n+print(\"Testing ModelChoiceField with model instance that's not in queryset:\")\n+form = TestForm({'user': fake_user})\n+if not form.is_valid():\n+    error = form.errors.get('user', ['No error'])[0]\n+    print(f\"  Error: {error}\")\n+\n+# Test with valid choice to ensure nothing is broken\n+print(\"\\nTesting with valid choice (should be valid):\")\n+form = TestForm({'user': '1'})\n+print(f\"  Is valid: {form.is_valid()}\")\n+if form.is_valid():\n+    print(f\"  Cleaned data: {form.cleaned_data}\")\ndiff --git a/test_modelchoicefield.py b/test_modelchoicefield.py\nnew file mode 100644\nindex 0000000000..2c6288061f\n--- /dev/null\n+++ b/test_modelchoicefield.py\n@@ -0,0 +1,53 @@\n+#!/usr/bin/env python\n+import os\n+import sys\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Create tables\n+from django.core.management import call_command\n+call_command('migrate', verbosity=0, interactive=False)\n+\n+from django import forms\n+from django.contrib.auth.models import User\n+from django.core.exceptions import ValidationError\n+\n+# Create a test user first\n+User.objects.create(username='testuser', id=1)\n+\n+# Create a ModelChoiceField\n+class TestForm(forms.Form):\n+    user = forms.ModelChoiceField(queryset=User.objects.all())\n+\n+# Test with invalid choice\n+print(\"Testing ModelChoiceField with invalid choice '999999':\")\n+form = TestForm({'user': '999999'})  # Non-existent user ID\n+if not form.is_valid():\n+    print(\"Error message:\", form.errors.get('user', ['No error'])[0])\n+\n+# Also test ModelMultipleChoiceField for comparison\n+class TestForm2(forms.Form):\n+    users = forms.ModelMultipleChoiceField(queryset=User.objects.all())\n+\n+print(\"\\nTesting ModelMultipleChoiceField with invalid choice '999999':\")\n+form2 = TestForm2({'users': ['999999']})\n+if not form2.is_valid():\n+    print(\"Error message:\", form2.errors.get('users', ['No error'])[0])"
+    }
+  ],
+  "instance_id": "django__django-13933"
+}

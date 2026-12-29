@@ -1,0 +1,613 @@
+diff --git a/debug_delete_flow.py b/debug_delete_flow.py
+new file mode 100644
+index 0000000000..8231dc0595
+--- /dev/null
++++ b/debug_delete_flow.py
+@@ -0,0 +1,75 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models
++from django.db.models.sql.subqueries import DeleteQuery
++
++# Create a test model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_model'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Let's trace through the delete process
++qs = TestModel.objects.all()
++print(f"Initial QuerySet query type: {type(qs.query)}")
++print(f"Initial alias_map: {qs.query.alias_map}")
++print(f"Initial alias_refcount: {qs.query.alias_refcount}")
++
++# Now let's see what happens in _raw_delete
++query = qs.query.clone()
++print(f"\nAfter clone:")
++print(f"Cloned query type: {type(query)}")
++print(f"Cloned alias_map: {query.alias_map}")
++print(f"Cloned alias_refcount: {query.alias_refcount}")
++
++# Convert to DeleteQuery
++query.__class__ = DeleteQuery
++print(f"\nAfter converting to DeleteQuery:")
++print(f"Query type: {type(query)}")
++print(f"alias_map: {query.alias_map}")
++print(f"alias_refcount: {query.alias_refcount}")
++
++# Get compiler
++compiler = query.get_compiler('default')
++print(f"\nCompiler info:")
++print(f"Compiler type: {type(compiler)}")
++print(f"Base table: {query.base_table}")
++
++# Check if we have any aliases
++print(f"\nChecking single_alias calculation:")
++print(f"alias_map keys: {list(query.alias_map.keys())}")
++print(f"alias_refcount: {query.alias_refcount}")
++for t in query.alias_map:
++    print(f"  {t}: refcount = {query.alias_refcount.get(t, 0)}")
++
++# Calculate single_alias manually
++single_alias_value = sum(query.alias_refcount.get(t, 0) > 0 for t in query.alias_map)
++print(f"single_alias calculation: {single_alias_value} == 1 ? {single_alias_value == 1}")
+diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py
+index 29e33c075f..d26543fbaa 100644
+--- a/django/db/models/sql/compiler.py
++++ b/django/db/models/sql/compiler.py
+@@ -1417,14 +1417,22 @@ class SQLDeleteCompiler(SQLCompiler):
+         if where:
+             result.append('WHERE %s' % where)
+         return ' '.join(result), tuple(params)
+-
+     def as_sql(self):
+         """
+         Create the SQL for this query. Return the SQL string and list of
+         parameters.
+         """
+-        if self.single_alias:
++        # If we have a single alias or no aliases at all (simple delete),
++        # use the simple DELETE FROM syntax
++        if self.single_alias or not self.query.alias_map:
++            # For simple deletes without any where clause, we need to ensure
++            # the query is properly set up with the base table
++            if not self.query.alias_map and self.query.model:
++                # Set up the base table
++                self.query.get_initial_alias()
+             return self._as_sql(self.query)
++        
++        # Otherwise, use the subquery approach for complex queries
+         innerq = self.query.clone()
+         innerq.__class__ = Query
+         innerq.clear_select_clause()
+diff --git a/fix_delete_issue.py b/fix_delete_issue.py
+new file mode 100644
+index 0000000000..6d9b330072
+--- /dev/null
++++ b/fix_delete_issue.py
+@@ -0,0 +1,58 @@
++# Let's create a patch for the SQLDeleteCompiler
++
++import os
++
++# Read the current compiler.py file
++with open('./django/db/models/sql/compiler.py', 'r') as f:
++    content = f.read()
++
++# Find the as_sql method in SQLDeleteCompiler
++import re
++
++# The issue is in the as_sql method. When single_alias is False because 
++# alias_map is empty, we should check if this is a simple delete query
++# and handle it differently.
++
++# Let's modify the as_sql method to check if we have a simple query
++# (no where clause, no joins) and use the simple DELETE FROM syntax
++
++new_as_sql = '''    def as_sql(self):
++        """
++        Create the SQL for this query. Return the SQL string and list of
++        parameters.
++        """
++        # If we have a single alias or no aliases at all (simple delete),
++        # use the simple DELETE FROM syntax
++        if self.single_alias or not self.query.alias_map:
++            # For simple deletes without any where clause, we need to ensure
++            # the query is properly set up with the base table
++            if not self.query.alias_map and self.query.model:
++                # Set up the base table
++                self.query.get_initial_alias()
++            return self._as_sql(self.query)
++        
++        # Otherwise, use the subquery approach for complex queries
++        innerq = self.query.clone()
++        innerq.__class__ = Query
++        innerq.clear_select_clause()
++        pk = self.query.model._meta.pk
++        innerq.select = [
++            pk.get_col(self.query.get_initial_alias())
++        ]
++        outerq = Query(self.query.model)
++        outerq.where = self.query.where_class()
++        outerq.add_q(Q(pk__in=innerq))
++        return self._as_sql(outerq)'''
++
++# Replace the as_sql method
++pattern = r'(class SQLDeleteCompiler.*?)\n(\s+)def as_sql\(self\):.*?return self\._as_sql\(outerq\)'
++replacement = r'\1\n' + new_as_sql
++
++# Apply the fix
++new_content = re.sub(pattern, replacement, content, flags=re.DOTALL)
++
++# Write the fixed content
++with open('./django/db/models/sql/compiler.py', 'w') as f:
++    f.write(new_content)
++
++print("Applied fix to compiler.py")
+diff --git a/test_delete_comprehensive.py b/test_delete_comprehensive.py
+new file mode 100644
+index 0000000000..c8730e49a5
+--- /dev/null
++++ b/test_delete_comprehensive.py
+@@ -0,0 +1,96 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Q
++
++# Create test models
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'author'
++
++class Book(models.Model):
++    title = models.CharField(max_length=100)
++    author = models.ForeignKey(Author, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'book'
++
++# Create the tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Author)
++    schema_editor.create_model(Book)
++
++# Create some test data
++authors = []
++for i in range(3):
++    author = Author.objects.create(name=f'Author {i}')
++    authors.append(author)
++    for j in range(3):
++        Book.objects.create(title=f'Book {i}-{j}', author=author)
++
++print("Test 1: Simple delete all (should use simple DELETE FROM)")
++connection.queries_log.clear()
++Author.objects.all().delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
++
++# Recreate data
++for i in range(3):
++    Author.objects.create(name=f'Author {i}')
++
++print("\nTest 2: Delete with filter (should use WHERE clause)")
++connection.queries_log.clear()
++Author.objects.filter(name='Author 1').delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
++
++# Recreate data
++authors = []
++for i in range(3):
++    author = Author.objects.create(name=f'Author {i}')
++    authors.append(author)
++    for j in range(3):
++        Book.objects.create(title=f'Book {i}-{j}', author=author)
++
++print("\nTest 3: Delete with complex filter (Q objects)")
++connection.queries_log.clear()
++Author.objects.filter(Q(name='Author 1') | Q(name='Author 2')).delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
++
++# Test with joins
++print("\nTest 4: Delete with join (books by specific author)")
++connection.queries_log.clear()
++Book.objects.filter(author__name='Author 0').delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
+diff --git a/test_delete_comprehensive_fixed.py b/test_delete_comprehensive_fixed.py
+new file mode 100644
+index 0000000000..1bbee6af3a
+--- /dev/null
++++ b/test_delete_comprehensive_fixed.py
+@@ -0,0 +1,90 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Q
++
++# Create test models
++class SimpleModel(models.Model):
++    name = models.CharField(max_length=100)
++    value = models.IntegerField(default=0)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'simple_model'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(SimpleModel)
++
++# Test 1: Simple delete all (should use simple DELETE FROM)
++print("Test 1: Simple delete all (should use simple DELETE FROM)")
++for i in range(5):
++    SimpleModel.objects.create(name=f'Item {i}', value=i)
++
++connection.queries_log.clear()
++SimpleModel.objects.all().delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
++
++# Test 2: Delete with filter (should use WHERE clause)
++print("\nTest 2: Delete with filter (should use WHERE clause)")
++for i in range(5):
++    SimpleModel.objects.create(name=f'Item {i}', value=i)
++
++connection.queries_log.clear()
++SimpleModel.objects.filter(value__gt=2).delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
++
++# Test 3: Delete with complex filter (Q objects)
++print("\nTest 3: Delete with complex filter (Q objects)")
++for i in range(5):
++    SimpleModel.objects.create(name=f'Item {i}', value=i)
++
++connection.queries_log.clear()
++SimpleModel.objects.filter(Q(value=1) | Q(value=3)).delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
++
++# Test 4: Delete with exclude
++print("\nTest 4: Delete with exclude")
++for i in range(5):
++    SimpleModel.objects.create(name=f'Item {i}', value=i)
++
++connection.queries_log.clear()
++SimpleModel.objects.exclude(value=2).delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
++
++# Test 5: Check that empty queryset still works
++print("\nTest 5: Delete empty queryset")
++connection.queries_log.clear()
++SimpleModel.objects.filter(value=999).delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
+diff --git a/test_delete_issue.py b/test_delete_issue.py
+new file mode 100644
+index 0000000000..963cdf5d7b
+--- /dev/null
++++ b/test_delete_issue.py
+@@ -0,0 +1,72 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Q
++
++# Create a test model
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_model'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Create some test data
++for i in range(10):
++    TestModel.objects.create(name=f'Test {i}')
++
++# Enable query logging
++connection.queries_log.clear()
++
++# Test the delete query
++print("Testing Model.objects.all().delete()...")
++deleted_count, _ = TestModel.objects.all().delete()
++print(f"Deleted {deleted_count} objects")
++
++# Print the generated SQL
++for query in connection.queries:
++    print(f"\nSQL: {query['sql']}")
++
++# Let's also test the internals
++from django.db.models.sql.compiler import SQLDeleteCompiler
++from django.db.models.sql.subqueries import DeleteQuery
++
++# Create a delete query manually
++query = TestModel.objects.all().query.clone()
++query.__class__ = DeleteQuery
++compiler = query.get_compiler('default')
++print(f"\nCompiler type: {type(compiler)}")
++print(f"Single alias: {compiler.single_alias}")
++print(f"Alias map: {query.alias_map}")
++print(f"Alias refcount: {query.alias_refcount}")
++
++# Generate SQL
++sql, params = compiler.as_sql()
++print(f"\nGenerated SQL: {sql}")
++print(f"Parameters: {params}")
+diff --git a/test_delete_with_joins.py b/test_delete_with_joins.py
+new file mode 100644
+index 0000000000..10dae3d3ea
+--- /dev/null
++++ b/test_delete_with_joins.py
+@@ -0,0 +1,80 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Q
++
++# Create test models with relationships
++class Category(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'category'
++
++class Product(models.Model):
++    name = models.CharField(max_length=100)
++    category = models.ForeignKey(Category, on_delete=models.CASCADE, related_name='products')
++    price = models.DecimalField(max_digits=10, decimal_places=2)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'product'
++
++# Create the tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Category)
++    schema_editor.create_model(Product)
++
++# Create test data
++electronics = Category.objects.create(name='Electronics')
++books = Category.objects.create(name='Books')
++
++Product.objects.create(name='Laptop', category=electronics, price=999.99)
++Product.objects.create(name='Phone', category=electronics, price=599.99)
++Product.objects.create(name='Novel', category=books, price=19.99)
++Product.objects.create(name='Textbook', category=books, price=89.99)
++
++# Test delete with join - this should use subquery
++print("Test: Delete products in Electronics category (with join)")
++connection.queries_log.clear()
++Product.objects.filter(category__name='Electronics').delete()
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"SQL: {query['sql']}")
++
++# Let's also check the compiler's decision
++from django.db.models.sql.subqueries import DeleteQuery
++
++# Recreate products
++Product.objects.create(name='Laptop', category=electronics, price=999.99)
++Product.objects.create(name='Phone', category=electronics, price=599.99)
++
++# Check what happens internally
++qs = Product.objects.filter(category__name='Electronics')
++query = qs.query.clone()
++query.__class__ = DeleteQuery
++compiler = query.get_compiler('default')
++print(f"\nFor join query:")
++print(f"alias_map keys: {list(query.alias_map.keys())}")
++print(f"single_alias: {compiler.single_alias}")
+diff --git a/verify_fix_final.py b/verify_fix_final.py
+new file mode 100644
+index 0000000000..acbd0911d2
+--- /dev/null
++++ b/verify_fix_final.py
+@@ -0,0 +1,71 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models, connection
++
++# Create a simple model like in the PR description
++class Alphabet(models.Model):
++    letter = models.CharField(max_length=1)
++    
++    class Meta:
++        app_label = 'testapp'
++        db_table = 'testapp_alphabet'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(Alphabet)
++
++# Create test data
++for letter in 'ABCDEFGHIJ':
++    Alphabet.objects.create(letter=letter)
++
++print("Testing Model.objects.all().delete() - should generate simple DELETE")
++connection.queries_log.clear()
++count, _ = Alphabet.objects.all().delete()
++print(f"Deleted {count} objects")
++
++# Find and print the DELETE query
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"Generated SQL: {query['sql']}")
++        
++# Verify it's the simple form
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        if 'WHERE' in query['sql'] and 'IN' in query['sql'] and 'SELECT' in query['sql']:
++            print("ERROR: Still using subquery form!")
++        else:
++            print("SUCCESS: Using simple DELETE FROM form")
++            
++# Also test that filtered deletes still work
++for letter in 'ABCDEFGHIJ':
++    Alphabet.objects.create(letter=letter)
++    
++print("\nTesting filtered delete - should use WHERE clause")
++connection.queries_log.clear()
++count, _ = Alphabet.objects.filter(letter__in=['A', 'B', 'C']).delete()
++print(f"Deleted {count} objects")
++
++for query in connection.queries:
++    if 'DELETE' in query['sql']:
++        print(f"Generated SQL: {query['sql']}")

@@ -1,0 +1,303 @@
+diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py
+index 5e3c7cab82..70bade5ba8 100644
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -517,6 +517,7 @@ _connector_combinations = [
+             # not MySQL/Oracle.
+             Combinable.DIV,
+             Combinable.MOD,
++            Combinable.MOD,
+             Combinable.POW,
+         )
+     },
+@@ -533,6 +534,7 @@ _connector_combinations = [
+             Combinable.SUB,
+             Combinable.MUL,
+             Combinable.DIV,
++            Combinable.MOD,
+         )
+     },
+     # Bitwise operators.
+@@ -560,6 +562,7 @@ _connector_combinations = [
+             Combinable.MUL,
+             Combinable.DIV,
+             Combinable.MOD,
++            Combinable.MOD,
+             Combinable.POW,
+         )
+         for field_type in (fields.IntegerField, fields.DecimalField, fields.FloatField)
+diff --git a/test_mod_comprehensive.py b/test_mod_comprehensive.py
+new file mode 100644
+index 0000000000..f40927ebd6
+--- /dev/null
++++ b/test_mod_comprehensive.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python
++import os
++import django
++from decimal import Decimal
++
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'django.conf.global_settings')
++
++from django.conf import settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Value, DecimalField, IntegerField, FloatField
++
++print("Testing MOD operator with all numeric type combinations:")
++print("-" * 60)
++
++# Test all combinations
++test_cases = [
++    # Same types (should already work)
++    (Value(10), Value(3), "int % int"),
++    (Value(10.5), Value(3.5), "float % float"),
++    (Value(Decimal('10.5')), Value(Decimal('3.5')), "Decimal % Decimal"),
++    
++    # Mixed types (what we fixed)
++    (Value(Decimal('10.5')), Value(3), "Decimal % int"),
++    (Value(3), Value(Decimal('10.5')), "int % Decimal"),
++    (Value(10.5), Value(3), "float % int"),
++    (Value(3), Value(10.5), "int % float"),
++    
++    # Edge cases
++    (Value(Decimal('10.5')), Value(3.5), "Decimal % float"),
++    (Value(3.5), Value(Decimal('10.5')), "float % Decimal"),
++]
++
++for lhs, rhs, description in test_cases:
++    try:
++        expr = lhs % rhs
++        output_field = expr._resolve_output_field()
++        print(f"{description:20} -> {output_field.__class__.__name__}")
++    except Exception as e:
++        print(f"{description:20} -> Error: {e}")
++
++print("\nTesting with explicit field types:")
++print("-" * 60)
++
++# Test with explicit output_field specifications
++test_cases_explicit = [
++    (Value(10, output_field=IntegerField()), Value(3, output_field=IntegerField()), "IntegerField % IntegerField"),
++    (Value(10.5, output_field=FloatField()), Value(3.5, output_field=FloatField()), "FloatField % FloatField"),
++    (Value(Decimal('10.5'), output_field=DecimalField()), Value(Decimal('3.5'), output_field=DecimalField()), "DecimalField % DecimalField"),
++    (Value(Decimal('10.5'), output_field=DecimalField()), Value(3, output_field=IntegerField()), "DecimalField % IntegerField"),
++    (Value(3, output_field=IntegerField()), Value(Decimal('10.5'), output_field=DecimalField()), "IntegerField % DecimalField"),
++    (Value(10.5, output_field=FloatField()), Value(3, output_field=IntegerField()), "FloatField % IntegerField"),
++    (Value(3, output_field=IntegerField()), Value(10.5, output_field=FloatField()), "IntegerField % FloatField"),
++]
++
++for lhs, rhs, description in test_cases_explicit:
++    try:
++        expr = lhs % rhs
++        output_field = expr._resolve_output_field()
++        print(f"{description:30} -> {output_field.__class__.__name__}")
++    except Exception as e:
++        print(f"{description:30} -> Error: {e}")
+diff --git a/test_mod_issue.py b/test_mod_issue.py
+new file mode 100644
+index 0000000000..fc85789429
+--- /dev/null
++++ b/test_mod_issue.py
+@@ -0,0 +1,90 @@
++#!/usr/bin/env python
++import os
++import django
++from decimal import Decimal
++
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'django.conf.global_settings')
++
++from django.conf import settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import F, Value, DecimalField, IntegerField
++
++# Create a test model
++class TestModel(models.Model):
++    decimal_field = models.DecimalField(max_digits=10, decimal_places=2)
++    integer_field = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Test different operators with mixed types
++print("Testing mathematical operators with mixed types (Integer and Decimal):")
++print("-" * 60)
++
++# Test ADD - should work
++try:
++    expr = F('decimal_field') + F('integer_field')
++    output_field = expr._resolve_output_field()
++    print(f"ADD: DecimalField + IntegerField = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"ADD: Error - {e}")
++
++# Test SUB - should work
++try:
++    expr = F('decimal_field') - F('integer_field')
++    output_field = expr._resolve_output_field()
++    print(f"SUB: DecimalField - IntegerField = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"SUB: Error - {e}")
++
++# Test MUL - should work
++try:
++    expr = F('decimal_field') * F('integer_field')
++    output_field = expr._resolve_output_field()
++    print(f"MUL: DecimalField * IntegerField = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"MUL: Error - {e}")
++
++# Test DIV - should work
++try:
++    expr = F('decimal_field') / F('integer_field')
++    output_field = expr._resolve_output_field()
++    print(f"DIV: DecimalField / IntegerField = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"DIV: Error - {e}")
++
++# Test MOD - this should fail with the current code
++try:
++    expr = F('decimal_field') % F('integer_field')
++    output_field = expr._resolve_output_field()
++    print(f"MOD: DecimalField % IntegerField = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"MOD: Error - {e}")
++
++print("\nTesting with Value expressions:")
++print("-" * 60)
++
++# Test MOD with Value expressions
++try:
++    expr = Value(Decimal('10.5')) % Value(3)
++    output_field = expr._resolve_output_field()
++    print(f"MOD: Value(Decimal) % Value(int) = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"MOD: Error - {e}")
+diff --git a/test_mod_issue2.py b/test_mod_issue2.py
+new file mode 100644
+index 0000000000..b2d3d7226b
+--- /dev/null
++++ b/test_mod_issue2.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python
++import os
++import django
++from decimal import Decimal
++
++os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'django.conf.global_settings')
++
++from django.conf import settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Value, DecimalField, IntegerField
++
++print("Testing mathematical operators with mixed types (Value expressions):")
++print("-" * 60)
++
++# Test ADD - should work
++try:
++    expr = Value(Decimal('10.5')) + Value(3)
++    output_field = expr._resolve_output_field()
++    print(f"ADD: Value(Decimal) + Value(int) = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"ADD: Error - {e}")
++
++# Test SUB - should work
++try:
++    expr = Value(Decimal('10.5')) - Value(3)
++    output_field = expr._resolve_output_field()
++    print(f"SUB: Value(Decimal) - Value(int) = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"SUB: Error - {e}")
++
++# Test MUL - should work
++try:
++    expr = Value(Decimal('10.5')) * Value(3)
++    output_field = expr._resolve_output_field()
++    print(f"MUL: Value(Decimal) * Value(int) = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"MUL: Error - {e}")
++
++# Test DIV - should work
++try:
++    expr = Value(Decimal('10.5')) / Value(3)
++    output_field = expr._resolve_output_field()
++    print(f"DIV: Value(Decimal) / Value(int) = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"DIV: Error - {e}")
++
++# Test MOD - this should fail with the current code
++try:
++    expr = Value(Decimal('10.5')) % Value(3)
++    output_field = expr._resolve_output_field()
++    print(f"MOD: Value(Decimal) % Value(int) = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"MOD: Error - {e}")
++
++print("\nTesting reverse operations:")
++print("-" * 60)
++
++# Test reverse MOD - this should also fail
++try:
++    expr = Value(3) % Value(Decimal('10.5'))
++    output_field = expr._resolve_output_field()
++    print(f"MOD: Value(int) % Value(Decimal) = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"MOD: Error - {e}")
++
++# Test reverse ADD - should work
++try:
++    expr = Value(3) + Value(Decimal('10.5'))
++    output_field = expr._resolve_output_field()
++    print(f"ADD: Value(int) + Value(Decimal) = {output_field.__class__.__name__}")
++except Exception as e:
++    print(f"ADD: Error - {e}")

@@ -1,0 +1,180 @@
+diff --git a/add_test.py b/add_test.py
+new file mode 100644
+index 000000000..88930bda0
+--- /dev/null
++++ b/add_test.py
+@@ -0,0 +1,35 @@
++# Script to add a test case for the kmeans unsorted bin edges issue
++
++test_code = '''
++def test_kmeans_unsorted_bin_edges():
++    """Test that kmeans strategy produces sorted bin edges.
++    
++    Non-regression test for:
++    https://github.com/scikit-learn/scikit-learn/issues/13934
++    """
++    X = np.array([0, 0.5, 2, 3, 9, 10]).reshape(-1, 1)
++    
++    # This used to fail with ValueError: bins must be monotonically increasing
++    est = KBinsDiscretizer(n_bins=5, strategy='kmeans', encode='ordinal')
++    Xt = est.fit_transform(X)
++    
++    # Check that bin edges are sorted
++    assert np.all(np.diff(est.bin_edges_[0]) >= 0)
++    
++    # Check that transform works correctly
++    assert Xt.shape == X.shape
++    assert np.all(Xt >= 0)
++    assert np.all(Xt < 5)
++
++
++'''
++
++# Read the test file
++with open('./sklearn/preprocessing/tests/test_discretization.py', 'r') as f:
++    content = f.read()
++
++# Add the test at the end of the file
++with open('./sklearn/preprocessing/tests/test_discretization.py', 'w') as f:
++    f.write(content.rstrip() + '\n\n' + test_code)
++
++print("Test added successfully!")
+diff --git a/final_edge_case_test.py b/final_edge_case_test.py
+new file mode 100644
+index 000000000..ba8efa7c4
+--- /dev/null
++++ b/final_edge_case_test.py
+@@ -0,0 +1,16 @@
++import numpy as np
++from sklearn.preprocessing import KBinsDiscretizer
++
++# Test with n_bins ~ log2(n_unique_values) as mentioned in PR
++n_unique = 100
++X = np.random.choice(n_unique, size=1000).reshape(-1, 1)
++n_bins = int(np.log2(n_unique))  # ~6-7 bins
++
++print(f"Testing with {n_unique} unique values and {n_bins} bins")
++est = KBinsDiscretizer(n_bins=n_bins, strategy='kmeans', encode='ordinal')
++Xt = est.fit_transform(X)
++
++print(f"Transform successful: {Xt.shape == X.shape}")
++print(f"Bin edges are sorted: {np.all(np.diff(est.bin_edges_[0]) >= 0)}")
++print(f"Number of bins used: {len(est.bin_edges_[0]) - 1}")
++print("Test passed!")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..e9afe7a30
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,16 @@
++import numpy as np
++from sklearn.preprocessing import KBinsDiscretizer
++
++X = np.array([0, 0.5, 2, 3, 9, 10]).reshape(-1, 1)
++
++# with 5 bins
++est = KBinsDiscretizer(n_bins=5, strategy='kmeans', encode='ordinal')
++try:
++    Xt = est.fit_transform(X)
++    print("Success! Transformed data:")
++    print(Xt)
++except ValueError as e:
++    print(f"Error occurred: {e}")
++    print("\nLet's check the bin_edges after fitting:")
++    est.fit(X)
++    print(f"bin_edges: {est.bin_edges_}")
+diff --git a/sklearn/preprocessing/_discretization.py b/sklearn/preprocessing/_discretization.py
+index dd969c12b..0b4a8e719 100644
+--- a/sklearn/preprocessing/_discretization.py
++++ b/sklearn/preprocessing/_discretization.py
+@@ -172,6 +172,7 @@ class KBinsDiscretizer(BaseEstimator, TransformerMixin):
+                 # 1D k-means procedure
+                 km = KMeans(n_clusters=n_bins[jj], init=init, n_init=1)
+                 centers = km.fit(column[:, None]).cluster_centers_[:, 0]
++                centers = np.sort(centers)
+                 bin_edges[jj] = (centers[1:] + centers[:-1]) * 0.5
+                 bin_edges[jj] = np.r_[col_min, bin_edges[jj], col_max]
+ 
+diff --git a/sklearn/preprocessing/tests/test_discretization.py b/sklearn/preprocessing/tests/test_discretization.py
+index c2e307e85..6becb6d3f 100644
+--- a/sklearn/preprocessing/tests/test_discretization.py
++++ b/sklearn/preprocessing/tests/test_discretization.py
+@@ -247,3 +247,26 @@ def test_overwrite():
+     Xinv = est.inverse_transform(Xt)
+     assert_array_equal(Xt, Xt_before)
+     assert_array_equal(Xinv, np.array([[0.5], [1.5], [2.5], [2.5]]))
++
++
++def test_kmeans_unsorted_bin_edges():
++    """Test that kmeans strategy produces sorted bin edges.
++    
++    Non-regression test for:
++    https://github.com/scikit-learn/scikit-learn/issues/13934
++    """
++    X = np.array([0, 0.5, 2, 3, 9, 10]).reshape(-1, 1)
++    
++    # This used to fail with ValueError: bins must be monotonically increasing
++    est = KBinsDiscretizer(n_bins=5, strategy='kmeans', encode='ordinal')
++    Xt = est.fit_transform(X)
++    
++    # Check that bin edges are sorted
++    assert np.all(np.diff(est.bin_edges_[0]) >= 0)
++    
++    # Check that transform works correctly
++    assert Xt.shape == X.shape
++    assert np.all(Xt >= 0)
++    assert np.all(Xt < 5)
++
++
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 000000000..e3c4e3f20
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,46 @@
++import numpy as np
++from sklearn.preprocessing import KBinsDiscretizer
++
++# Test 1: Original failing case
++print("Test 1: Original failing case")
++X1 = np.array([0, 0.5, 2, 3, 9, 10]).reshape(-1, 1)
++est1 = KBinsDiscretizer(n_bins=5, strategy='kmeans', encode='ordinal')
++Xt1 = est1.fit_transform(X1)
++print(f"Input: {X1.ravel()}")
++print(f"Bin edges: {est1.bin_edges_[0]}")
++print(f"Transformed: {Xt1.ravel()}")
++print(f"Bin edges are sorted: {np.all(np.diff(est1.bin_edges_[0]) >= 0)}")
++print()
++
++# Test 2: Random data
++print("Test 2: Random data")
++np.random.seed(42)
++X2 = np.random.randn(100, 1) * 10
++est2 = KBinsDiscretizer(n_bins=10, strategy='kmeans', encode='ordinal')
++Xt2 = est2.fit_transform(X2)
++print(f"Bin edges are sorted: {np.all(np.diff(est2.bin_edges_[0]) >= 0)}")
++print(f"Transform successful: {Xt2.shape == X2.shape}")
++print()
++
++# Test 3: Data with duplicates
++print("Test 3: Data with duplicates")
++X3 = np.array([1, 1, 1, 2, 2, 3, 3, 3, 3, 4, 5, 5]).reshape(-1, 1)
++est3 = KBinsDiscretizer(n_bins=4, strategy='kmeans', encode='ordinal')
++Xt3 = est3.fit_transform(X3)
++print(f"Input: {X3.ravel()}")
++print(f"Bin edges: {est3.bin_edges_[0]}")
++print(f"Transformed: {Xt3.ravel()}")
++print(f"Bin edges are sorted: {np.all(np.diff(est3.bin_edges_[0]) >= 0)}")
++print()
++
++# Test 4: Edge case with n_bins close to n_samples
++print("Test 4: Edge case with n_bins close to n_samples")
++X4 = np.array([1, 2, 3, 4, 5]).reshape(-1, 1)
++est4 = KBinsDiscretizer(n_bins=4, strategy='kmeans', encode='ordinal')
++Xt4 = est4.fit_transform(X4)
++print(f"Input: {X4.ravel()}")
++print(f"Bin edges: {est4.bin_edges_[0]}")
++print(f"Transformed: {Xt4.ravel()}")
++print(f"Bin edges are sorted: {np.all(np.diff(est4.bin_edges_[0]) >= 0)}")
++
++print("\nAll tests passed!")

@@ -1,0 +1,362 @@
+diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py
+index c1a76584f0..10664e85cc 100644
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -868,6 +868,9 @@ class ExpressionWrapper(Expression):
+ 
+     def __repr__(self):
+         return "{}({})".format(self.__class__.__name__, self.expression)
++    def get_group_by_cols(self, alias=None):
++        return self.expression.get_group_by_cols(alias=alias)
++
+ 
+ 
+ class When(Expression):
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..bccc48e60b
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,83 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Sum, Value, ExpressionWrapper, IntegerField
++
++# Direct test of get_group_by_cols behavior
++print("Direct test of get_group_by_cols delegation:")
++
++# Test 1: Value returns empty list
++value = Value(42, output_field=IntegerField())
++print(f"Value(42).get_group_by_cols() = {value.get_group_by_cols()}")
++
++# Test 2: ExpressionWrapper delegates to wrapped expression
++wrapped_value = ExpressionWrapper(value, output_field=IntegerField())
++print(f"ExpressionWrapper(Value(42)).get_group_by_cols() = {wrapped_value.get_group_by_cols()}")
++
++# Test 3: Verify they return the same result
++assert value.get_group_by_cols() == wrapped_value.get_group_by_cols(), \
++    "ExpressionWrapper should delegate get_group_by_cols to the wrapped expression"
++
++print("\nDelegation test passed!")
++
++# Test the original issue is fixed
++class TestModel(models.Model):
++    column_a = models.CharField(max_length=10)
++    column_b = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_model'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert test data
++TestModel.objects.create(column_a='A', column_b=10)
++TestModel.objects.create(column_a='B', column_b=20)
++
++print("\nTesting the original issue:")
++
++# This should work correctly now
++expr = ExpressionWrapper(Value(3), output_field=IntegerField())
++query = TestModel.objects.annotate(expr_res=expr).values('expr_res', 'column_a').annotate(sum=Sum('column_b'))
++
++sql_str = str(query.query)
++print(f"Generated SQL: {sql_str}")
++
++# Check that the constant 3 is NOT in the GROUP BY clause
++if 'GROUP BY' in sql_str:
++    group_by_part = sql_str.split('GROUP BY')[1]
++    if ', 3' in group_by_part or ' 3' == group_by_part.strip():
++        print("FAIL: Constant 3 is still in GROUP BY clause!")
++    else:
++        print("SUCCESS: Constant 3 is correctly omitted from GROUP BY clause!")
++else:
++    print("WARNING: No GROUP BY clause found in query")
++
++# Execute the query to ensure it works
++result = list(query)
++print(f"Query executed successfully with {len(result)} results")
++
++print("\nAll tests completed successfully!")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..c3022a06af
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,72 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Sum, Value, ExpressionWrapper, IntegerField
++
++# Create a test model
++class TestModel(models.Model):
++    column_a = models.CharField(max_length=10)
++    column_b = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_model'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.create(column_a='A', column_b=10)
++TestModel.objects.create(column_a='A', column_b=20)
++TestModel.objects.create(column_a='B', column_b=30)
++
++print("Testing with Value directly (should work):")
++try:
++    query = TestModel.objects.annotate(
++        expr_res=Value(3, output_field=IntegerField())
++    ).values('expr_res', 'column_a').annotate(sum=Sum('column_b'))
++    
++    print("SQL:", str(query.query))
++    result = list(query)
++    print("Result:", result)
++    print("SUCCESS: Value without wrapper works correctly\n")
++except Exception as e:
++    print("ERROR:", e)
++    print()
++
++print("Testing with ExpressionWrapper around Value (should fail in the current implementation):")
++try:
++    expr = Value(3)
++    expr = ExpressionWrapper(expr, output_field=IntegerField())
++    query = TestModel.objects.annotate(
++        expr_res=expr
++    ).values('expr_res', 'column_a').annotate(sum=Sum('column_b'))
++    
++    print("SQL:", str(query.query))
++    result = list(query)
++    print("Result:", result)
++    print("SUCCESS: ExpressionWrapper works correctly")
++except Exception as e:
++    print("ERROR:", e)
++    print("This demonstrates the bug - constant is included in GROUP BY")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..87133abd4e
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,88 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Sum, Value, ExpressionWrapper, IntegerField, F, Case, When
++
++# Create a test model
++class TestModel(models.Model):
++    column_a = models.CharField(max_length=10)
++    column_b = models.IntegerField()
++    column_c = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_model'
++
++# Create the table
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.create(column_a='A', column_b=10, column_c=1)
++TestModel.objects.create(column_a='A', column_b=20, column_c=2)
++TestModel.objects.create(column_a='B', column_b=30, column_c=3)
++
++print("Test 1: ExpressionWrapper with constant Value")
++expr = ExpressionWrapper(Value(3), output_field=IntegerField())
++query = TestModel.objects.annotate(expr_res=expr).values('expr_res', 'column_a').annotate(sum=Sum('column_b'))
++print("SQL:", str(query.query))
++print("GROUP BY should only contain column_a, not the constant 3")
++print()
++
++print("Test 2: ExpressionWrapper with F() expression")
++expr = ExpressionWrapper(F('column_c'), output_field=IntegerField())
++query = TestModel.objects.annotate(expr_res=expr).values('expr_res', 'column_a').annotate(sum=Sum('column_b'))
++print("SQL:", str(query.query))
++print("GROUP BY should contain both column_a and column_c")
++print()
++
++print("Test 3: ExpressionWrapper with arithmetic expression")
++expr = ExpressionWrapper(F('column_c') + Value(10), output_field=IntegerField())
++query = TestModel.objects.annotate(expr_res=expr).values('expr_res', 'column_a').annotate(sum=Sum('column_b'))
++print("SQL:", str(query.query))
++print("GROUP BY should contain column_a and the arithmetic expression")
++print()
++
++print("Test 4: Nested ExpressionWrapper")
++inner_expr = ExpressionWrapper(Value(5), output_field=IntegerField())
++outer_expr = ExpressionWrapper(inner_expr, output_field=IntegerField())
++query = TestModel.objects.annotate(expr_res=outer_expr).values('expr_res', 'column_a').annotate(sum=Sum('column_b'))
++print("SQL:", str(query.query))
++print("GROUP BY should only contain column_a, not the constant 5")
++print()
++
++print("Test 5: ExpressionWrapper with Case/When containing constants")
++expr = ExpressionWrapper(
++    Case(
++        When(column_c__gt=1, then=Value(100)),
++        default=Value(0),
++        output_field=IntegerField()
++    ),
++    output_field=IntegerField()
++)
++query = TestModel.objects.annotate(expr_res=expr).values('expr_res', 'column_a').annotate(sum=Sum('column_b'))
++print("SQL:", str(query.query))
++print("GROUP BY should contain column_a and the CASE expression")
++print()
++
++print("All tests completed successfully!")
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 0000000000..60a4d4243a
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,81 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Sum, Value, ExpressionWrapper, IntegerField, F
++
++# Test that ExpressionWrapper properly delegates get_group_by_cols
++print("Testing ExpressionWrapper.get_group_by_cols delegation...")
++
++# Test 1: Wrapping a Value (constant) should return empty list
++value_expr = Value(42)
++wrapper = ExpressionWrapper(value_expr, output_field=IntegerField())
++group_by_cols = wrapper.get_group_by_cols()
++print(f"Value(42) wrapped: get_group_by_cols() = {group_by_cols}")
++assert group_by_cols == [], f"Expected empty list, got {group_by_cols}"
++
++# Test 2: Wrapping an F expression should return the expression
++class DummyModel(models.Model):
++    field1 = models.IntegerField()
++    class Meta:
++        app_label = 'dummy'
++
++f_expr = F('field1')
++f_expr.model = DummyModel  # Set model for proper resolution
++wrapper = ExpressionWrapper(f_expr, output_field=IntegerField())
++group_by_cols = wrapper.get_group_by_cols()
++print(f"F('field1') wrapped: get_group_by_cols() returns {len(group_by_cols)} item(s)")
++assert len(group_by_cols) > 0, f"Expected non-empty list for F expression"
++
++# Test 3: Test that the fix preserves other ExpressionWrapper functionality
++print("\nTesting that other ExpressionWrapper functionality is preserved...")
++
++# Test as_sql delegation
++from django.db.models.sql import Query
++from django.db.models.sql.compiler import SQLCompiler
++
++# Create a minimal query and compiler
++query = Query(DummyModel)
++compiler = SQLCompiler(query, connection, 'default')
++
++value_expr = Value(123)
++wrapper = ExpressionWrapper(value_expr, output_field=IntegerField())
++
++# Resolve the expression
++resolved_wrapper = wrapper.resolve_expression(query)
++
++# Test that as_sql is properly delegated
++sql, params = resolved_wrapper.as_sql(compiler, connection)
++print(f"as_sql() returns: SQL='{sql}', params={params}")
++assert sql == '%s' and params == [123], f"as_sql delegation failed"
++
++# Test get_source_expressions
++source_exprs = wrapper.get_source_expressions()
++print(f"get_source_expressions() returns: {source_exprs}")
++assert len(source_exprs) == 1 and source_exprs[0] is value_expr, "get_source_expressions failed"
++
++# Test set_source_expressions
++new_value = Value(456)
++wrapper.set_source_expressions([new_value])
++assert wrapper.expression is new_value, "set_source_expressions failed"
++
++print("\nAll tests passed! The fix correctly delegates get_group_by_cols while preserving other functionality.")

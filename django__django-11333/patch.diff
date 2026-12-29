@@ -1,0 +1,427 @@
+diff --git a/django/urls/resolvers.py b/django/urls/resolvers.py
+index 247e3680c0..955a862c65 100644
+--- a/django/urls/resolvers.py
++++ b/django/urls/resolvers.py
+@@ -63,12 +63,15 @@ class ResolverMatch:
+         )
+ 
+ 
+-@functools.lru_cache(maxsize=None)
+ def get_resolver(urlconf=None):
+     if urlconf is None:
+         urlconf = settings.ROOT_URLCONF
+-    return URLResolver(RegexPattern(r'^/'), urlconf)
++    return _get_resolver(urlconf)
++
+ 
++@functools.lru_cache(maxsize=None)
++def _get_resolver(urlconf):
++    return URLResolver(RegexPattern(r'^/'), urlconf)
+ 
+ @functools.lru_cache(maxsize=None)
+ def get_ns_resolver(ns_pattern, resolver, converters):
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..3b1e58d95e
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,42 @@
++import django
++from django.conf import settings
++from django.urls import get_resolver
++from django.urls.base import get_urlconf, set_urlconf
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    ROOT_URLCONF='test_urls',
++    SECRET_KEY='test-secret-key',
++)
++
++# Create a simple URL configuration
++with open('test_urls.py', 'w') as f:
++    f.write('''
++from django.urls import path
++
++def dummy_view(request):
++    pass
++
++urlpatterns = [
++    path('test/', dummy_view, name='test'),
++]
++''')
++
++# Test the issue
++print("1. Initial get_urlconf():", get_urlconf())
++resolver1 = get_resolver()
++print("2. First resolver instance:", id(resolver1))
++
++# Simulate what happens when a request is handled
++set_urlconf(settings.ROOT_URLCONF)
++print("3. After set_urlconf, get_urlconf():", get_urlconf())
++resolver2 = get_resolver()
++print("4. Second resolver instance:", id(resolver2))
++
++print("\n5. Are they the same instance?", resolver1 is resolver2)
++print("6. This should be True but is:", resolver1 is resolver2)
++
++# Clean up
++import os
++os.remove('test_urls.py')
+diff --git a/reproduce_issue2.py b/reproduce_issue2.py
+new file mode 100644
+index 0000000000..1b7f91ab1d
+--- /dev/null
++++ b/reproduce_issue2.py
+@@ -0,0 +1,45 @@
++import django
++from django.conf import settings
++from django.urls import resolvers
++from django.urls.base import get_urlconf, set_urlconf
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    ROOT_URLCONF='test_urls',
++    SECRET_KEY='test-secret-key',
++)
++
++# Create a simple URL configuration
++with open('test_urls.py', 'w') as f:
++    f.write('''
++from django.urls import path
++
++def dummy_view(request):
++    pass
++
++urlpatterns = [
++    path('test/', dummy_view, name='test'),
++]
++''')
++
++# Test the issue more explicitly
++print("1. Initial get_urlconf():", get_urlconf())
++
++# Call get_resolver with None explicitly (what happens when get_urlconf() returns None)
++resolver1 = resolvers.get_resolver(None)
++print("2. First resolver instance (called with None):", id(resolver1))
++
++# Call get_resolver with settings.ROOT_URLCONF (what happens after set_urlconf)
++resolver2 = resolvers.get_resolver(settings.ROOT_URLCONF)
++print("3. Second resolver instance (called with ROOT_URLCONF):", id(resolver2))
++
++print("\n4. Are they the same instance?", resolver1 is resolver2)
++print("5. This should be True but is:", resolver1 is resolver2)
++
++# Let's also check the cache
++print("\n6. Cache info:", resolvers.get_resolver.cache_info())
++
++# Clean up
++import os
++os.remove('test_urls.py')
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..e76cac4903
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,72 @@
++import django
++from django.conf import settings
++from django.urls import resolvers
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    ROOT_URLCONF='main_urls',
++    SECRET_KEY='test-secret-key',
++)
++
++# Create URL configurations
++with open('main_urls.py', 'w') as f:
++    f.write('''
++from django.urls import path
++
++def main_view(request):
++    pass
++
++urlpatterns = [
++    path("main/", main_view, name="main"),
++]
++''')
++
++with open('other_urls.py', 'w') as f:
++    f.write('''
++from django.urls import path
++
++def other_view(request):
++    pass
++
++urlpatterns = [
++    path("other/", other_view, name="other"),
++]
++''')
++
++print("Testing edge cases for get_resolver fix")
++print("=" * 50)
++
++# Clear any existing cache
++resolvers._get_resolver.cache_clear()
++
++# Test 1: Multiple calls with None should return same instance
++print("\n1. Multiple calls with None:")
++r1 = resolvers.get_resolver(None)
++r2 = resolvers.get_resolver(None)
++print(f"   Same instance: {r1 is r2}")
++print(f"   Both use ROOT_URLCONF: {r1.urlconf_name == settings.ROOT_URLCONF}")
++
++# Test 2: Explicit ROOT_URLCONF should match None
++print("\n2. None vs explicit ROOT_URLCONF:")
++r3 = resolvers.get_resolver(settings.ROOT_URLCONF)
++print(f"   Same instance as None: {r1 is r3}")
++
++# Test 3: Different urlconf should create different resolver
++print("\n3. Different urlconf:")
++r4 = resolvers.get_resolver('other_urls')
++print(f"   Different from main: {r1 is not r4}")
++print(f"   Has correct urlconf: {r4.urlconf_name == 'other_urls'}")
++
++# Test 4: Cache statistics
++print("\n4. Cache statistics:")
++cache_info = resolvers._get_resolver.cache_info()
++print(f"   Total calls: {cache_info.hits + cache_info.misses}")
++print(f"   Cache hits: {cache_info.hits}")
++print(f"   Cache misses: {cache_info.misses}")
++print(f"   Unique resolvers: {cache_info.currsize}")
++
++# Clean up
++import os
++os.remove('main_urls.py')
++os.remove('other_urls.py')
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..5beaa032ad
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,68 @@
++import django
++from django.conf import settings
++from django.urls import resolvers
++from django.urls.base import get_urlconf, set_urlconf
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    ROOT_URLCONF='test_urls',
++    SECRET_KEY='test-secret-key',
++)
++
++# Create a simple URL configuration with many routes to make _populate expensive
++with open('test_urls.py', 'w') as f:
++    f.write('''
++from django.urls import path
++
++def dummy_view(request):
++    pass
++
++urlpatterns = [
++''')
++    # Add many routes to make _populate more expensive
++    for i in range(100):
++        f.write(f'    path("test{i}/", dummy_view, name="test{i}"),\n')
++    f.write(']\n')
++
++# Test the fix
++print("Testing the fix for multiple URLResolver construction issue")
++print("=" * 60)
++
++print("\n1. Initial state:")
++print("   get_urlconf() returns:", get_urlconf())
++
++# Call get_resolver with None (what happens when get_urlconf() returns None)
++resolver1 = resolvers.get_resolver(None)
++print("\n2. First call to get_resolver(None):")
++print("   Resolver ID:", id(resolver1))
++
++# Simulate what happens after set_urlconf is called
++set_urlconf(settings.ROOT_URLCONF)
++print("\n3. After set_urlconf(settings.ROOT_URLCONF):")
++print("   get_urlconf() returns:", get_urlconf())
++
++# Call get_resolver with the ROOT_URLCONF value
++resolver2 = resolvers.get_resolver(settings.ROOT_URLCONF)
++print("\n4. Second call to get_resolver(ROOT_URLCONF):")
++print("   Resolver ID:", id(resolver2))
++
++# Also test calling with None after set_urlconf
++resolver3 = resolvers.get_resolver(None)
++print("\n5. Third call to get_resolver(None) after set_urlconf:")
++print("   Resolver ID:", id(resolver3))
++
++# Verify they're all the same instance
++print("\n6. Verification:")
++print("   resolver1 is resolver2:", resolver1 is resolver2)
++print("   resolver2 is resolver3:", resolver2 is resolver3)
++print("   All same instance:", resolver1 is resolver2 is resolver3)
++
++# Check the internal cache
++print("\n7. Internal _get_resolver cache info:")
++print("   Cache info:", resolvers._get_resolver.cache_info())
++print("   (Should show hits > 0 and currsize = 1)")
++
++# Clean up
++import os
++os.remove('test_urls.py')
+diff --git a/test_populate_calls.py b/test_populate_calls.py
+new file mode 100644
+index 0000000000..0e8c559485
+--- /dev/null
++++ b/test_populate_calls.py
+@@ -0,0 +1,66 @@
++import django
++from django.conf import settings
++from django.urls import resolvers
++from django.urls.base import set_urlconf, get_urlconf
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    ROOT_URLCONF='test_urls',
++    SECRET_KEY='test-secret-key',
++)
++
++# Create a URL configuration
++with open('test_urls.py', 'w') as f:
++    f.write('''
++from django.urls import path
++
++def dummy_view(request):
++    pass
++
++urlpatterns = [path(f"test{i}/", dummy_view, name=f"test{i}") for i in range(50)]
++''')
++
++# Monkey patch URLResolver._populate to count calls
++original_populate = resolvers.URLResolver._populate
++populate_calls = 0
++
++def counting_populate(self):
++    global populate_calls
++    populate_calls += 1
++    print(f"   _populate called! (call #{populate_calls})")
++    return original_populate(self)
++
++resolvers.URLResolver._populate = counting_populate
++
++print("Testing that _populate is only called once")
++print("=" * 50)
++
++# Clear cache to start fresh
++resolvers._get_resolver.cache_clear()
++
++print("\n1. First get_resolver(None) - should trigger _populate:")
++r1 = resolvers.get_resolver(None)
++# Access an attribute that triggers _populate
++_ = r1.url_patterns
++
++print(f"\n2. Second get_resolver(None) - should NOT trigger _populate:")
++r2 = resolvers.get_resolver(None)
++_ = r2.url_patterns
++
++print(f"\n3. After set_urlconf, get_resolver() - should NOT trigger _populate:")
++set_urlconf(settings.ROOT_URLCONF)
++r3 = resolvers.get_resolver()
++_ = r3.url_patterns
++
++print(f"\n4. get_resolver with explicit ROOT_URLCONF - should NOT trigger _populate:")
++r4 = resolvers.get_resolver(settings.ROOT_URLCONF)
++_ = r4.url_patterns
++
++print(f"\nTotal _populate calls: {populate_calls}")
++print(f"Expected: 1, Actual: {populate_calls}")
++print(f"Fix successful: {populate_calls == 1}")
++
++# Clean up
++import os
++os.remove('test_urls.py')
+diff --git a/test_populate_final.py b/test_populate_final.py
+new file mode 100644
+index 0000000000..07b4962df1
+--- /dev/null
++++ b/test_populate_final.py
+@@ -0,0 +1,76 @@
++import django
++from django.conf import settings
++from django.urls import resolvers, reverse
++from django.urls.base import set_urlconf, get_urlconf
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    ROOT_URLCONF='test_urls',
++    SECRET_KEY='test-secret-key',
++    USE_I18N=False,
++)
++
++# Create a URL configuration
++with open('test_urls.py', 'w') as f:
++    f.write('''
++from django.urls import path
++
++def dummy_view(request):
++    pass
++
++urlpatterns = [path("test/", dummy_view, name="test_view")]
++''')
++
++# Monkey patch URLResolver._populate to count calls
++original_populate = resolvers.URLResolver._populate
++populate_calls = 0
++
++def counting_populate(self):
++    global populate_calls
++    populate_calls += 1
++    print(f"   _populate called! (call #{populate_calls}) for urlconf: {self.urlconf_name}")
++    return original_populate(self)
++
++resolvers.URLResolver._populate = counting_populate
++
++print("Testing that _populate is only called once with our fix")
++print("=" * 60)
++
++# Clear cache to start fresh
++resolvers._get_resolver.cache_clear()
++
++print("\n1. Before set_urlconf - reverse() with get_urlconf() returning None:")
++print(f"   get_urlconf() = {get_urlconf()}")
++try:
++    url1 = reverse('test_view')
++    print(f"   Reversed URL: {url1}")
++except Exception as e:
++    print(f"   Error: {e}")
++
++print(f"\n2. After set_urlconf - reverse() with get_urlconf() returning ROOT_URLCONF:")
++set_urlconf(settings.ROOT_URLCONF)
++print(f"   get_urlconf() = {get_urlconf()}")
++try:
++    url2 = reverse('test_view')
++    print(f"   Reversed URL: {url2}")
++except Exception as e:
++    print(f"   Error: {e}")
++
++print(f"\n3. Direct call with None after set_urlconf:")
++r3 = resolvers.get_resolver(None)
++try:
++    # This should use the cached resolver
++    url3 = r3.reverse('test_view')
++    print(f"   Reversed URL: {url3}")
++except Exception as e:
++    print(f"   Error: {e}")
++
++print(f"\nSummary:")
++print(f"Total _populate calls: {populate_calls}")
++print(f"Expected: 1 (only one URLResolver instance should be created)")
++print(f"Fix successful: {populate_calls == 1}")
++
++# Clean up
++import os
++os.remove('test_urls.py')

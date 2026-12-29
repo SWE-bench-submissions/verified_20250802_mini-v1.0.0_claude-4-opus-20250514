@@ -1,0 +1,130 @@
+diff --git a/django/utils/autoreload.py b/django/utils/autoreload.py
+index b8efb9f881..0933552c1a 100644
+--- a/django/utils/autoreload.py
++++ b/django/utils/autoreload.py
+@@ -221,8 +221,19 @@ def get_child_arguments():
+     py_script = Path(sys.argv[0])
+ 
+     args = [sys.executable] + ['-W%s' % o for o in sys.warnoptions]
+-    if py_script == django_main_path:
+-        # The server was started with `python -m django runserver`.
++    # Check if Python was started with -m
++    import __main__
++    if hasattr(__main__, '__spec__') and __main__.__spec__ is not None:
++        # Python was started with -m or as a directory/zipfile
++        if hasattr(__main__.__spec__, 'parent') and __main__.__spec__.parent:
++            # Started with -m <module>
++            args += ['-m', __main__.__spec__.parent]
++            args += sys.argv[1:]
++        else:
++            # Started as a directory or zipfile
++            args += sys.argv
++    elif py_script == django_main_path:
++        # Fallback to old behavior for compatibility
+         args += ['-m', 'django']
+         args += sys.argv[1:]
+     elif not py_script.exists():
+diff --git a/fix_autoreload.py b/fix_autoreload.py
+new file mode 100644
+index 0000000000..c6cb9a2c80
+--- /dev/null
++++ b/fix_autoreload.py
+@@ -0,0 +1,34 @@
++import re
++
++# Read the file
++with open('./django/utils/autoreload.py', 'r') as f:
++    content = f.read()
++
++# Find the get_child_arguments function
++pattern = r'(def get_child_arguments\(\):.*?)(import django\.__main__.*?)(args = \[sys\.executable\].*?)(if py_script == django_main_path:.*?args \+= sys\.argv\[1:\])(.*?else:.*?return args)'
++
++# Replace with new implementation
++new_implementation = r'''\1\2\3# Check if Python was started with -m
++    import __main__
++    if hasattr(__main__, '__spec__') and __main__.__spec__ is not None:
++        # Python was started with -m or as a directory/zipfile
++        if hasattr(__main__.__spec__, 'parent') and __main__.__spec__.parent:
++            # Started with -m <module>
++            args += ['-m', __main__.__spec__.parent]
++            args += sys.argv[1:]
++        else:
++            # Started as a directory or zipfile
++            args += sys.argv
++    elif py_script == django_main_path:
++        # Fallback to old behavior for compatibility
++        args += ['-m', 'django']
++        args += sys.argv[1:]\5'''
++
++# Apply the replacement
++content = re.sub(pattern, new_implementation, content, flags=re.DOTALL)
++
++# Write back
++with open('./django/utils/autoreload.py', 'w') as f:
++    f.write(content)
++
++print("File updated successfully")
+diff --git a/test_new_autoreload.py b/test_new_autoreload.py
+new file mode 100644
+index 0000000000..b51b203e0f
+--- /dev/null
++++ b/test_new_autoreload.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python
++import sys
++import os
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++# Mock the necessary Django components for testing
++class MockSignal:
++    def connect(self, *args, **kwargs):
++        pass
++
++# Create minimal django module structure
++import types
++django = types.ModuleType('django')
++django.utils = types.ModuleType('django.utils')
++django.utils.autoreload = types.ModuleType('django.utils.autoreload')
++sys.modules['django'] = django
++sys.modules['django.utils'] = django.utils
++sys.modules['django.utils.autoreload'] = django.utils.autoreload
++
++# Import the actual autoreload module content
++with open('./django/utils/autoreload.py', 'r') as f:
++    exec(f.read(), django.utils.autoreload.__dict__)
++
++# Test the get_child_arguments function
++get_child_arguments = django.utils.autoreload.get_child_arguments
++
++# Test 1: Direct script execution
++print("Test 1: Direct script execution")
++sys.argv = ['test_script.py', 'arg1', 'arg2']
++import __main__
++__main__.__spec__ = None
++result = get_child_arguments()
++print(f"Result: {result}")
++print(f"Expected: [sys.executable, ...warnoptions, 'test_script.py', 'arg1', 'arg2']")
++print()
++
++# Test 2: -m package execution
++print("Test 2: -m package execution")
++sys.argv = ['/path/to/package/__main__.py', 'runserver']
++# Create a mock spec
++class MockSpec:
++    def __init__(self, parent, name):
++        self.parent = parent
++        self.name = name
++
++__main__.__spec__ = MockSpec('mypackage', 'mypackage.__main__')
++result = get_child_arguments()
++print(f"Result: {result}")
++print(f"Expected: [sys.executable, ...warnoptions, '-m', 'mypackage', 'runserver']")
++print()
++
++# Test 3: Directory execution (no parent)
++print("Test 3: Directory execution")
++sys.argv = ['/path/to/dir/__main__.py', 'arg1']
++__main__.__spec__ = MockSpec('', '__main__')
++result = get_child_arguments()
++print(f"Result: {result}")
++print(f"Expected: [sys.executable, ...warnoptions, '/path/to/dir/__main__.py', 'arg1']")

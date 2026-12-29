@@ -1,0 +1,449 @@
+diff --git a/django/db/migrations/executor.py b/django/db/migrations/executor.py
+index 57042a8690..70c20a43c3 100644
+--- a/django/db/migrations/executor.py
++++ b/django/db/migrations/executor.py
+@@ -252,6 +252,8 @@ class MigrationExecutor:
+                 state = migration.unapply(state, schema_editor)
+         # For replacement migrations, record individual statuses
+         if migration.replaces:
++            # Also record the squashed migration itself as unapplied
++            self.recorder.record_unapplied(migration.app_label, migration.name)
+             for app_label, name in migration.replaces:
+                 self.recorder.record_unapplied(app_label, name)
+         else:
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..e370cbaad5
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,80 @@
++#!/usr/bin/env python
++"""
++Script to reproduce the squashed migration unapply issue.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import connection
++from django.db.migrations.executor import MigrationExecutor
++from django.db.migrations.migration import Migration
++from django.db.migrations.recorder import MigrationRecorder
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++# Create a mock migration structure
++class MockMigration(Migration):
++    def __init__(self, app_label, name, replaces=None):
++        super().__init__(name, app_label)
++        self.replaces = replaces or []
++        self.dependencies = []
++        self.operations = []
++
++# Test the issue
++def test_squashed_migration_unapply():
++    recorder = MigrationRecorder(connection)
++    recorder.ensure_schema()
++    
++    # Record some migrations as applied
++    recorder.record_applied('myapp', '0001_initial')
++    recorder.record_applied('myapp', '0002_second')
++    recorder.record_applied('myapp', '0001_squashed_0002')
++    
++    print("Initial applied migrations:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Create a mock executor
++    executor = MigrationExecutor(connection)
++    
++    # Create a squashed migration
++    squashed_migration = MockMigration('myapp', '0001_squashed_0002')
++    squashed_migration.replaces = [('myapp', '0001_initial'), ('myapp', '0002_second')]
++    
++    # Unapply the squashed migration
++    print("\nUnapplying squashed migration...")
++    executor.unapply_migration(None, squashed_migration, fake=True)
++    
++    print("\nApplied migrations after unapply:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Check if the squashed migration is still marked as applied
++    if ('myapp', '0001_squashed_0002') in applied:
++        print("\nBUG: Squashed migration is still marked as applied!")
++        return False
++    else:
++        print("\nOK: Squashed migration is correctly marked as unapplied.")
++        return True
++
++if __name__ == '__main__':
++    success = test_squashed_migration_unapply()
++    sys.exit(0 if success else 1)
+diff --git a/test_apply_unapply_cycle.py b/test_apply_unapply_cycle.py
+new file mode 100644
+index 0000000000..a8351abb4b
+--- /dev/null
++++ b/test_apply_unapply_cycle.py
+@@ -0,0 +1,157 @@
++#!/usr/bin/env python
++"""
++Test the complete apply/unapply cycle for squashed migrations.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import connection
++from django.db.migrations.executor import MigrationExecutor
++from django.db.migrations.migration import Migration
++from django.db.migrations.recorder import MigrationRecorder
++from django.db.migrations.loader import MigrationLoader
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++# Create a mock migration structure
++class MockMigration(Migration):
++    def __init__(self, app_label, name, replaces=None):
++        super().__init__(name, app_label)
++        self.replaces = replaces or []
++        self.dependencies = []
++        self.operations = []
++        self.atomic = True
++
++def test_apply_unapply_cycle():
++    """Test applying and then unapplying a squashed migration."""
++    recorder = MigrationRecorder(connection)
++    recorder.ensure_schema()
++    
++    # Clear any existing migrations
++    recorder.migration_qs.all().delete()
++    
++    print("Test: Apply/Unapply cycle for squashed migration")
++    print("\nInitial state (no migrations applied):")
++    applied = recorder.applied_migrations()
++    print(f"  Applied migrations: {len(applied)}")
++    
++    # Create a mock executor
++    executor = MigrationExecutor(connection)
++    
++    # Create a squashed migration
++    squashed_migration = MockMigration('myapp', '0001_squashed_0002')
++    squashed_migration.replaces = [('myapp', '0001_initial'), ('myapp', '0002_second')]
++    
++    # Apply the squashed migration
++    print("\nApplying squashed migration...")
++    executor.apply_migration(None, squashed_migration, fake=True)
++    
++    # Run check_replacements to simulate what happens in a real migration
++    executor.check_replacements()
++    
++    print("After applying:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Now unapply the squashed migration
++    print("\nUnapplying squashed migration...")
++    executor.unapply_migration(None, squashed_migration, fake=True)
++    
++    print("After unapplying:")
++    applied = recorder.applied_migrations()
++    if len(applied) == 0:
++        print("  No migrations applied")
++        print("\n✓ Apply/Unapply cycle completed successfully!")
++        return True
++    else:
++        print("  Still applied:")
++        for migration in sorted(applied):
++            print(f"    {migration}")
++        print("\n✗ Some migrations still marked as applied!")
++        return False
++
++def test_apply_with_existing_replaces():
++    """Test applying a squashed migration when replaced migrations already exist."""
++    recorder = MigrationRecorder(connection)
++    recorder.ensure_schema()
++    
++    # Clear any existing migrations
++    recorder.migration_qs.all().delete()
++    
++    print("\n\nTest: Apply squashed migration with existing replaced migrations")
++    
++    # First apply the individual migrations
++    recorder.record_applied('myapp', '0001_initial')
++    recorder.record_applied('myapp', '0002_second')
++    
++    print("\nInitial state (replaced migrations already applied):")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Create a mock executor
++    executor = MigrationExecutor(connection)
++    
++    # Run check_replacements to mark the squashed migration as applied
++    # This simulates what happens when a squashed migration is introduced
++    # after the replaced migrations have already been applied
++    executor.loader.replacements = {
++        ('myapp', '0001_squashed_0002'): MockMigration('myapp', '0001_squashed_0002', 
++                                                      replaces=[('myapp', '0001_initial'), 
++                                                               ('myapp', '0002_second')])
++    }
++    executor.check_replacements()
++    
++    print("\nAfter check_replacements (squashed migration should be marked as applied):")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Now unapply the squashed migration
++    squashed_migration = MockMigration('myapp', '0001_squashed_0002')
++    squashed_migration.replaces = [('myapp', '0001_initial'), ('myapp', '0002_second')]
++    
++    print("\nUnapplying squashed migration...")
++    executor.unapply_migration(None, squashed_migration, fake=True)
++    
++    print("After unapplying:")
++    applied = recorder.applied_migrations()
++    if len(applied) == 0:
++        print("  No migrations applied")
++        print("\n✓ All migrations correctly unapplied!")
++        return True
++    else:
++        print("  Still applied:")
++        for migration in sorted(applied):
++            print(f"    {migration}")
++        print("\n✗ Some migrations still marked as applied!")
++        return False
++
++if __name__ == '__main__':
++    all_passed = True
++    all_passed &= test_apply_unapply_cycle()
++    all_passed &= test_apply_with_existing_replaces()
++    
++    if all_passed:
++        print("\nAll tests passed!")
++    else:
++        print("\nSome tests failed!")
++    
++    sys.exit(0 if all_passed else 1)
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..7d90460b37
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,181 @@
++#!/usr/bin/env python
++"""
++Test edge cases for the squashed migration unapply fix.
++"""
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import connection
++from django.db.migrations.executor import MigrationExecutor
++from django.db.migrations.migration import Migration
++from django.db.migrations.recorder import MigrationRecorder
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++)
++
++django.setup()
++
++# Create a mock migration structure
++class MockMigration(Migration):
++    def __init__(self, app_label, name, replaces=None):
++        super().__init__(name, app_label)
++        self.replaces = replaces or []
++        self.dependencies = []
++        self.operations = []
++
++def test_normal_migration_unapply():
++    """Test that normal migrations (non-squashed) still work correctly."""
++    recorder = MigrationRecorder(connection)
++    recorder.ensure_schema()
++    
++    # Clear any existing migrations
++    recorder.migration_qs.all().delete()
++    
++    # Record a normal migration as applied
++    recorder.record_applied('myapp', '0003_normal')
++    
++    print("Test 1: Normal migration unapply")
++    print("Initial applied migrations:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Create a mock executor
++    executor = MigrationExecutor(connection)
++    
++    # Create a normal migration (no replaces)
++    normal_migration = MockMigration('myapp', '0003_normal')
++    
++    # Unapply the normal migration
++    executor.unapply_migration(None, normal_migration, fake=True)
++    
++    print("Applied migrations after unapply:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    if ('myapp', '0003_normal') not in applied:
++        print("✓ Normal migration correctly unapplied\n")
++        return True
++    else:
++        print("✗ Normal migration still applied\n")
++        return False
++
++def test_squashed_migration_with_partial_replaces():
++    """Test squashed migration when only some replaced migrations are applied."""
++    recorder = MigrationRecorder(connection)
++    recorder.ensure_schema()
++    
++    # Clear any existing migrations
++    recorder.migration_qs.all().delete()
++    
++    # Record only one of the replaced migrations and the squashed migration
++    recorder.record_applied('myapp', '0001_initial')
++    recorder.record_applied('myapp', '0001_squashed_0002')
++    # Note: 0002_second is NOT applied
++    
++    print("Test 2: Squashed migration with partial replaces")
++    print("Initial applied migrations:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Create a mock executor
++    executor = MigrationExecutor(connection)
++    
++    # Create a squashed migration
++    squashed_migration = MockMigration('myapp', '0001_squashed_0002')
++    squashed_migration.replaces = [('myapp', '0001_initial'), ('myapp', '0002_second')]
++    
++    # Unapply the squashed migration
++    executor.unapply_migration(None, squashed_migration, fake=True)
++    
++    print("Applied migrations after unapply:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Both the squashed migration and any applied replaced migrations should be unapplied
++    if ('myapp', '0001_squashed_0002') not in applied and ('myapp', '0001_initial') not in applied:
++        print("✓ Squashed migration and applied replaces correctly unapplied\n")
++        return True
++    else:
++        print("✗ Some migrations still applied\n")
++        return False
++
++def test_multiple_squashed_migrations():
++    """Test multiple squashed migrations in sequence."""
++    recorder = MigrationRecorder(connection)
++    recorder.ensure_schema()
++    
++    # Clear any existing migrations
++    recorder.migration_qs.all().delete()
++    
++    # Record migrations
++    recorder.record_applied('myapp', '0001_initial')
++    recorder.record_applied('myapp', '0002_second')
++    recorder.record_applied('myapp', '0001_squashed_0002')
++    recorder.record_applied('myapp', '0003_third')
++    recorder.record_applied('myapp', '0004_fourth')
++    recorder.record_applied('myapp', '0003_squashed_0004')
++    
++    print("Test 3: Multiple squashed migrations")
++    print("Initial applied migrations:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Create a mock executor
++    executor = MigrationExecutor(connection)
++    
++    # Create squashed migrations
++    squashed1 = MockMigration('myapp', '0001_squashed_0002')
++    squashed1.replaces = [('myapp', '0001_initial'), ('myapp', '0002_second')]
++    
++    squashed2 = MockMigration('myapp', '0003_squashed_0004')
++    squashed2.replaces = [('myapp', '0003_third'), ('myapp', '0004_fourth')]
++    
++    # Unapply only the second squashed migration
++    executor.unapply_migration(None, squashed2, fake=True)
++    
++    print("Applied migrations after unapplying second squashed migration:")
++    applied = recorder.applied_migrations()
++    for migration in sorted(applied):
++        print(f"  {migration}")
++    
++    # Check that only the second squashed migration and its replaces are unapplied
++    if (('myapp', '0003_squashed_0004') not in applied and 
++        ('myapp', '0003_third') not in applied and 
++        ('myapp', '0004_fourth') not in applied and
++        ('myapp', '0001_squashed_0002') in applied):
++        print("✓ Only second squashed migration correctly unapplied\n")
++        return True
++    else:
++        print("✗ Incorrect migrations unapplied\n")
++        return False
++
++if __name__ == '__main__':
++    all_passed = True
++    all_passed &= test_normal_migration_unapply()
++    all_passed &= test_squashed_migration_with_partial_replaces()
++    all_passed &= test_multiple_squashed_migrations()
++    
++    if all_passed:
++        print("All tests passed!")
++    else:
++        print("Some tests failed!")
++    
++    sys.exit(0 if all_passed else 1)

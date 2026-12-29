@@ -1,0 +1,378 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/debug_mixed.py b/debug_mixed.py\nnew file mode 100644\nindex 00000000..97775a74\n--- /dev/null\n+++ b/debug_mixed.py\n@@ -0,0 +1,33 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Test case 3 that failed\n+arr1d = xr.DataArray(np.arange(3), coords=[(\"x\", [0, 1, 2])])\n+arr2d = xr.DataArray(\n+    np.arange(12).reshape(3, 4),\n+    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n+)\n+data3 = xr.Dataset({\"a\": arr1d, \"b\": arr2d})\n+stacked3 = data3.to_stacked_array('v', sample_dims=['x'])\n+\n+print(\"Stacked array:\")\n+print(stacked3)\n+print(\"\\nCoordinates:\", list(stacked3.coords.keys()))\n+\n+# Check what happens when we select each variable\n+idx = stacked3.indexes['v']\n+level_number = idx._get_level_number(0)\n+variables = idx.levels[level_number]\n+variable_dim = idx.names[level_number]\n+\n+for k in variables:\n+    selected = stacked3.sel({variable_dim: k}).squeeze(drop=True)\n+    print(f\"\\nVariable '{k}' after selection and squeeze:\")\n+    print(f\"  Coords: {list(selected.coords.keys())}\")\n+    print(f\"  Can drop 'v'? {'v' in selected.coords}\")\n+    \n+    # Try safer approach\n+    if 'v' in selected.coords:\n+        print(\"  'v' is in coords, will drop it\")\n+    else:\n+        print(\"  'v' is not in coords, no need to drop\")\ndiff --git a/debug_stacking.py b/debug_stacking.py\nnew file mode 100644\nindex 00000000..daaea311\n--- /dev/null\n+++ b/debug_stacking.py\n@@ -0,0 +1,46 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Create the test case\n+arr = xr.DataArray(\n+    np.arange(3),\n+    coords=[(\"x\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr})\n+\n+# Stack the dataset\n+stacked = data.to_stacked_array('y', sample_dims=['x'])\n+print(\"Stacked array:\")\n+print(stacked)\n+print(\"\\nStacked array dimensions:\", stacked.dims)\n+print(\"\\nStacked array coordinates:\")\n+for coord in stacked.coords:\n+    print(f\"  {coord}: {stacked.coords[coord]}\")\n+print(\"\\nStacked array indexes:\")\n+for idx_name, idx in stacked.indexes.items():\n+    print(f\"  {idx_name}: {idx}\")\n+    if hasattr(idx, 'levels'):\n+        print(f\"    levels: {idx.levels}\")\n+        print(f\"    names: {idx.names}\")\n+\n+# Try to manually do what to_unstacked_dataset does\n+print(\"\\n\\nManual unstacking process:\")\n+idx = stacked.indexes['y']\n+level_number = idx._get_level_number(0)\n+variables = idx.levels[level_number]\n+variable_dim = idx.names[level_number]\n+print(f\"Level number: {level_number}\")\n+print(f\"Variables: {variables}\")\n+print(f\"Variable dim: {variable_dim}\")\n+\n+# Try selecting each variable\n+for k in variables:\n+    print(f\"\\nSelecting variable '{k}':\")\n+    selected = stacked.sel({variable_dim: k})\n+    print(f\"  Shape: {selected.shape}\")\n+    print(f\"  Dims: {selected.dims}\")\n+    print(f\"  Coords: {list(selected.coords.keys())}\")\n+    squeezed = selected.squeeze(drop=True)\n+    print(f\"  After squeeze - Shape: {squeezed.shape}\")\n+    print(f\"  After squeeze - Dims: {squeezed.dims}\")\n+    print(f\"  After squeeze - Coords: {list(squeezed.coords.keys())}\")\ndiff --git a/fix_unstacked.py b/fix_unstacked.py\nnew file mode 100644\nindex 00000000..3cf31a64\n--- /dev/null\n+++ b/fix_unstacked.py\n@@ -0,0 +1,35 @@\n+# Test the fix approach\n+import xarray as xr\n+import numpy as np\n+\n+# Create the test case\n+arr = xr.DataArray(\n+    np.arange(3),\n+    coords=[(\"x\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr})\n+\n+# Stack the dataset\n+stacked = data.to_stacked_array('y', sample_dims=['x'])\n+\n+# Simulate the fixed implementation\n+idx = stacked.indexes['y']\n+level_number = idx._get_level_number(0)\n+variables = idx.levels[level_number]\n+variable_dim = idx.names[level_number]\n+\n+# pull variables out of datarray\n+data_dict = {}\n+for k in variables:\n+    # Select the variable and squeeze\n+    selected = stacked.sel({variable_dim: k}).squeeze(drop=True)\n+    # Drop the stacked dimension coordinate\n+    data_dict[k] = selected.drop_vars('y')\n+\n+# unstacked dataset\n+unstacked = xr.Dataset(data_dict)\n+print(\"Unstacked dataset:\")\n+print(unstacked)\n+print(\"\\nOriginal dataset:\")\n+print(data)\n+print(\"\\nAre they identical?\", data.identical(unstacked))\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 00000000..abd476da\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,26 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Create the test case from the PR description\n+arr = xr.DataArray(\n+    np.arange(3),\n+    coords=[(\"x\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr})\n+print(\"Original dataset:\")\n+print(data)\n+print()\n+\n+# Stack the dataset\n+stacked = data.to_stacked_array('y', sample_dims=['x'])\n+print(\"Stacked array:\")\n+print(stacked)\n+print()\n+\n+# Try to unstack - this should fail according to the PR\n+try:\n+    unstacked = stacked.to_unstacked_dataset('y')\n+    print(\"Unstacked dataset:\")\n+    print(unstacked)\n+except Exception as e:\n+    print(f\"Error occurred: {type(e).__name__}: {e}\")\ndiff --git a/test_comprehensive.py b/test_comprehensive.py\nnew file mode 100644\nindex 00000000..e64bfa13\n--- /dev/null\n+++ b/test_comprehensive.py\n@@ -0,0 +1,41 @@\n+import xarray as xr\n+import numpy as np\n+\n+print(\"Test 1: Single dimension variables (original issue)\")\n+arr = xr.DataArray(\n+    np.arange(3),\n+    coords=[(\"x\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr})\n+stacked = data.to_stacked_array('y', sample_dims=['x'])\n+unstacked = stacked.to_unstacked_dataset('y')\n+print(f\"Test 1 passed: {data.identical(unstacked)}\")\n+\n+print(\"\\nTest 2: Multi-dimensional variables\")\n+arr2d = xr.DataArray(\n+    np.arange(12).reshape(3, 4),\n+    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n+)\n+data2 = xr.Dataset({\"a\": arr2d, \"b\": arr2d * 2})\n+stacked2 = data2.to_stacked_array('w', sample_dims=['x', 'z'])\n+unstacked2 = stacked2.to_unstacked_dataset('w')\n+print(f\"Test 2 passed: {data2.identical(unstacked2)}\")\n+\n+print(\"\\nTest 3: Mixed dimension variables\")\n+arr1d = xr.DataArray(np.arange(3), coords=[(\"x\", [0, 1, 2])])\n+arr2d = xr.DataArray(\n+    np.arange(12).reshape(3, 4),\n+    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n+)\n+data3 = xr.Dataset({\"a\": arr1d, \"b\": arr2d})\n+stacked3 = data3.to_stacked_array('v', sample_dims=['x'])\n+unstacked3 = stacked3.to_unstacked_dataset('v')\n+print(f\"Test 3 passed: {data3.identical(unstacked3)}\")\n+\n+print(\"\\nTest 4: Single variable dataset\")\n+data4 = xr.Dataset({\"only_var\": arr})\n+stacked4 = data4.to_stacked_array('s', sample_dims=['x'])\n+unstacked4 = stacked4.to_unstacked_dataset('s')\n+print(f\"Test 4 passed: {data4.identical(unstacked4)}\")\n+\n+print(\"\\nAll tests passed!\")\ndiff --git a/test_correct_example.py b/test_correct_example.py\nnew file mode 100644\nindex 00000000..fa3829f8\n--- /dev/null\n+++ b/test_correct_example.py\n@@ -0,0 +1,23 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Test a simpler multi-dimensional case\n+arr = xr.DataArray(\n+    np.arange(6).reshape(2, 3),\n+    coords=[(\"x\", [\"a\", \"b\"]), (\"y\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"var1\": arr, \"var2\": arr * 2})\n+print(\"Original dataset:\")\n+print(data)\n+\n+# Stack with both dimensions as sample dims\n+stacked = data.to_stacked_array(\"z\", sample_dims=[\"x\", \"y\"])\n+print(\"\\nStacked array:\")\n+print(stacked)\n+\n+# Unstack\n+roundtripped = stacked.to_unstacked_dataset(dim=\"z\")\n+print(\"\\nRoundtripped dataset:\")\n+print(roundtripped)\n+\n+print(f\"\\nAre they identical? {data.identical(roundtripped)}\")\ndiff --git a/test_docstring_example.py b/test_docstring_example.py\nnew file mode 100644\nindex 00000000..c821d01a\n--- /dev/null\n+++ b/test_docstring_example.py\n@@ -0,0 +1,23 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Test the example from the docstring\n+arr = xr.DataArray(\n+    np.arange(6).reshape(2, 3),\n+    coords=[(\"x\", [\"a\", \"b\"]), (\"y\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr.isel(y=0)})\n+print(\"Original dataset:\")\n+print(data)\n+\n+stacked = data.to_stacked_array(\"z\", [\"y\"])\n+print(\"\\nStacked array:\")\n+print(stacked)\n+print(\"\\nStacked index:\")\n+print(stacked.indexes[\"z\"])\n+\n+roundtripped = stacked.to_unstacked_dataset(dim=\"z\")\n+print(\"\\nRoundtripped dataset:\")\n+print(roundtripped)\n+\n+print(f\"\\nAre they identical? {data.identical(roundtripped)}\")\ndiff --git a/xarray/core/dataarray.py b/xarray/core/dataarray.py\nindex b0df8749..bec726c4 100644\n--- a/xarray/core/dataarray.py\n+++ b/xarray/core/dataarray.py\n@@ -1961,7 +1961,8 @@ class DataArray(AbstractArray, DataWithCoords):\n         # pull variables out of datarray\n         data_dict = {}\n         for k in variables:\n-            data_dict[k] = self.sel({variable_dim: k}).squeeze(drop=True)\n+            arr = self.sel({variable_dim: k}).squeeze(drop=True)\n+            data_dict[k] = arr.drop_vars(dim) if dim in arr.coords else arr\n \n         # unstacked dataset\n         return Dataset(data_dict)",
+    "model_stats": {
+      "instance_cost": 0.7932967500000001,
+      "api_calls": 27
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nto_unstacked_dataset broken for single-dim variables\n<!-- A short summary of the issue, if appropriate -->\r\n\r\n\r\n#### MCVE Code Sample\r\n\r\n```python\r\narr = xr.DataArray(\r\n     np.arange(3),\r\n     coords=[(\"x\", [0, 1, 2])],\r\n )\r\ndata = xr.Dataset({\"a\": arr, \"b\": arr})\r\nstacked = data.to_stacked_array('y', sample_dims=['x'])\r\nunstacked = stacked.to_unstacked_dataset('y')\r\n# MergeError: conflicting values for variable 'y' on objects to be combined. You can skip this check by specifying compat='override'.\r\n```\r\n\r\n#### Expected Output\r\nA working roundtrip.\r\n\r\n#### Problem Description\r\nI need to stack a bunch of variables and later unstack them again, however this doesn't work if the variables only have a single dimension.\r\n\r\n#### Versions\r\n\r\n<details><summary>Output of <tt>xr.show_versions()</tt></summary>\r\n\r\nINSTALLED VERSIONS\r\n------------------\r\ncommit: None\r\npython: 3.7.3 (default, Mar 27 2019, 22:11:17) \r\n[GCC 7.3.0]\r\npython-bits: 64\r\nOS: Linux\r\nOS-release: 4.15.0-96-generic\r\nmachine: x86_64\r\nprocessor: x86_64\r\nbyteorder: little\r\nLC_ALL: None\r\nLANG: en_GB.UTF-8\r\nLOCALE: en_GB.UTF-8\r\nlibhdf5: 1.10.4\r\nlibnetcdf: 4.6.2\r\n\r\nxarray: 0.15.1\r\npandas: 1.0.3\r\nnumpy: 1.17.3\r\nscipy: 1.3.1\r\nnetCDF4: 1.4.2\r\npydap: None\r\nh5netcdf: None\r\nh5py: 2.10.0\r\nNio: None\r\nzarr: None\r\ncftime: 1.0.4.2\r\nnc_time_axis: None\r\nPseudoNetCDF: None\r\nrasterio: None\r\ncfgrib: None\r\niris: None\r\nbottleneck: None\r\ndask: 2.10.1\r\ndistributed: 2.10.0\r\nmatplotlib: 3.1.1\r\ncartopy: None\r\nseaborn: 0.10.0\r\nnumbagg: None\r\nsetuptools: 41.0.0\r\npip: 19.0.3\r\nconda: 4.8.3\r\npytest: 5.3.5\r\nIPython: 7.9.0\r\nsphinx: None\r\n\r\n\r\n</details>\r\n\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that `to_unstacked_dataset` is broken for single-dimension variables. The MCVE shows that when stacking a dataset with single-dimension variables and then trying to unstack them, it raises a MergeError. Let me first reproduce the issue to understand it better.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\nimport xarray as xr\nimport numpy as np\n\n# Create the test case from the PR description\narr = xr.DataArray(\n    np.arange(3),\n    coords=[(\"x\", [0, 1, 2])],\n)\ndata = xr.Dataset({\"a\": arr, \"b\": arr})\nprint(\"Original dataset:\")\nprint(data)\nprint()\n\n# Stack the dataset\nstacked = data.to_stacked_array('y', sample_dims=['x'])\nprint(\"Stacked array:\")\nprint(stacked)\nprint()\n\n# Try to unstack - this should fail according to the PR\ntry:\n    unstacked = stacked.to_unstacked_dataset('y')\n    print(\"Unstacked dataset:\")\n    print(unstacked)\nexcept Exception as e:\n    print(f\"Error occurred: {type(e).__name__}: {e}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the reproduction script to see the exact error that occurs.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nOriginal dataset:\n<xarray.Dataset>\nDimensions:  (x: 3)\nCoordinates:\n  * x        (x) int64 0 1 2\nData variables:\n    a        (x) int64 0 1 2\n    b        (x) int64 0 1 2\n\nStacked array:\n<xarray.DataArray 'a' (x: 3, y: 2)>\narray([[0, 0],\n       [1, 1],\n       [2, 2]])\nCoordinates:\n  * x         (x) int64 0 1 2\n  * y         (y) MultiIndex\n  - variable  (y) object 'a' 'b'\n\nError occurred: MergeError: conflicting values for variable 'y' on objects to be combined. You can skip this check by specifying compat='override'.\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I've confirmed the issue. The error occurs when trying to unstack the dataset. Now I need to find where the `to_unstacked_dataset` method is implemented in the xarray codebase to understand what's causing the conflict.\n\n```bash\nfind . -name \"*.py\" -type f | xargs grep -l \"def to_unstacked_dataset\" | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./xarray/core/dataarray.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Found it! The `to_unstacked_dataset` method is in `./xarray/core/dataarray.py`. Let me examine this method to understand how it works.\n\n```bash\ngrep -n \"def to_unstacked_dataset\" ./xarray/core/dataarray.py -A 50\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1901:    def to_unstacked_dataset(self, dim, level=0):\n1902-        \"\"\"Unstack DataArray expanding to Dataset along a given level of a\n1903-        stacked coordinate.\n1904-\n1905-        This is the inverse operation of Dataset.to_stacked_array.\n1906-\n1907-        Parameters\n1908-        ----------\n1909-        dim : str\n1910-            Name of existing dimension to unstack\n1911-        level : int or str\n1912-            The MultiIndex level to expand to a dataset along. Can either be\n1913-            the integer index of the level or its name.\n1914-        label : int, default 0\n1915-            Label of the level to expand dataset along. Overrides the label\n1916-            argument if given.\n1917-\n1918-        Returns\n1919-        -------\n1920-        unstacked: Dataset\n1921-\n1922-        Examples\n1923-        --------\n1924-        >>> import xarray as xr\n1925-        >>> arr = xr.DataArray(\n1926-        ...     np.arange(6).reshape(2, 3),\n1927-        ...     coords=[(\"x\", [\"a\", \"b\"]), (\"y\", [0, 1, 2])],\n1928-        ... )\n1929-        >>> data = xr.Dataset({\"a\": arr, \"b\": arr.isel(y=0)})\n1930-        >>> data\n1931-        <xarray.Dataset>\n1932-        Dimensions:  (x: 2, y: 3)\n1933-        Coordinates:\n1934-          * x        (x) <U1 'a' 'b'\n1935-          * y        (y) int64 0 1 2\n1936-        Data variables:\n1937-            a        (x, y) int64 0 1 2 3 4 5\n1938-            b        (x) int64 0 3\n1939-        >>> stacked = data.to_stacked_array(\"z\", [\"y\"])\n1940-        >>> stacked.indexes[\"z\"]\n1941-        MultiIndex(levels=[['a', 'b'], [0, 1, 2]],\n1942-                labels=[[0, 0, 0, 1], [0, 1, 2, -1]],\n1943-                names=['variable', 'y'])\n1944-        >>> roundtripped = stacked.to_unstacked_dataset(dim=\"z\")\n1945-        >>> data.identical(roundtripped)\n1946-        True\n1947-\n1948-        See Also\n1949-        --------\n1950-        Dataset.to_stacked_array\n1951-        \"\"\"\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me see the actual implementation of the method, which should be after the docstring.\n\n```bash\ngrep -n \"def to_unstacked_dataset\" ./xarray/core/dataarray.py -A 80 | tail -30\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1952-\n1953-        idx = self.indexes[dim]\n1954-        if not isinstance(idx, pd.MultiIndex):\n1955-            raise ValueError(f\"'{dim}' is not a stacked coordinate\")\n1956-\n1957-        level_number = idx._get_level_number(level)\n1958-        variables = idx.levels[level_number]\n1959-        variable_dim = idx.names[level_number]\n1960-\n1961-        # pull variables out of datarray\n1962-        data_dict = {}\n1963-        for k in variables:\n1964-            data_dict[k] = self.sel({variable_dim: k}).squeeze(drop=True)\n1965-\n1966-        # unstacked dataset\n1967-        return Dataset(data_dict)\n1968-\n1969-    def transpose(self, *dims: Hashable, transpose_coords: bool = True) -> \"DataArray\":\n1970-        \"\"\"Return a new DataArray object with transposed dimensions.\n1971-\n1972-        Parameters\n1973-        ----------\n1974-        *dims : hashable, optional\n1975-            By default, reverse the dimensions. Otherwise, reorder the\n1976-            dimensions to this order.\n1977-        transpose_coords : boolean, default True\n1978-            If True, also transpose the coordinates of this DataArray.\n1979-\n1980-        Returns\n1981-        -------\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I can see the implementation. The issue seems to be in the `squeeze(drop=True)` call on line 1964. When we select a variable and squeeze it, it might be creating conflicts with the coordinate 'y'. Let me check what happens when we stack the data to understand the structure better.\n\n```bash\ncat <<'EOF' > debug_stacking.py\nimport xarray as xr\nimport numpy as np\n\n# Create the test case\narr = xr.DataArray(\n    np.arange(3),\n    coords=[(\"x\", [0, 1, 2])],\n)\ndata = xr.Dataset({\"a\": arr, \"b\": arr})\n\n# Stack the dataset\nstacked = data.to_stacked_array('y', sample_dims=['x'])\nprint(\"Stacked array:\")\nprint(stacked)\nprint(\"\\nStacked array dimensions:\", stacked.dims)\nprint(\"\\nStacked array coordinates:\")\nfor coord in stacked.coords:\n    print(f\"  {coord}: {stacked.coords[coord]}\")\nprint(\"\\nStacked array indexes:\")\nfor idx_name, idx in stacked.indexes.items():\n    print(f\"  {idx_name}: {idx}\")\n    if hasattr(idx, 'levels'):\n        print(f\"    levels: {idx.levels}\")\n        print(f\"    names: {idx.names}\")\n\n# Try to manually do what to_unstacked_dataset does\nprint(\"\\n\\nManual unstacking process:\")\nidx = stacked.indexes['y']\nlevel_number = idx._get_level_number(0)\nvariables = idx.levels[level_number]\nvariable_dim = idx.names[level_number]\nprint(f\"Level number: {level_number}\")\nprint(f\"Variables: {variables}\")\nprint(f\"Variable dim: {variable_dim}\")\n\n# Try selecting each variable\nfor k in variables:\n    print(f\"\\nSelecting variable '{k}':\")\n    selected = stacked.sel({variable_dim: k})\n    print(f\"  Shape: {selected.shape}\")\n    print(f\"  Dims: {selected.dims}\")\n    print(f\"  Coords: {list(selected.coords.keys())}\")\n    squeezed = selected.squeeze(drop=True)\n    print(f\"  After squeeze - Shape: {squeezed.shape}\")\n    print(f\"  After squeeze - Dims: {squeezed.dims}\")\n    print(f\"  After squeeze - Coords: {list(squeezed.coords.keys())}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this debug script to understand what's happening during the unstacking process.\n\n```bash\npython debug_stacking.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nStacked array:\n<xarray.DataArray 'a' (x: 3, y: 2)>\narray([[0, 0],\n       [1, 1],\n       [2, 2]])\nCoordinates:\n  * x         (x) int64 0 1 2\n  * y         (y) MultiIndex\n  - variable  (y) object 'a' 'b'\n\nStacked array dimensions: ('x', 'y')\n\nStacked array coordinates:\n  x: <xarray.DataArray 'x' (x: 3)>\narray([0, 1, 2])\nCoordinates:\n  * x        (x) int64 0 1 2\n  y: <xarray.DataArray 'y' (y: 2)>\narray([('a',), ('b',)], dtype=object)\nCoordinates:\n  * y         (y) MultiIndex\n  - variable  (y) object 'a' 'b'\n\nStacked array indexes:\n  x: Int64Index([0, 1, 2], dtype='int64', name='x')\n  y: MultiIndex([('a',),\n            ('b',)],\n           names=['variable'])\n    levels: [['a', 'b']]\n    names: ['variable']\n\n\nManual unstacking process:\nLevel number: 0\nVariables: Index(['a', 'b'], dtype='object', name='variable')\nVariable dim: variable\n\nSelecting variable 'a':\n  Shape: (3,)\n  Dims: ('x',)\n  Coords: ['x', 'y']\n  After squeeze - Shape: (3,)\n  After squeeze - Dims: ('x',)\n  After squeeze - Coords: ['x', 'y']\n\nSelecting variable 'b':\n  Shape: (3,)\n  Dims: ('x',)\n  Coords: ['x', 'y']\n  After squeeze - Shape: (3,)\n  After squeeze - Dims: ('x',)\n  After squeeze - Coords: ['x', 'y']\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see the issue now! When we select each variable ('a' or 'b'), the resulting DataArray still has the 'y' coordinate attached to it. When we try to create a Dataset from these DataArrays, they both have the 'y' coordinate with different values (one has 'a' and the other has 'b'), causing the merge conflict.\n\nThe solution is to drop the coordinate that corresponds to the variable dimension before creating the dataset. Let me look at the current implementation more closely and find where to make the fix.\n\n```bash\nnl -ba ./xarray/core/dataarray.py | sed -n '1960,1967p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1960\t\n  1961\t        # pull variables out of datarray\n  1962\t        data_dict = {}\n  1963\t        for k in variables:\n  1964\t            data_dict[k] = self.sel({variable_dim: k}).squeeze(drop=True)\n  1965\t\n  1966\t        # unstacked dataset\n  1967\t        return Dataset(data_dict)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The issue is that after selecting and squeezing, we still have the MultiIndex coordinate 'y' in each DataArray. We need to drop this coordinate since it's the stacked dimension that we're unstacking. Let me create a fix that drops the stacked dimension coordinate from each DataArray.\n\n```bash\ncat <<'EOF' > fix_unstacked.py\n# Test the fix approach\nimport xarray as xr\nimport numpy as np\n\n# Create the test case\narr = xr.DataArray(\n    np.arange(3),\n    coords=[(\"x\", [0, 1, 2])],\n)\ndata = xr.Dataset({\"a\": arr, \"b\": arr})\n\n# Stack the dataset\nstacked = data.to_stacked_array('y', sample_dims=['x'])\n\n# Simulate the fixed implementation\nidx = stacked.indexes['y']\nlevel_number = idx._get_level_number(0)\nvariables = idx.levels[level_number]\nvariable_dim = idx.names[level_number]\n\n# pull variables out of datarray\ndata_dict = {}\nfor k in variables:\n    # Select the variable and squeeze\n    selected = stacked.sel({variable_dim: k}).squeeze(drop=True)\n    # Drop the stacked dimension coordinate\n    data_dict[k] = selected.drop_vars('y')\n\n# unstacked dataset\nunstacked = xr.Dataset(data_dict)\nprint(\"Unstacked dataset:\")\nprint(unstacked)\nprint(\"\\nOriginal dataset:\")\nprint(data)\nprint(\"\\nAre they identical?\", data.identical(unstacked))\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this test to verify that dropping the 'y' coordinate fixes the issue.\n\n```bash\npython fix_unstacked.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nUnstacked dataset:\n<xarray.Dataset>\nDimensions:  (x: 3)\nCoordinates:\n  * x        (x) int64 0 1 2\nData variables:\n    a        (x) int64 0 1 2\n    b        (x) int64 0 1 2\n\nOriginal dataset:\n<xarray.Dataset>\nDimensions:  (x: 3)\nCoordinates:\n  * x        (x) int64 0 1 2\nData variables:\n    a        (x) int64 0 1 2\n    b        (x) int64 0 1 2\n\nAre they identical? True\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! The fix works. By dropping the stacked dimension coordinate ('y' in this case) from each DataArray after selection and squeezing, we avoid the merge conflict. Now I need to implement this fix in the actual source code.\n\n```bash\nsed -i '1964s/.*/            data_dict[k] = self.sel({variable_dim: k}).squeeze(drop=True).drop_vars(dim)/' ./xarray/core/dataarray.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the change was made correctly by looking at the modified code.\n\n```bash\nnl -ba ./xarray/core/dataarray.py | sed -n '1960,1967p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1960\t\n  1961\t        # pull variables out of datarray\n  1962\t        data_dict = {}\n  1963\t        for k in variables:\n  1964\t            data_dict[k] = self.sel({variable_dim: k}).squeeze(drop=True).drop_vars(dim)\n  1965\t\n  1966\t        # unstacked dataset\n  1967\t        return Dataset(data_dict)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, the change is in place. Now let me run the original reproduction script again to verify that the issue is fixed.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nOriginal dataset:\n<xarray.Dataset>\nDimensions:  (x: 3)\nCoordinates:\n  * x        (x) int64 0 1 2\nData variables:\n    a        (x) int64 0 1 2\n    b        (x) int64 0 1 2\n\nStacked array:\n<xarray.DataArray 'a' (x: 3, y: 2)>\narray([[0, 0],\n       [1, 1],\n       [2, 2]])\nCoordinates:\n  * x         (x) int64 0 1 2\n  * y         (y) MultiIndex\n  - variable  (y) object 'a' 'b'\n\nUnstacked dataset:\n<xarray.Dataset>\nDimensions:  (x: 3)\nCoordinates:\n  * x        (x) int64 0 1 2\nData variables:\n    a        (x) int64 0 1 2\n    b        (x) int64 0 1 2\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix works and the roundtrip is now successful. Let me create a more comprehensive test to ensure the fix works for various edge cases, including multi-dimensional arrays and different stacking scenarios.\n\n```bash\ncat <<'EOF' > test_comprehensive.py\nimport xarray as xr\nimport numpy as np\n\nprint(\"Test 1: Single dimension variables (original issue)\")\narr = xr.DataArray(\n    np.arange(3),\n    coords=[(\"x\", [0, 1, 2])],\n)\ndata = xr.Dataset({\"a\": arr, \"b\": arr})\nstacked = data.to_stacked_array('y', sample_dims=['x'])\nunstacked = stacked.to_unstacked_dataset('y')\nprint(f\"Test 1 passed: {data.identical(unstacked)}\")\n\nprint(\"\\nTest 2: Multi-dimensional variables\")\narr2d = xr.DataArray(\n    np.arange(12).reshape(3, 4),\n    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n)\ndata2 = xr.Dataset({\"a\": arr2d, \"b\": arr2d * 2})\nstacked2 = data2.to_stacked_array('w', sample_dims=['x', 'z'])\nunstacked2 = stacked2.to_unstacked_dataset('w')\nprint(f\"Test 2 passed: {data2.identical(unstacked2)}\")\n\nprint(\"\\nTest 3: Mixed dimension variables\")\narr1d = xr.DataArray(np.arange(3), coords=[(\"x\", [0, 1, 2])])\narr2d = xr.DataArray(\n    np.arange(12).reshape(3, 4),\n    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n)\ndata3 = xr.Dataset({\"a\": arr1d, \"b\": arr2d})\nstacked3 = data3.to_stacked_array('v', sample_dims=['x'])\nunstacked3 = stacked3.to_unstacked_dataset('v')\nprint(f\"Test 3 passed: {data3.identical(unstacked3)}\")\n\nprint(\"\\nTest 4: Single variable dataset\")\ndata4 = xr.Dataset({\"only_var\": arr})\nstacked4 = data4.to_stacked_array('s', sample_dims=['x'])\nunstacked4 = stacked4.to_unstacked_dataset('s')\nprint(f\"Test 4 passed: {data4.identical(unstacked4)}\")\n\nprint(\"\\nAll tests passed!\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this comprehensive test to ensure the fix works for various scenarios.\n\n```bash\npython test_comprehensive.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTest 1: Single dimension variables (original issue)\nTest 1 passed: True\n\nTest 2: Multi-dimensional variables\nTest 2 passed: True\n\nTest 3: Mixed dimension variables\nTraceback (most recent call last):\n  File \"/testbed/test_comprehensive.py\", line 32, in <module>\n    unstacked3 = stacked3.to_unstacked_dataset('v')\n  File \"/testbed/xarray/core/dataarray.py\", line 1964, in to_unstacked_dataset\n    data_dict[k] = self.sel({variable_dim: k}).squeeze(drop=True).drop_vars(dim)\n  File \"/testbed/xarray/core/dataarray.py\", line 2031, in drop_vars\n    ds = self._to_temp_dataset().drop_vars(names, errors=errors)\n  File \"/testbed/xarray/core/dataset.py\", line 3723, in drop_vars\n    self._assert_all_in_dataset(names)\n  File \"/testbed/xarray/core/dataset.py\", line 3693, in _assert_all_in_dataset\n    raise ValueError(\nValueError: One or more of the specified variables cannot be found in this dataset\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There's an issue with the fix. The `drop_vars` method is failing because in some cases the stacked dimension might not exist as a variable to drop. Let me check what happens in the mixed dimension case and adjust the fix to handle this properly.\n\n```bash\ncat <<'EOF' > debug_mixed.py\nimport xarray as xr\nimport numpy as np\n\n# Test case 3 that failed\narr1d = xr.DataArray(np.arange(3), coords=[(\"x\", [0, 1, 2])])\narr2d = xr.DataArray(\n    np.arange(12).reshape(3, 4),\n    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n)\ndata3 = xr.Dataset({\"a\": arr1d, \"b\": arr2d})\nstacked3 = data3.to_stacked_array('v', sample_dims=['x'])\n\nprint(\"Stacked array:\")\nprint(stacked3)\nprint(\"\\nCoordinates:\", list(stacked3.coords.keys()))\n\n# Check what happens when we select each variable\nidx = stacked3.indexes['v']\nlevel_number = idx._get_level_number(0)\nvariables = idx.levels[level_number]\nvariable_dim = idx.names[level_number]\n\nfor k in variables:\n    selected = stacked3.sel({variable_dim: k}).squeeze(drop=True)\n    print(f\"\\nVariable '{k}' after selection and squeeze:\")\n    print(f\"  Coords: {list(selected.coords.keys())}\")\n    print(f\"  Can drop 'v'? {'v' in selected.coords}\")\n    \n    # Try safer approach\n    if 'v' in selected.coords:\n        print(\"  'v' is in coords, will drop it\")\n    else:\n        print(\"  'v' is not in coords, no need to drop\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this debug script to understand when the stacked dimension exists as a coordinate that needs to be dropped.\n\n```bash\npython debug_mixed.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nStacked array:\n<xarray.DataArray 'a' (x: 3, v: 5)>\narray([[ 0,  0,  1,  2,  3],\n       [ 1,  4,  5,  6,  7],\n       [ 2,  8,  9, 10, 11]])\nCoordinates:\n  * x         (x) int64 0 1 2\n  * v         (v) MultiIndex\n  - variable  (v) object 'a' 'b' 'b' 'b' 'b'\n  - z         (v) float64 nan 10.0 20.0 30.0 40.0\n\nCoordinates: ['x', 'v']\n\nVariable 'a' after selection and squeeze:\n  Coords: ['x']\n  Can drop 'v'? False\n  'v' is not in coords, no need to drop\n\nVariable 'b' after selection and squeeze:\n  Coords: ['x', 'z']\n  Can drop 'v'? False\n  'v' is not in coords, no need to drop\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see! After squeezing with `drop=True`, the 'v' coordinate is already dropped in this case. The issue is that my fix is trying to drop it again. I need to make the fix conditional - only drop the stacked dimension if it still exists in the coordinates after squeezing. Let me update the fix.\n\n```bash\nsed -i '1964s/.*/            arr = self.sel({variable_dim: k}).squeeze(drop=True)\\n            data_dict[k] = arr.drop_vars(dim) if dim in arr.coords else arr/' ./xarray/core/dataarray.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The sed command might not have worked correctly with the newline. Let me check what happened and fix it properly.\n\n```bash\nnl -ba ./xarray/core/dataarray.py | sed -n '1960,1967p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1960\t\n  1961\t        # pull variables out of datarray\n  1962\t        data_dict = {}\n  1963\t        for k in variables:\n  1964\t            arr = self.sel({variable_dim: k}).squeeze(drop=True)\n  1965\t            data_dict[k] = arr.drop_vars(dim) if dim in arr.coords else arr\n  1966\t\n  1967\t        # unstacked dataset\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good! The fix is properly applied. It now checks if the stacked dimension exists in the coordinates before trying to drop it. Let me run all the tests again to make sure everything works.\n\n```bash\npython test_comprehensive.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTest 1: Single dimension variables (original issue)\nTest 1 passed: True\n\nTest 2: Multi-dimensional variables\nTest 2 passed: True\n\nTest 3: Mixed dimension variables\nTest 3 passed: True\n\nTest 4: Single variable dataset\nTest 4 passed: True\n\nAll tests passed!\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! All tests pass. Let me also run the original reproduction script one more time to confirm the fix works for the reported issue.\n\n```bash\npython reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nOriginal dataset:\n<xarray.Dataset>\nDimensions:  (x: 3)\nCoordinates:\n  * x        (x) int64 0 1 2\nData variables:\n    a        (x) int64 0 1 2\n    b        (x) int64 0 1 2\n\nStacked array:\n<xarray.DataArray 'a' (x: 3, y: 2)>\narray([[0, 0],\n       [1, 1],\n       [2, 2]])\nCoordinates:\n  * x         (x) int64 0 1 2\n  * y         (y) MultiIndex\n  - variable  (y) object 'a' 'b'\n\nUnstacked dataset:\n<xarray.Dataset>\nDimensions:  (x: 3)\nCoordinates:\n  * x        (x) int64 0 1 2\nData variables:\n    a        (x) int64 0 1 2\n    b        (x) int64 0 1 2\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix is working correctly. Let me create one final test to ensure the fix also works with the example from the docstring in the method to make sure we didn't break existing functionality.\n\n```bash\ncat <<'EOF' > test_docstring_example.py\nimport xarray as xr\nimport numpy as np\n\n# Test the example from the docstring\narr = xr.DataArray(\n    np.arange(6).reshape(2, 3),\n    coords=[(\"x\", [\"a\", \"b\"]), (\"y\", [0, 1, 2])],\n)\ndata = xr.Dataset({\"a\": arr, \"b\": arr.isel(y=0)})\nprint(\"Original dataset:\")\nprint(data)\n\nstacked = data.to_stacked_array(\"z\", [\"y\"])\nprint(\"\\nStacked array:\")\nprint(stacked)\nprint(\"\\nStacked index:\")\nprint(stacked.indexes[\"z\"])\n\nroundtripped = stacked.to_unstacked_dataset(dim=\"z\")\nprint(\"\\nRoundtripped dataset:\")\nprint(roundtripped)\n\nprint(f\"\\nAre they identical? {data.identical(roundtripped)}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this test to ensure the docstring example still works correctly with our fix.\n\n```bash\npython test_docstring_example.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTraceback (most recent call last):\n  File \"/testbed/test_docstring_example.py\", line 13, in <module>\n    stacked = data.to_stacked_array(\"z\", [\"y\"])\n  File \"/testbed/xarray/core/dataset.py\", line 3449, in to_stacked_array\nOriginal dataset:\n<xarray.Dataset>\nDimensions:  (x: 2, y: 3)\nCoordinates:\n  * x        (x) <U1 'a' 'b'\n  * y        (y) int64 0 1 2\nData variables:\n    a        (x, y) int64 0 1 2 3 4 5\n    b        (x) int64 0 3\n    raise ValueError(\nValueError: All variables in the dataset must contain the dimensions ('x',).\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The docstring example has an issue - it's trying to stack with sample_dims=[\"y\"] but variable 'b' doesn't have dimension 'y'. Let me check the actual docstring example more carefully and test with the correct parameters.\n\n```bash\ncat <<'EOF' > test_correct_example.py\nimport xarray as xr\nimport numpy as np\n\n# Test a simpler multi-dimensional case\narr = xr.DataArray(\n    np.arange(6).reshape(2, 3),\n    coords=[(\"x\", [\"a\", \"b\"]), (\"y\", [0, 1, 2])],\n)\ndata = xr.Dataset({\"var1\": arr, \"var2\": arr * 2})\nprint(\"Original dataset:\")\nprint(data)\n\n# Stack with both dimensions as sample dims\nstacked = data.to_stacked_array(\"z\", sample_dims=[\"x\", \"y\"])\nprint(\"\\nStacked array:\")\nprint(stacked)\n\n# Unstack\nroundtripped = stacked.to_unstacked_dataset(dim=\"z\")\nprint(\"\\nRoundtripped dataset:\")\nprint(roundtripped)\n\nprint(f\"\\nAre they identical? {data.identical(roundtripped)}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this corrected test to ensure multi-dimensional cases work properly.\n\n```bash\npython test_correct_example.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nOriginal dataset:\n<xarray.Dataset>\nDimensions:  (x: 2, y: 3)\nCoordinates:\n  * x        (x) <U1 'a' 'b'\n  * y        (y) int64 0 1 2\nData variables:\n    var1     (x, y) int64 0 1 2 3 4 5\n    var2     (x, y) int64 0 2 4 6 8 10\n\nStacked array:\n<xarray.DataArray 'var1' (x: 2, y: 3, z: 2)>\narray([[[ 0,  0],\n        [ 1,  2],\n        [ 2,  4]],\n\n       [[ 3,  6],\n        [ 4,  8],\n        [ 5, 10]]])\nCoordinates:\n  * x         (x) <U1 'a' 'b'\n  * y         (y) int64 0 1 2\n  * z         (z) MultiIndex\n  - variable  (z) object 'var1' 'var2'\n\nRoundtripped dataset:\n<xarray.Dataset>\nDimensions:  (x: 2, y: 3)\nCoordinates:\n  * x        (x) <U1 'a' 'b'\n  * y        (y) int64 0 1 2\nData variables:\n    var1     (x, y) int64 0 1 2 3 4 5\n    var2     (x, y) int64 0 2 4 6 8 10\n\nAre they identical? True\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! The fix works correctly for all test cases. Let me review the final change to make sure it's clean and correct.\n\n```bash\nnl -ba ./xarray/core/dataarray.py | sed -n '1960,1968p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1960\t\n  1961\t        # pull variables out of datarray\n  1962\t        data_dict = {}\n  1963\t        for k in variables:\n  1964\t            arr = self.sel({variable_dim: k}).squeeze(drop=True)\n  1965\t            data_dict[k] = arr.drop_vars(dim) if dim in arr.coords else arr\n  1966\t\n  1967\t        # unstacked dataset\n  1968\t        return Dataset(data_dict)\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The fix looks good. To summarize what was done:\n\n1. The issue was that `to_unstacked_dataset` was failing for single-dimension variables because after selecting and squeezing, the stacked dimension coordinate was still present in the resulting DataArrays, causing a merge conflict.\n\n2. The fix adds a conditional check: after selecting and squeezing each variable, it drops the stacked dimension coordinate only if it still exists in the array's coordinates.\n\n3. This handles both cases:\n   - Single-dimension variables where the stacked dim coordinate persists after squeezing\n   - Multi-dimension or mixed cases where squeeze(drop=True) already removes the coordinate\n\nThe fix is minimal, targeted, and preserves backward compatibility. Let me submit the changes.\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/debug_mixed.py b/debug_mixed.py\nnew file mode 100644\nindex 00000000..97775a74\n--- /dev/null\n+++ b/debug_mixed.py\n@@ -0,0 +1,33 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Test case 3 that failed\n+arr1d = xr.DataArray(np.arange(3), coords=[(\"x\", [0, 1, 2])])\n+arr2d = xr.DataArray(\n+    np.arange(12).reshape(3, 4),\n+    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n+)\n+data3 = xr.Dataset({\"a\": arr1d, \"b\": arr2d})\n+stacked3 = data3.to_stacked_array('v', sample_dims=['x'])\n+\n+print(\"Stacked array:\")\n+print(stacked3)\n+print(\"\\nCoordinates:\", list(stacked3.coords.keys()))\n+\n+# Check what happens when we select each variable\n+idx = stacked3.indexes['v']\n+level_number = idx._get_level_number(0)\n+variables = idx.levels[level_number]\n+variable_dim = idx.names[level_number]\n+\n+for k in variables:\n+    selected = stacked3.sel({variable_dim: k}).squeeze(drop=True)\n+    print(f\"\\nVariable '{k}' after selection and squeeze:\")\n+    print(f\"  Coords: {list(selected.coords.keys())}\")\n+    print(f\"  Can drop 'v'? {'v' in selected.coords}\")\n+    \n+    # Try safer approach\n+    if 'v' in selected.coords:\n+        print(\"  'v' is in coords, will drop it\")\n+    else:\n+        print(\"  'v' is not in coords, no need to drop\")\ndiff --git a/debug_stacking.py b/debug_stacking.py\nnew file mode 100644\nindex 00000000..daaea311\n--- /dev/null\n+++ b/debug_stacking.py\n@@ -0,0 +1,46 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Create the test case\n+arr = xr.DataArray(\n+    np.arange(3),\n+    coords=[(\"x\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr})\n+\n+# Stack the dataset\n+stacked = data.to_stacked_array('y', sample_dims=['x'])\n+print(\"Stacked array:\")\n+print(stacked)\n+print(\"\\nStacked array dimensions:\", stacked.dims)\n+print(\"\\nStacked array coordinates:\")\n+for coord in stacked.coords:\n+    print(f\"  {coord}: {stacked.coords[coord]}\")\n+print(\"\\nStacked array indexes:\")\n+for idx_name, idx in stacked.indexes.items():\n+    print(f\"  {idx_name}: {idx}\")\n+    if hasattr(idx, 'levels'):\n+        print(f\"    levels: {idx.levels}\")\n+        print(f\"    names: {idx.names}\")\n+\n+# Try to manually do what to_unstacked_dataset does\n+print(\"\\n\\nManual unstacking process:\")\n+idx = stacked.indexes['y']\n+level_number = idx._get_level_number(0)\n+variables = idx.levels[level_number]\n+variable_dim = idx.names[level_number]\n+print(f\"Level number: {level_number}\")\n+print(f\"Variables: {variables}\")\n+print(f\"Variable dim: {variable_dim}\")\n+\n+# Try selecting each variable\n+for k in variables:\n+    print(f\"\\nSelecting variable '{k}':\")\n+    selected = stacked.sel({variable_dim: k})\n+    print(f\"  Shape: {selected.shape}\")\n+    print(f\"  Dims: {selected.dims}\")\n+    print(f\"  Coords: {list(selected.coords.keys())}\")\n+    squeezed = selected.squeeze(drop=True)\n+    print(f\"  After squeeze - Shape: {squeezed.shape}\")\n+    print(f\"  After squeeze - Dims: {squeezed.dims}\")\n+    print(f\"  After squeeze - Coords: {list(squeezed.coords.keys())}\")\ndiff --git a/fix_unstacked.py b/fix_unstacked.py\nnew file mode 100644\nindex 00000000..3cf31a64\n--- /dev/null\n+++ b/fix_unstacked.py\n@@ -0,0 +1,35 @@\n+# Test the fix approach\n+import xarray as xr\n+import numpy as np\n+\n+# Create the test case\n+arr = xr.DataArray(\n+    np.arange(3),\n+    coords=[(\"x\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr})\n+\n+# Stack the dataset\n+stacked = data.to_stacked_array('y', sample_dims=['x'])\n+\n+# Simulate the fixed implementation\n+idx = stacked.indexes['y']\n+level_number = idx._get_level_number(0)\n+variables = idx.levels[level_number]\n+variable_dim = idx.names[level_number]\n+\n+# pull variables out of datarray\n+data_dict = {}\n+for k in variables:\n+    # Select the variable and squeeze\n+    selected = stacked.sel({variable_dim: k}).squeeze(drop=True)\n+    # Drop the stacked dimension coordinate\n+    data_dict[k] = selected.drop_vars('y')\n+\n+# unstacked dataset\n+unstacked = xr.Dataset(data_dict)\n+print(\"Unstacked dataset:\")\n+print(unstacked)\n+print(\"\\nOriginal dataset:\")\n+print(data)\n+print(\"\\nAre they identical?\", data.identical(unstacked))\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 00000000..abd476da\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,26 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Create the test case from the PR description\n+arr = xr.DataArray(\n+    np.arange(3),\n+    coords=[(\"x\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr})\n+print(\"Original dataset:\")\n+print(data)\n+print()\n+\n+# Stack the dataset\n+stacked = data.to_stacked_array('y', sample_dims=['x'])\n+print(\"Stacked array:\")\n+print(stacked)\n+print()\n+\n+# Try to unstack - this should fail according to the PR\n+try:\n+    unstacked = stacked.to_unstacked_dataset('y')\n+    print(\"Unstacked dataset:\")\n+    print(unstacked)\n+except Exception as e:\n+    print(f\"Error occurred: {type(e).__name__}: {e}\")\ndiff --git a/test_comprehensive.py b/test_comprehensive.py\nnew file mode 100644\nindex 00000000..e64bfa13\n--- /dev/null\n+++ b/test_comprehensive.py\n@@ -0,0 +1,41 @@\n+import xarray as xr\n+import numpy as np\n+\n+print(\"Test 1: Single dimension variables (original issue)\")\n+arr = xr.DataArray(\n+    np.arange(3),\n+    coords=[(\"x\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr})\n+stacked = data.to_stacked_array('y', sample_dims=['x'])\n+unstacked = stacked.to_unstacked_dataset('y')\n+print(f\"Test 1 passed: {data.identical(unstacked)}\")\n+\n+print(\"\\nTest 2: Multi-dimensional variables\")\n+arr2d = xr.DataArray(\n+    np.arange(12).reshape(3, 4),\n+    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n+)\n+data2 = xr.Dataset({\"a\": arr2d, \"b\": arr2d * 2})\n+stacked2 = data2.to_stacked_array('w', sample_dims=['x', 'z'])\n+unstacked2 = stacked2.to_unstacked_dataset('w')\n+print(f\"Test 2 passed: {data2.identical(unstacked2)}\")\n+\n+print(\"\\nTest 3: Mixed dimension variables\")\n+arr1d = xr.DataArray(np.arange(3), coords=[(\"x\", [0, 1, 2])])\n+arr2d = xr.DataArray(\n+    np.arange(12).reshape(3, 4),\n+    coords=[(\"x\", [0, 1, 2]), (\"z\", [10, 20, 30, 40])],\n+)\n+data3 = xr.Dataset({\"a\": arr1d, \"b\": arr2d})\n+stacked3 = data3.to_stacked_array('v', sample_dims=['x'])\n+unstacked3 = stacked3.to_unstacked_dataset('v')\n+print(f\"Test 3 passed: {data3.identical(unstacked3)}\")\n+\n+print(\"\\nTest 4: Single variable dataset\")\n+data4 = xr.Dataset({\"only_var\": arr})\n+stacked4 = data4.to_stacked_array('s', sample_dims=['x'])\n+unstacked4 = stacked4.to_unstacked_dataset('s')\n+print(f\"Test 4 passed: {data4.identical(unstacked4)}\")\n+\n+print(\"\\nAll tests passed!\")\ndiff --git a/test_correct_example.py b/test_correct_example.py\nnew file mode 100644\nindex 00000000..fa3829f8\n--- /dev/null\n+++ b/test_correct_example.py\n@@ -0,0 +1,23 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Test a simpler multi-dimensional case\n+arr = xr.DataArray(\n+    np.arange(6).reshape(2, 3),\n+    coords=[(\"x\", [\"a\", \"b\"]), (\"y\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"var1\": arr, \"var2\": arr * 2})\n+print(\"Original dataset:\")\n+print(data)\n+\n+# Stack with both dimensions as sample dims\n+stacked = data.to_stacked_array(\"z\", sample_dims=[\"x\", \"y\"])\n+print(\"\\nStacked array:\")\n+print(stacked)\n+\n+# Unstack\n+roundtripped = stacked.to_unstacked_dataset(dim=\"z\")\n+print(\"\\nRoundtripped dataset:\")\n+print(roundtripped)\n+\n+print(f\"\\nAre they identical? {data.identical(roundtripped)}\")\ndiff --git a/test_docstring_example.py b/test_docstring_example.py\nnew file mode 100644\nindex 00000000..c821d01a\n--- /dev/null\n+++ b/test_docstring_example.py\n@@ -0,0 +1,23 @@\n+import xarray as xr\n+import numpy as np\n+\n+# Test the example from the docstring\n+arr = xr.DataArray(\n+    np.arange(6).reshape(2, 3),\n+    coords=[(\"x\", [\"a\", \"b\"]), (\"y\", [0, 1, 2])],\n+)\n+data = xr.Dataset({\"a\": arr, \"b\": arr.isel(y=0)})\n+print(\"Original dataset:\")\n+print(data)\n+\n+stacked = data.to_stacked_array(\"z\", [\"y\"])\n+print(\"\\nStacked array:\")\n+print(stacked)\n+print(\"\\nStacked index:\")\n+print(stacked.indexes[\"z\"])\n+\n+roundtripped = stacked.to_unstacked_dataset(dim=\"z\")\n+print(\"\\nRoundtripped dataset:\")\n+print(roundtripped)\n+\n+print(f\"\\nAre they identical? {data.identical(roundtripped)}\")\ndiff --git a/xarray/core/dataarray.py b/xarray/core/dataarray.py\nindex b0df8749..bec726c4 100644\n--- a/xarray/core/dataarray.py\n+++ b/xarray/core/dataarray.py\n@@ -1961,7 +1961,8 @@ class DataArray(AbstractArray, DataWithCoords):\n         # pull variables out of datarray\n         data_dict = {}\n         for k in variables:\n-            data_dict[k] = self.sel({variable_dim: k}).squeeze(drop=True)\n+            arr = self.sel({variable_dim: k}).squeeze(drop=True)\n+            data_dict[k] = arr.drop_vars(dim) if dim in arr.coords else arr\n \n         # unstacked dataset\n         return Dataset(data_dict)"
+    }
+  ],
+  "instance_id": "pydata__xarray-4094"
+}

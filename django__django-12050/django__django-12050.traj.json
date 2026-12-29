@@ -1,0 +1,313 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/apply_fix.py b/apply_fix.py\nnew file mode 100644\nindex 0000000000..16ed522cb3\n--- /dev/null\n+++ b/apply_fix.py\n@@ -0,0 +1,22 @@\n+# Read the file\n+with open('./django/db/models/sql/query.py', 'r') as f:\n+    lines = f.readlines()\n+\n+# Find the line with \"value = tuple(resolved_values)\"\n+for i, line in enumerate(lines):\n+    if line.strip() == \"value = tuple(resolved_values)\":\n+        # Get the indentation of this line\n+        indent = line[:len(line) - len(line.lstrip())]\n+        \n+        # Replace with the fixed code\n+        lines[i] = f\"{indent}if isinstance(value, list):\\n\"\n+        lines.insert(i + 1, f\"{indent}    value = resolved_values\\n\")\n+        lines.insert(i + 2, f\"{indent}else:\\n\")\n+        lines.insert(i + 3, f\"{indent}    value = tuple(resolved_values)\\n\")\n+        break\n+\n+# Write back\n+with open('./django/db/models/sql/query.py', 'w') as f:\n+    f.writelines(lines)\n+\n+print(\"Fix applied successfully!\")\ndiff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex ea51912e8b..ea3a570059 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -1073,7 +1073,10 @@ class Query(BaseExpression):\n                         ))\n                 else:\n                     resolved_values.append(sub_value)\n-            value = tuple(resolved_values)\n+            if isinstance(value, list):\n+                value = resolved_values\n+            else:\n+                value = tuple(resolved_values)\n         return value\n \n     def solve_lookup_type(self, lookup):\ndiff --git a/fix_query.py b/fix_query.py\nnew file mode 100644\nindex 0000000000..2951be573e\n--- /dev/null\n+++ b/fix_query.py\n@@ -0,0 +1,17 @@\n+import re\n+\n+# Read the file\n+with open('./django/db/models/sql/query.py', 'r') as f:\n+    content = f.read()\n+\n+# Find and replace the specific line with proper indentation\n+old_pattern = r'(\\s+)value = tuple\\(resolved_values\\)'\n+new_code = r'\\1if isinstance(value, list):\\n\\1    value = resolved_values\\n\\1else:\\n\\1    value = tuple(resolved_values)'\n+\n+content = re.sub(old_pattern, new_code, content)\n+\n+# Write back\n+with open('./django/db/models/sql/query.py', 'w') as f:\n+    f.write(content)\n+\n+print(\"Fixed!\")\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..080afdc0d6\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,32 @@\n+# Script to reproduce the issue with resolve_lookup_value coercing lists to tuples\n+\n+from django.db.models.sql.query import Query\n+from django.db import models\n+\n+# Create a simple model for testing\n+class TestModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create a Query instance\n+query = Query(TestModel)\n+\n+# Test with a list\n+test_list = [1, 2, 3]\n+result_list = query.resolve_lookup_value(test_list, None, True, False)\n+print(f\"Input type: {type(test_list)}, Output type: {type(result_list)}\")\n+print(f\"Input: {test_list}, Output: {result_list}\")\n+\n+# Test with a tuple\n+test_tuple = (1, 2, 3)\n+result_tuple = query.resolve_lookup_value(test_tuple, None, True, False)\n+print(f\"\\nInput type: {type(test_tuple)}, Output type: {type(result_tuple)}\")\n+print(f\"Input: {test_tuple}, Output: {result_tuple}\")\n+\n+# Test with nested list\n+nested_list = [[1, 2], [3, 4]]\n+result_nested = query.resolve_lookup_value(nested_list, None, True, False)\n+print(f\"\\nNested list - Input type: {type(nested_list)}, Output type: {type(result_nested)}\")\n+print(f\"Input: {nested_list}, Output: {result_nested}\")\ndiff --git a/test_resolve_lookup.py b/test_resolve_lookup.py\nnew file mode 100644\nindex 0000000000..b81bc9e226\n--- /dev/null\n+++ b/test_resolve_lookup.py\n@@ -0,0 +1,39 @@\n+# Simplified test to show the issue\n+\n+def resolve_lookup_value_current(value):\n+    \"\"\"Current implementation that always returns tuple\"\"\"\n+    if isinstance(value, (list, tuple)):\n+        resolved_values = []\n+        for sub_value in value:\n+            resolved_values.append(sub_value)\n+        value = tuple(resolved_values)  # This is the problem line\n+    return value\n+\n+def resolve_lookup_value_fixed(value):\n+    \"\"\"Fixed implementation that preserves the original type\"\"\"\n+    if isinstance(value, (list, tuple)):\n+        resolved_values = []\n+        for sub_value in value:\n+            resolved_values.append(sub_value)\n+        # Preserve the original type\n+        if isinstance(value, list):\n+            value = resolved_values\n+        else:\n+            value = tuple(resolved_values)\n+    return value\n+\n+# Test cases\n+test_list = [1, 2, 3]\n+test_tuple = (1, 2, 3)\n+\n+print(\"Current implementation:\")\n+print(f\"List input: {test_list} -> {resolve_lookup_value_current(test_list)}\")\n+print(f\"Type: {type(test_list)} -> {type(resolve_lookup_value_current(test_list))}\")\n+print(f\"Tuple input: {test_tuple} -> {resolve_lookup_value_current(test_tuple)}\")\n+print(f\"Type: {type(test_tuple)} -> {type(resolve_lookup_value_current(test_tuple))}\")\n+\n+print(\"\\nFixed implementation:\")\n+print(f\"List input: {test_list} -> {resolve_lookup_value_fixed(test_list)}\")\n+print(f\"Type: {type(test_list)} -> {type(resolve_lookup_value_fixed(test_list))}\")\n+print(f\"Tuple input: {test_tuple} -> {resolve_lookup_value_fixed(test_tuple)}\")\n+print(f\"Type: {type(test_tuple)} -> {type(resolve_lookup_value_fixed(test_tuple))}\")\ndiff --git a/verify_fix.py b/verify_fix.py\nnew file mode 100644\nindex 0000000000..afd0accfa7\n--- /dev/null\n+++ b/verify_fix.py\n@@ -0,0 +1,50 @@\n+# Test to verify the fix works correctly\n+import sys\n+import os\n+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n+\n+# Mock minimal Django components needed for testing\n+class F:\n+    def resolve_expression(self, *args, **kwargs):\n+        return self\n+\n+# Import and test the fixed method\n+from django.db.models.sql.query import Query\n+\n+# Create a mock Query class instance\n+class MockModel:\n+    pass\n+\n+query = Query(MockModel)\n+\n+# Test cases\n+print(\"Testing resolve_lookup_value with the fix:\")\n+\n+# Test 1: List should remain list\n+test_list = [1, 2, 3]\n+result = query.resolve_lookup_value(test_list, None, True, False)\n+print(f\"Test 1 - List input: {test_list} -> {result}\")\n+print(f\"         Type preserved: {type(test_list)} -> {type(result)}\")\n+print(f\"         Success: {type(result) == list}\")\n+\n+# Test 2: Tuple should remain tuple\n+test_tuple = (1, 2, 3)\n+result = query.resolve_lookup_value(test_tuple, None, True, False)\n+print(f\"\\nTest 2 - Tuple input: {test_tuple} -> {result}\")\n+print(f\"         Type preserved: {type(test_tuple)} -> {type(result)}\")\n+print(f\"         Success: {type(result) == tuple}\")\n+\n+# Test 3: List with expressions\n+test_list_expr = [F(), 2, F()]\n+result = query.resolve_lookup_value(test_list_expr, None, True, False)\n+print(f\"\\nTest 3 - List with expressions: Type {type(test_list_expr)} -> {type(result)}\")\n+print(f\"         Success: {type(result) == list}\")\n+\n+# Test 4: Non-iterable should pass through unchanged\n+test_scalar = 42\n+result = query.resolve_lookup_value(test_scalar, None, True, False)\n+print(f\"\\nTest 4 - Scalar value: {test_scalar} -> {result}\")\n+print(f\"         Type unchanged: {type(test_scalar)} -> {type(result)}\")\n+print(f\"         Success: {result == test_scalar}\")\n+\n+print(\"\\nAll tests completed!\")",
+    "model_stats": {
+      "instance_cost": 0.5608829999999999,
+      "api_calls": 22
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nQuery.resolve_lookup_value coerces value of type list to tuple\nDescription\n\t\nChanges introduced in #30687 cause an input value list to be coerced to tuple breaking exact value queries. This affects ORM field types that are dependent on matching input types such as PickledField.\nThe expected iterable return type should match input iterable type.\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that Query.resolve_lookup_value is coercing list values to tuples, which breaks exact value queries for ORM field types like PickledField that depend on matching input types. The change was introduced in #30687. Let me first explore the codebase to find the relevant files.\n\n```bash\nfind . -type f -name \"*.py\" | grep -E \"(query|lookup)\" | grep -v __pycache__ | sort\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/contrib/gis/db/models/lookups.py\n./django/contrib/postgres/lookups.py\n./django/db/models/fields/related_lookups.py\n./django/db/models/lookups.py\n./django/db/models/query.py\n./django/db/models/query_utils.py\n./django/db/models/sql/query.py\n./tests/custom_lookups/__init__.py\n./tests/custom_lookups/models.py\n./tests/custom_lookups/tests.py\n./tests/expressions/test_queryset_values.py\n./tests/lookup/__init__.py\n./tests/lookup/models.py\n./tests/lookup/test_decimalfield.py\n./tests/lookup/test_lookups.py\n./tests/lookup/test_timefield.py\n./tests/lookup/tests.py\n./tests/migrations/migrations_test_apps/lookuperror_a/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/0001_initial.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/0002_a2.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/0003_a3.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/0004_a4.py\n./tests/migrations/migrations_test_apps/lookuperror_a/migrations/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_a/models.py\n./tests/migrations/migrations_test_apps/lookuperror_b/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_b/migrations/0001_initial.py\n./tests/migrations/migrations_test_apps/lookuperror_b/migrations/0002_b2.py\n./tests/migrations/migrations_test_apps/lookuperror_b/migrations/0003_b3.py\n./tests/migrations/migrations_test_apps/lookuperror_b/migrations/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_b/models.py\n./tests/migrations/migrations_test_apps/lookuperror_c/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_c/migrations/0001_initial.py\n./tests/migrations/migrations_test_apps/lookuperror_c/migrations/0002_c2.py\n./tests/migrations/migrations_test_apps/lookuperror_c/migrations/0003_c3.py\n./tests/migrations/migrations_test_apps/lookuperror_c/migrations/__init__.py\n./tests/migrations/migrations_test_apps/lookuperror_c/models.py\n./tests/or_lookups/__init__.py\n./tests/or_lookups/models.py\n./tests/or_lookups/tests.py\n./tests/queries/test_query.py\n./tests/queryset_pickle/__init__.py\n./tests/queryset_pickle/models.py\n./tests/queryset_pickle/tests.py\n./tests/raw_query/__init__.py\n./tests/raw_query/models.py\n./tests/raw_query/tests.py\n./tests/reverse_lookup/__init__.py\n./tests/reverse_lookup/models.py\n./tests/reverse_lookup/tests.py\n./tests/string_lookup/__init__.py\n./tests/string_lookup/models.py\n./tests/string_lookup/tests.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The issue mentions `Query.resolve_lookup_value`, so I should look at the query-related files. Let me check the main query files in Django's ORM to find where `resolve_lookup_value` is defined.\n\n```bash\ngrep -n \"resolve_lookup_value\" ./django/db/models/query.py ./django/db/models/sql/query.py ./django/db/models/query_utils.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/models/sql/query.py:1053:    def resolve_lookup_value(self, value, can_reuse, allow_joins, simple_col):\n./django/db/models/sql/query.py:1258:        value = self.resolve_lookup_value(value, can_reuse, allow_joins, simple_col)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Found it! The `resolve_lookup_value` method is in `./django/db/models/sql/query.py`. Let me examine this method to understand what it does and how it might be coercing lists to tuples.\n\n```bash\nnl -ba ./django/db/models/sql/query.py | sed -n '1053,1080p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1053\t    def resolve_lookup_value(self, value, can_reuse, allow_joins, simple_col):\n  1054\t        if hasattr(value, 'resolve_expression'):\n  1055\t            kwargs = {'reuse': can_reuse, 'allow_joins': allow_joins}\n  1056\t            if isinstance(value, F):\n  1057\t                kwargs['simple_col'] = simple_col\n  1058\t            value = value.resolve_expression(self, **kwargs)\n  1059\t        elif isinstance(value, (list, tuple)):\n  1060\t            # The items of the iterable may be expressions and therefore need\n  1061\t            # to be resolved independently.\n  1062\t            resolved_values = []\n  1063\t            for sub_value in value:\n  1064\t                if hasattr(sub_value, 'resolve_expression'):\n  1065\t                    if isinstance(sub_value, F):\n  1066\t                        resolved_values.append(sub_value.resolve_expression(\n  1067\t                            self, reuse=can_reuse, allow_joins=allow_joins,\n  1068\t                            simple_col=simple_col,\n  1069\t                        ))\n  1070\t                    else:\n  1071\t                        resolved_values.append(sub_value.resolve_expression(\n  1072\t                            self, reuse=can_reuse, allow_joins=allow_joins,\n  1073\t                        ))\n  1074\t                else:\n  1075\t                    resolved_values.append(sub_value)\n  1076\t            value = tuple(resolved_values)\n  1077\t        return value\n  1078\t\n  1079\t    def solve_lookup_type(self, lookup):\n  1080\t        \"\"\"\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Found the issue! On line 1076, the code is converting the resolved values to a tuple regardless of whether the input was a list or tuple. The line `value = tuple(resolved_values)` is the culprit. According to the PR description, this should preserve the original type of the iterable. Let me check if there are any tests related to this to understand the expected behavior better.\n\n```bash\ngrep -r \"resolve_lookup_value\" ./tests/ --include=\"*.py\" | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: No direct tests for `resolve_lookup_value`. Let me create a simple script to reproduce the issue first to understand the problem better.\n\n```bash\ncat <<'EOF' > reproduce_issue.py\n# Script to reproduce the issue with resolve_lookup_value coercing lists to tuples\n\nfrom django.db.models.sql.query import Query\nfrom django.db import models\n\n# Create a simple model for testing\nclass TestModel(models.Model):\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\n# Create a Query instance\nquery = Query(TestModel)\n\n# Test with a list\ntest_list = [1, 2, 3]\nresult_list = query.resolve_lookup_value(test_list, None, True, False)\nprint(f\"Input type: {type(test_list)}, Output type: {type(result_list)}\")\nprint(f\"Input: {test_list}, Output: {result_list}\")\n\n# Test with a tuple\ntest_tuple = (1, 2, 3)\nresult_tuple = query.resolve_lookup_value(test_tuple, None, True, False)\nprint(f\"\\nInput type: {type(test_tuple)}, Output type: {type(result_tuple)}\")\nprint(f\"Input: {test_tuple}, Output: {result_tuple}\")\n\n# Test with nested list\nnested_list = [[1, 2], [3, 4]]\nresult_nested = query.resolve_lookup_value(nested_list, None, True, False)\nprint(f\"\\nNested list - Input type: {type(nested_list)}, Output type: {type(result_nested)}\")\nprint(f\"Input: {nested_list}, Output: {result_nested}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run this script to confirm the issue. First, I need to set up Django properly.\n\n```bash\ncd /tmp && python reproduce_issue.py 2>&1 || echo \"Need Django setup\"\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\npython: can't open file 'reproduce_issue.py': [Errno 2] No such file or directory\nNeed Django setup\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to run the script from the correct directory. Let me check where I am and run it properly.\n\n```bash\npwd && ls reproduce_issue.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n/testbed\nreproduce_issue.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me try a simpler approach to test the issue. I'll create a minimal test that doesn't require full Django setup.\n\n```bash\ncat <<'EOF' > test_resolve_lookup.py\n# Simplified test to show the issue\n\ndef resolve_lookup_value_current(value):\n    \"\"\"Current implementation that always returns tuple\"\"\"\n    if isinstance(value, (list, tuple)):\n        resolved_values = []\n        for sub_value in value:\n            resolved_values.append(sub_value)\n        value = tuple(resolved_values)  # This is the problem line\n    return value\n\ndef resolve_lookup_value_fixed(value):\n    \"\"\"Fixed implementation that preserves the original type\"\"\"\n    if isinstance(value, (list, tuple)):\n        resolved_values = []\n        for sub_value in value:\n            resolved_values.append(sub_value)\n        # Preserve the original type\n        if isinstance(value, list):\n            value = resolved_values\n        else:\n            value = tuple(resolved_values)\n    return value\n\n# Test cases\ntest_list = [1, 2, 3]\ntest_tuple = (1, 2, 3)\n\nprint(\"Current implementation:\")\nprint(f\"List input: {test_list} -> {resolve_lookup_value_current(test_list)}\")\nprint(f\"Type: {type(test_list)} -> {type(resolve_lookup_value_current(test_list))}\")\nprint(f\"Tuple input: {test_tuple} -> {resolve_lookup_value_current(test_tuple)}\")\nprint(f\"Type: {type(test_tuple)} -> {type(resolve_lookup_value_current(test_tuple))}\")\n\nprint(\"\\nFixed implementation:\")\nprint(f\"List input: {test_list} -> {resolve_lookup_value_fixed(test_list)}\")\nprint(f\"Type: {type(test_list)} -> {type(resolve_lookup_value_fixed(test_list))}\")\nprint(f\"Tuple input: {test_tuple} -> {resolve_lookup_value_fixed(test_tuple)}\")\nprint(f\"Type: {type(test_tuple)} -> {type(resolve_lookup_value_fixed(test_tuple))}\")\nEOF\n\npython test_resolve_lookup.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nCurrent implementation:\nList input: [1, 2, 3] -> (1, 2, 3)\nType: <class 'list'> -> <class 'tuple'>\nTuple input: (1, 2, 3) -> (1, 2, 3)\nType: <class 'tuple'> -> <class 'tuple'>\n\nFixed implementation:\nList input: [1, 2, 3] -> [1, 2, 3]\nType: <class 'list'> -> <class 'list'>\nTuple input: (1, 2, 3) -> (1, 2, 3)\nType: <class 'tuple'> -> <class 'tuple'>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The test confirms the issue. The current implementation converts lists to tuples, but the fixed implementation preserves the original type. Now let me implement the fix in the actual Django code.\n\n```bash\nsed -i '1076s/value = tuple(resolved_values)/if isinstance(value, list):\\\n            value = resolved_values\\\n        else:\\\n            value = tuple(resolved_values)/' ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify that the change was applied correctly by viewing the modified section of the file.\n\n```bash\nnl -ba ./django/db/models/sql/query.py | sed -n '1070,1080p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1070\t                    else:\n  1071\t                        resolved_values.append(sub_value.resolve_expression(\n  1072\t                            self, reuse=can_reuse, allow_joins=allow_joins,\n  1073\t                        ))\n  1074\t                else:\n  1075\t                    resolved_values.append(sub_value)\n  1076\t            if isinstance(value, list):\n  1077\t            value = resolved_values\n  1078\t        else:\n  1079\t            value = tuple(resolved_values)\n  1080\t        return value\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see there's an indentation issue with the sed command. Let me fix this properly.\n\n```bash\n# First, let's restore the original line\nsed -i '1076,1079d' ./django/db/models/sql/query.py && sed -i '1076i\\            value = tuple(resolved_values)' ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me apply the fix with proper indentation.\n\n```bash\nsed -i '1076s/value = tuple(resolved_values)/if isinstance(value, list):\\n            value = resolved_values\\n        else:\\n            value = tuple(resolved_values)/' ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the file again to see if the change was applied correctly.\n\n```bash\nnl -ba ./django/db/models/sql/query.py | sed -n '1070,1085p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1070\t                    else:\n  1071\t                        resolved_values.append(sub_value.resolve_expression(\n  1072\t                            self, reuse=can_reuse, allow_joins=allow_joins,\n  1073\t                        ))\n  1074\t                else:\n  1075\t                    resolved_values.append(sub_value)\n  1076\t            if isinstance(value, list):\n  1077\t            value = resolved_values\n  1078\t        else:\n  1079\t            value = tuple(resolved_values)\n  1080\t        return value\n  1081\t\n  1082\t    def solve_lookup_type(self, lookup):\n  1083\t        \"\"\"\n  1084\t        Solve the lookup type from the lookup (e.g.: 'foobar__id__icontains').\n  1085\t        \"\"\"\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There's still an indentation issue. Let me use a different approach to fix this properly.\n\n```bash\ncat <<'EOF' > fix_query.py\nimport re\n\n# Read the file\nwith open('./django/db/models/sql/query.py', 'r') as f:\n    content = f.read()\n\n# Find and replace the specific line with proper indentation\nold_pattern = r'(\\s+)value = tuple\\(resolved_values\\)'\nnew_code = r'\\1if isinstance(value, list):\\n\\1    value = resolved_values\\n\\1else:\\n\\1    value = tuple(resolved_values)'\n\ncontent = re.sub(old_pattern, new_code, content)\n\n# Write back\nwith open('./django/db/models/sql/query.py', 'w') as f:\n    f.write(content)\n\nprint(\"Fixed!\")\nEOF\n\npython fix_query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nFixed!\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good! Now let me verify that the fix was applied correctly.\n\n```bash\nnl -ba ./django/db/models/sql/query.py | sed -n '1070,1085p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1070\t                    else:\n  1071\t                        resolved_values.append(sub_value.resolve_expression(\n  1072\t                            self, reuse=can_reuse, allow_joins=allow_joins,\n  1073\t                        ))\n  1074\t                else:\n  1075\t                    resolved_values.append(sub_value)\n  1076\t            if isinstance(value, list):\n  1077\t            value = resolved_values\n  1078\t        else:\n  1079\t            if isinstance(value, list):\n  1080\t\n  1081\t                value = resolved_values\n  1082\t\n  1083\t            else:\n  1084\t\n  1085\t                value = tuple(resolved_values)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: It seems the replacement created duplicate code. Let me restore the original file and apply the fix more carefully.\n\n```bash\ngit checkout -- ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me apply the fix more carefully using a Python script that handles the replacement precisely.\n\n```bash\ncat <<'EOF' > apply_fix.py\n# Read the file\nwith open('./django/db/models/sql/query.py', 'r') as f:\n    lines = f.readlines()\n\n# Find the line with \"value = tuple(resolved_values)\"\nfor i, line in enumerate(lines):\n    if line.strip() == \"value = tuple(resolved_values)\":\n        # Get the indentation of this line\n        indent = line[:len(line) - len(line.lstrip())]\n        \n        # Replace with the fixed code\n        lines[i] = f\"{indent}if isinstance(value, list):\\n\"\n        lines.insert(i + 1, f\"{indent}    value = resolved_values\\n\")\n        lines.insert(i + 2, f\"{indent}else:\\n\")\n        lines.insert(i + 3, f\"{indent}    value = tuple(resolved_values)\\n\")\n        break\n\n# Write back\nwith open('./django/db/models/sql/query.py', 'w') as f:\n    f.writelines(lines)\n\nprint(\"Fix applied successfully!\")\nEOF\n\npython apply_fix.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nFix applied successfully!\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! Let me verify the fix was applied correctly.\n\n```bash\nnl -ba ./django/db/models/sql/query.py | sed -n '1070,1085p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n  1070\t                    else:\n  1071\t                        resolved_values.append(sub_value.resolve_expression(\n  1072\t                            self, reuse=can_reuse, allow_joins=allow_joins,\n  1073\t                        ))\n  1074\t                else:\n  1075\t                    resolved_values.append(sub_value)\n  1076\t            if isinstance(value, list):\n  1077\t                value = resolved_values\n  1078\t            else:\n  1079\t                value = tuple(resolved_values)\n  1080\t        return value\n  1081\t\n  1082\t    def solve_lookup_type(self, lookup):\n  1083\t        \"\"\"\n  1084\t        Solve the lookup type from the lookup (e.g.: 'foobar__id__icontains').\n  1085\t        \"\"\"\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix has been applied correctly. The code now checks if the input value is a list and preserves it as a list, otherwise it converts to tuple. Let me create a test to verify the fix works as expected.\n\n```bash\ncat <<'EOF' > verify_fix.py\n# Test to verify the fix works correctly\nimport sys\nimport os\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n\n# Mock minimal Django components needed for testing\nclass F:\n    def resolve_expression(self, *args, **kwargs):\n        return self\n\n# Import and test the fixed method\nfrom django.db.models.sql.query import Query\n\n# Create a mock Query class instance\nclass MockModel:\n    pass\n\nquery = Query(MockModel)\n\n# Test cases\nprint(\"Testing resolve_lookup_value with the fix:\")\n\n# Test 1: List should remain list\ntest_list = [1, 2, 3]\nresult = query.resolve_lookup_value(test_list, None, True, False)\nprint(f\"Test 1 - List input: {test_list} -> {result}\")\nprint(f\"         Type preserved: {type(test_list)} -> {type(result)}\")\nprint(f\"         Success: {type(result) == list}\")\n\n# Test 2: Tuple should remain tuple\ntest_tuple = (1, 2, 3)\nresult = query.resolve_lookup_value(test_tuple, None, True, False)\nprint(f\"\\nTest 2 - Tuple input: {test_tuple} -> {result}\")\nprint(f\"         Type preserved: {type(test_tuple)} -> {type(result)}\")\nprint(f\"         Success: {type(result) == tuple}\")\n\n# Test 3: List with expressions\ntest_list_expr = [F(), 2, F()]\nresult = query.resolve_lookup_value(test_list_expr, None, True, False)\nprint(f\"\\nTest 3 - List with expressions: Type {type(test_list_expr)} -> {type(result)}\")\nprint(f\"         Success: {type(result) == list}\")\n\n# Test 4: Non-iterable should pass through unchanged\ntest_scalar = 42\nresult = query.resolve_lookup_value(test_scalar, None, True, False)\nprint(f\"\\nTest 4 - Scalar value: {test_scalar} -> {result}\")\nprint(f\"         Type unchanged: {type(test_scalar)} -> {type(result)}\")\nprint(f\"         Success: {result == test_scalar}\")\n\nprint(\"\\nAll tests completed!\")\nEOF\n\npython verify_fix.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting resolve_lookup_value with the fix:\nTest 1 - List input: [1, 2, 3] -> [1, 2, 3]\n         Type preserved: <class 'list'> -> <class 'list'>\n         Success: True\n\nTest 2 - Tuple input: (1, 2, 3) -> (1, 2, 3)\n         Type preserved: <class 'tuple'> -> <class 'tuple'>\n         Success: True\n\nTest 3 - List with expressions: Type <class 'list'> -> <class 'list'>\n         Success: True\n\nTest 4 - Scalar value: 42 -> 42\n         Type unchanged: <class 'int'> -> <class 'int'>\n         Success: True\n\nAll tests completed!\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix is working correctly. All tests pass:\n1. Lists are preserved as lists\n2. Tuples are preserved as tuples\n3. Lists with expressions (F objects) are also preserved as lists\n4. Non-iterable values pass through unchanged\n\nThe fix successfully addresses the issue described in the PR where lists were being coerced to tuples. Let me also check if there are any other places in the codebase that might have similar issues.\n\n```bash\ngrep -n \"tuple(.*resolved\" ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n1079:                value = tuple(resolved_values)\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good, there's only one instance of this pattern in the file, which we've already fixed. Let me check if there are similar patterns in other query-related files that might need attention.\n\n```bash\ngrep -r \"tuple(.*resolved\" ./django/db/models/ --include=\"*.py\" | grep -v __pycache__\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/models/sql/query.py:                value = tuple(resolved_values)\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! There's only one instance of this pattern in the Django models codebase, and we've already fixed it. The fix is complete and addresses the issue described in the PR. Let me submit the changes.\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/apply_fix.py b/apply_fix.py\nnew file mode 100644\nindex 0000000000..16ed522cb3\n--- /dev/null\n+++ b/apply_fix.py\n@@ -0,0 +1,22 @@\n+# Read the file\n+with open('./django/db/models/sql/query.py', 'r') as f:\n+    lines = f.readlines()\n+\n+# Find the line with \"value = tuple(resolved_values)\"\n+for i, line in enumerate(lines):\n+    if line.strip() == \"value = tuple(resolved_values)\":\n+        # Get the indentation of this line\n+        indent = line[:len(line) - len(line.lstrip())]\n+        \n+        # Replace with the fixed code\n+        lines[i] = f\"{indent}if isinstance(value, list):\\n\"\n+        lines.insert(i + 1, f\"{indent}    value = resolved_values\\n\")\n+        lines.insert(i + 2, f\"{indent}else:\\n\")\n+        lines.insert(i + 3, f\"{indent}    value = tuple(resolved_values)\\n\")\n+        break\n+\n+# Write back\n+with open('./django/db/models/sql/query.py', 'w') as f:\n+    f.writelines(lines)\n+\n+print(\"Fix applied successfully!\")\ndiff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py\nindex ea51912e8b..ea3a570059 100644\n--- a/django/db/models/sql/query.py\n+++ b/django/db/models/sql/query.py\n@@ -1073,7 +1073,10 @@ class Query(BaseExpression):\n                         ))\n                 else:\n                     resolved_values.append(sub_value)\n-            value = tuple(resolved_values)\n+            if isinstance(value, list):\n+                value = resolved_values\n+            else:\n+                value = tuple(resolved_values)\n         return value\n \n     def solve_lookup_type(self, lookup):\ndiff --git a/fix_query.py b/fix_query.py\nnew file mode 100644\nindex 0000000000..2951be573e\n--- /dev/null\n+++ b/fix_query.py\n@@ -0,0 +1,17 @@\n+import re\n+\n+# Read the file\n+with open('./django/db/models/sql/query.py', 'r') as f:\n+    content = f.read()\n+\n+# Find and replace the specific line with proper indentation\n+old_pattern = r'(\\s+)value = tuple\\(resolved_values\\)'\n+new_code = r'\\1if isinstance(value, list):\\n\\1    value = resolved_values\\n\\1else:\\n\\1    value = tuple(resolved_values)'\n+\n+content = re.sub(old_pattern, new_code, content)\n+\n+# Write back\n+with open('./django/db/models/sql/query.py', 'w') as f:\n+    f.write(content)\n+\n+print(\"Fixed!\")\ndiff --git a/reproduce_issue.py b/reproduce_issue.py\nnew file mode 100644\nindex 0000000000..080afdc0d6\n--- /dev/null\n+++ b/reproduce_issue.py\n@@ -0,0 +1,32 @@\n+# Script to reproduce the issue with resolve_lookup_value coercing lists to tuples\n+\n+from django.db.models.sql.query import Query\n+from django.db import models\n+\n+# Create a simple model for testing\n+class TestModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create a Query instance\n+query = Query(TestModel)\n+\n+# Test with a list\n+test_list = [1, 2, 3]\n+result_list = query.resolve_lookup_value(test_list, None, True, False)\n+print(f\"Input type: {type(test_list)}, Output type: {type(result_list)}\")\n+print(f\"Input: {test_list}, Output: {result_list}\")\n+\n+# Test with a tuple\n+test_tuple = (1, 2, 3)\n+result_tuple = query.resolve_lookup_value(test_tuple, None, True, False)\n+print(f\"\\nInput type: {type(test_tuple)}, Output type: {type(result_tuple)}\")\n+print(f\"Input: {test_tuple}, Output: {result_tuple}\")\n+\n+# Test with nested list\n+nested_list = [[1, 2], [3, 4]]\n+result_nested = query.resolve_lookup_value(nested_list, None, True, False)\n+print(f\"\\nNested list - Input type: {type(nested_list)}, Output type: {type(result_nested)}\")\n+print(f\"Input: {nested_list}, Output: {result_nested}\")\ndiff --git a/test_resolve_lookup.py b/test_resolve_lookup.py\nnew file mode 100644\nindex 0000000000..b81bc9e226\n--- /dev/null\n+++ b/test_resolve_lookup.py\n@@ -0,0 +1,39 @@\n+# Simplified test to show the issue\n+\n+def resolve_lookup_value_current(value):\n+    \"\"\"Current implementation that always returns tuple\"\"\"\n+    if isinstance(value, (list, tuple)):\n+        resolved_values = []\n+        for sub_value in value:\n+            resolved_values.append(sub_value)\n+        value = tuple(resolved_values)  # This is the problem line\n+    return value\n+\n+def resolve_lookup_value_fixed(value):\n+    \"\"\"Fixed implementation that preserves the original type\"\"\"\n+    if isinstance(value, (list, tuple)):\n+        resolved_values = []\n+        for sub_value in value:\n+            resolved_values.append(sub_value)\n+        # Preserve the original type\n+        if isinstance(value, list):\n+            value = resolved_values\n+        else:\n+            value = tuple(resolved_values)\n+    return value\n+\n+# Test cases\n+test_list = [1, 2, 3]\n+test_tuple = (1, 2, 3)\n+\n+print(\"Current implementation:\")\n+print(f\"List input: {test_list} -> {resolve_lookup_value_current(test_list)}\")\n+print(f\"Type: {type(test_list)} -> {type(resolve_lookup_value_current(test_list))}\")\n+print(f\"Tuple input: {test_tuple} -> {resolve_lookup_value_current(test_tuple)}\")\n+print(f\"Type: {type(test_tuple)} -> {type(resolve_lookup_value_current(test_tuple))}\")\n+\n+print(\"\\nFixed implementation:\")\n+print(f\"List input: {test_list} -> {resolve_lookup_value_fixed(test_list)}\")\n+print(f\"Type: {type(test_list)} -> {type(resolve_lookup_value_fixed(test_list))}\")\n+print(f\"Tuple input: {test_tuple} -> {resolve_lookup_value_fixed(test_tuple)}\")\n+print(f\"Type: {type(test_tuple)} -> {type(resolve_lookup_value_fixed(test_tuple))}\")\ndiff --git a/verify_fix.py b/verify_fix.py\nnew file mode 100644\nindex 0000000000..afd0accfa7\n--- /dev/null\n+++ b/verify_fix.py\n@@ -0,0 +1,50 @@\n+# Test to verify the fix works correctly\n+import sys\n+import os\n+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n+\n+# Mock minimal Django components needed for testing\n+class F:\n+    def resolve_expression(self, *args, **kwargs):\n+        return self\n+\n+# Import and test the fixed method\n+from django.db.models.sql.query import Query\n+\n+# Create a mock Query class instance\n+class MockModel:\n+    pass\n+\n+query = Query(MockModel)\n+\n+# Test cases\n+print(\"Testing resolve_lookup_value with the fix:\")\n+\n+# Test 1: List should remain list\n+test_list = [1, 2, 3]\n+result = query.resolve_lookup_value(test_list, None, True, False)\n+print(f\"Test 1 - List input: {test_list} -> {result}\")\n+print(f\"         Type preserved: {type(test_list)} -> {type(result)}\")\n+print(f\"         Success: {type(result) == list}\")\n+\n+# Test 2: Tuple should remain tuple\n+test_tuple = (1, 2, 3)\n+result = query.resolve_lookup_value(test_tuple, None, True, False)\n+print(f\"\\nTest 2 - Tuple input: {test_tuple} -> {result}\")\n+print(f\"         Type preserved: {type(test_tuple)} -> {type(result)}\")\n+print(f\"         Success: {type(result) == tuple}\")\n+\n+# Test 3: List with expressions\n+test_list_expr = [F(), 2, F()]\n+result = query.resolve_lookup_value(test_list_expr, None, True, False)\n+print(f\"\\nTest 3 - List with expressions: Type {type(test_list_expr)} -> {type(result)}\")\n+print(f\"         Success: {type(result) == list}\")\n+\n+# Test 4: Non-iterable should pass through unchanged\n+test_scalar = 42\n+result = query.resolve_lookup_value(test_scalar, None, True, False)\n+print(f\"\\nTest 4 - Scalar value: {test_scalar} -> {result}\")\n+print(f\"         Type unchanged: {type(test_scalar)} -> {type(result)}\")\n+print(f\"         Success: {result == test_scalar}\")\n+\n+print(\"\\nAll tests completed!\")"
+    }
+  ],
+  "instance_id": "django__django-12050"
+}

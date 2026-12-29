@@ -1,0 +1,263 @@
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 000000000..272811467
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,38 @@
++import numpy as np
++from sklearn.metrics.cluster import fowlkes_mallows_score
++import warnings
++
++# Create a realistic scenario that demonstrates the fix
++print("Creating a scenario that would cause int32 overflow:")
++
++# Create labels that result in large but valid pk, qk values
++n = 70000
++labels_true = np.array([0] * 35000 + [1] * 35000)
++labels_pred = np.array([0] * 35000 + [1] * 35000)
++# Add some disagreement
++labels_pred[:100] = 1
++labels_pred[35000:35100] = 0
++
++# Test with the actual function
++print("\nTesting fowlkes_mallows_score:")
++with warnings.catch_warnings(record=True) as w:
++    warnings.simplefilter("always")
++    score = fowlkes_mallows_score(labels_true, labels_pred)
++    print(f"Score: {score}")
++    if w:
++        print(f"Warnings: {len(w)}")
++        for warning in w:
++            print(f"  - {warning.message}")
++    else:
++        print("No warnings - fix is working!")
++
++# Let's also verify the mathematical equivalence
++print("\nVerifying mathematical equivalence:")
++# For any positive values a, b, c:
++# a / sqrt(b * c) = sqrt(a/b) * sqrt(a/c)
++a, b, c = 100.0, 25.0, 16.0
++result1 = a / np.sqrt(b * c)
++result2 = np.sqrt(a / b) * np.sqrt(a / c)
++print(f"a / sqrt(b * c) = {result1}")
++print(f"sqrt(a/b) * sqrt(a/c) = {result2}")
++print(f"Difference: {abs(result1 - result2)}")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..44caf35c8
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,30 @@
++import numpy as np
++from sklearn.metrics.cluster import fowlkes_mallows_score
++
++# Create labels that will result in large pk and qk values
++n_samples = 100000
++n_clusters = 1000
++
++# Create labels with many clusters to get large pk and qk
++labels_true = np.repeat(np.arange(n_clusters), n_samples // n_clusters)
++labels_pred = np.repeat(np.arange(n_clusters), n_samples // n_clusters)
++
++# Shuffle one of them slightly to make them not identical
++np.random.seed(42)
++labels_pred[:1000] = np.random.randint(0, n_clusters, 1000)
++
++print("Testing fowlkes_mallows_score with large values...")
++try:
++    score = fowlkes_mallows_score(labels_true, labels_pred)
++    print(f"Score: {score}")
++except Exception as e:
++    print(f"Error: {e}")
++
++# Let's also test the overflow directly
++pk = qk = 2**16 + 1  # This will overflow when multiplied
++tk = 1000
++print(f"\nDirect calculation test:")
++print(f"pk = {pk}, qk = {qk}, tk = {tk}")
++print(f"pk * qk = {pk * qk}")
++print(f"tk / np.sqrt(pk * qk) = {tk / np.sqrt(pk * qk)}")
++print(f"np.sqrt(tk / pk) * np.sqrt(tk / qk) = {np.sqrt(tk / pk) * np.sqrt(tk / qk)}")
+diff --git a/sklearn/metrics/cluster/supervised.py b/sklearn/metrics/cluster/supervised.py
+index a987778ae..b387f712f 100644
+--- a/sklearn/metrics/cluster/supervised.py
++++ b/sklearn/metrics/cluster/supervised.py
+@@ -856,7 +856,7 @@ def fowlkes_mallows_score(labels_true, labels_pred, sparse=False):
+     tk = np.dot(c.data, c.data) - n_samples
+     pk = np.sum(np.asarray(c.sum(axis=0)).ravel() ** 2) - n_samples
+     qk = np.sum(np.asarray(c.sum(axis=1)).ravel() ** 2) - n_samples
+-    return tk / np.sqrt(pk * qk) if tk != 0. else 0.
++    return np.sqrt(tk / pk) * np.sqrt(tk / qk) if tk != 0. and pk != 0. and qk != 0. else 0.
+ 
+ 
+ def entropy(labels):
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 000000000..5d4405784
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,78 @@
++import numpy as np
++from sklearn.metrics.cluster import fowlkes_mallows_score
++import warnings
++
++print("Testing the fixed fowlkes_mallows_score implementation:")
++
++# Test 1: Normal case
++labels1 = [0, 0, 1, 1]
++labels2 = [0, 0, 1, 1]
++score = fowlkes_mallows_score(labels1, labels2)
++print(f"\nTest 1 - Perfect match: {score} (expected: 1.0)")
++
++# Test 2: Completely different
++labels1 = [0, 0, 0, 0]
++labels2 = [0, 1, 2, 3]
++score = fowlkes_mallows_score(labels1, labels2)
++print(f"Test 2 - Completely different: {score} (expected: 0.0)")
++
++# Test 3: Large values that would cause overflow
++n_samples = 100000
++n_clusters = 1000
++labels_true = np.repeat(np.arange(n_clusters), n_samples // n_clusters)
++labels_pred = np.repeat(np.arange(n_clusters), n_samples // n_clusters)
++# Shuffle slightly
++np.random.seed(42)
++labels_pred[:1000] = np.random.randint(0, n_clusters, 1000)
++
++with warnings.catch_warnings(record=True) as w:
++    warnings.simplefilter("always")
++    score = fowlkes_mallows_score(labels_true, labels_pred)
++    print(f"\nTest 3 - Large values: {score}")
++    if w:
++        print(f"Warnings: {[warning.message for warning in w]}")
++    else:
++        print("No warnings (good!)")
++
++# Test 4: Edge case - all same cluster
++labels1 = [0, 0, 0, 0]
++labels2 = [0, 0, 0, 0]
++score = fowlkes_mallows_score(labels1, labels2)
++print(f"\nTest 4 - All same cluster: {score} (expected: 1.0)")
++
++# Test 5: Direct calculation comparison
++from sklearn.metrics.cluster.supervised import contingency_matrix
++
++# Create a case that would overflow with int32
++labels_true = np.array([0] * 50000 + [1] * 50000)
++labels_pred = np.array([0] * 50000 + [1] * 50000)
++# Add some noise
++labels_pred[:100] = 1
++labels_pred[50000:50100] = 0
++
++c = contingency_matrix(labels_true, labels_pred, sparse=True)
++n_samples = len(labels_true)
++tk = np.dot(c.data, c.data) - n_samples
++pk = np.sum(np.asarray(c.sum(axis=0)).ravel() ** 2) - n_samples
++qk = np.sum(np.asarray(c.sum(axis=1)).ravel() ** 2) - n_samples
++
++print(f"\nTest 5 - Manual calculation:")
++print(f"tk = {tk}, pk = {pk}, qk = {qk}")
++print(f"Data types: tk: {type(tk)}, pk: {type(pk)}, qk: {type(qk)}")
++
++# Old formula (would overflow with int32)
++with warnings.catch_warnings(record=True) as w:
++    warnings.simplefilter("always")
++    if isinstance(pk, np.int32) and isinstance(qk, np.int32):
++        old_result = tk / np.sqrt(pk * qk) if tk != 0. else 0.
++    else:
++        old_result = tk / np.sqrt(float(pk) * float(qk)) if tk != 0. else 0.
++    
++# New formula
++new_result = np.sqrt(tk / pk) * np.sqrt(tk / qk) if tk != 0. and pk != 0. and qk != 0. else 0.
++
++print(f"Old formula result: {old_result}")
++print(f"New formula result: {new_result}")
++
++score = fowlkes_mallows_score(labels_true, labels_pred)
++print(f"Function result: {score}")
+diff --git a/test_int32_overflow.py b/test_int32_overflow.py
+new file mode 100644
+index 000000000..349ed1f6c
+--- /dev/null
++++ b/test_int32_overflow.py
+@@ -0,0 +1,32 @@
++import numpy as np
++import warnings
++
++# Simulate the calculation with int32 values
++pk = np.int32(50000)
++qk = np.int32(50000)
++tk = np.int32(2499950000)  # This would be a typical value
++
++print("Testing with int32 values that would overflow:")
++print(f"pk = {pk}, qk = {qk}, tk = {tk}")
++
++# Old formula - would overflow
++with warnings.catch_warnings(record=True) as w:
++    warnings.simplefilter("always")
++    product = pk * qk
++    print(f"\npk * qk = {product}")
++    if w:
++        print(f"Warning in multiplication: {w[0].message}")
++    
++    old_result = tk / np.sqrt(product) if tk != 0. else 0.
++    print(f"Old formula result: {old_result}")
++
++# New formula - no overflow
++new_result = np.sqrt(tk / pk) * np.sqrt(tk / qk) if tk != 0. and pk != 0. and qk != 0. else 0.
++print(f"\nNew formula result: {new_result}")
++
++# Verify they're mathematically equivalent with float
++pk_float = float(pk)
++qk_float = float(qk)
++tk_float = float(tk)
++correct_result = tk_float / np.sqrt(pk_float * qk_float)
++print(f"Correct result (using float): {correct_result}")
+diff --git a/test_overflow.py b/test_overflow.py
+new file mode 100644
+index 000000000..95fa5f786
+--- /dev/null
++++ b/test_overflow.py
+@@ -0,0 +1,42 @@
++import numpy as np
++import warnings
++
++# Test with different data types
++print("Testing overflow with different scenarios:")
++
++# Case 1: Regular Python integers (should work fine)
++pk = qk = 2**16 + 1
++tk = 1000
++print(f"\nPython integers:")
++print(f"pk * qk = {pk * qk}")
++print(f"tk / np.sqrt(pk * qk) = {tk / np.sqrt(pk * qk)}")
++
++# Case 2: numpy int32 (this might overflow)
++pk_int32 = np.int32(2**16 + 1)
++qk_int32 = np.int32(2**16 + 1)
++tk_int32 = np.int32(1000)
++print(f"\nnumpy int32:")
++with warnings.catch_warnings(record=True) as w:
++    warnings.simplefilter("always")
++    result = pk_int32 * qk_int32
++    print(f"pk * qk = {result}")
++    if w:
++        print(f"Warning: {w[0].message}")
++    print(f"tk / np.sqrt(pk * qk) = {tk_int32 / np.sqrt(pk_int32 * qk_int32)}")
++
++# Case 3: Larger values that definitely overflow int32
++pk_large = np.int32(50000)
++qk_large = np.int32(50000)
++tk_large = np.int32(1000)
++print(f"\nLarger int32 values:")
++with warnings.catch_warnings(record=True) as w:
++    warnings.simplefilter("always")
++    result = pk_large * qk_large
++    print(f"pk * qk = {result}")
++    if w:
++        print(f"Warning: {w[0].message}")
++    print(f"tk / np.sqrt(pk * qk) = {tk_large / np.sqrt(pk_large * qk_large)}")
++
++# Test the proposed fix
++print(f"\nProposed fix with large int32:")
++print(f"np.sqrt(tk / pk) * np.sqrt(tk / qk) = {np.sqrt(tk_large / pk_large) * np.sqrt(tk_large / qk_large)}")

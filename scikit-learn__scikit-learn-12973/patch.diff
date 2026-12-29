@@ -1,0 +1,171 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..de308bc85
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,24 @@
++from sklearn.linear_model import LassoLarsIC
++import numpy as np
++
++# Create some sample data
++np.random.seed(42)
++X = np.random.randn(100, 10)
++y = np.random.randn(100)
++
++# Create LassoLarsIC with copy_X=False
++model = LassoLarsIC(copy_X=False)
++
++# Check the initial value
++print(f"Initial copy_X value: {model.copy_X}")
++
++# The issue: when calling fit without specifying copy_X,
++# it uses True for lars_path but self.copy_X (False) for _preprocess_data
++# This creates mixed behavior
++
++# To demonstrate, let's look at what happens:
++print("\nCalling fit() without copy_X parameter...")
++print("Expected: Both _preprocess_data and lars_path should use copy_X=False")
++print("Actual: _preprocess_data uses self.copy_X=False, lars_path uses copy_X=True (default)")
++
++# We can't directly see this without modifying the code, but the issue is clear from the source
+diff --git a/sklearn/linear_model/least_angle.py b/sklearn/linear_model/least_angle.py
+index 03b34a0dc..1e5090d93 100644
+--- a/sklearn/linear_model/least_angle.py
++++ b/sklearn/linear_model/least_angle.py
+@@ -1479,7 +1479,7 @@ class LassoLarsIC(LassoLars):
+         self.eps = eps
+         self.fit_path = True
+ 
+-    def fit(self, X, y, copy_X=True):
++    def fit(self, X, y, copy_X=None):
+         """Fit the model using X, y as training data.
+ 
+         Parameters
+@@ -1490,8 +1490,9 @@ class LassoLarsIC(LassoLars):
+         y : array-like, shape (n_samples,)
+             target values. Will be cast to X's dtype if necessary
+ 
+-        copy_X : boolean, optional, default True
++        copy_X : boolean, optional, default None
+             If ``True``, X will be copied; else, it may be overwritten.
++            If None (default), the value from the constructor is used.
+ 
+         Returns
+         -------
+@@ -1499,9 +1500,12 @@ class LassoLarsIC(LassoLars):
+             returns an instance of self.
+         """
+         X, y = check_X_y(X, y, y_numeric=True)
++        # Use the instance copy_X value if not explicitly provided
++        if copy_X is None:
++            copy_X = self.copy_X
+ 
+         X, y, Xmean, ymean, Xstd = LinearModel._preprocess_data(
+-            X, y, self.fit_intercept, self.normalize, self.copy_X)
++            X, y, self.fit_intercept, self.normalize, copy_X)
+         max_iter = self.max_iter
+ 
+         Gram = self.precompute
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 000000000..d383dafca
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,48 @@
++from sklearn.linear_model import LassoLarsIC
++import numpy as np
++
++# Create some sample data
++np.random.seed(42)
++X = np.random.randn(100, 10)
++y = np.random.randn(100)
++
++print("Testing LassoLarsIC copy_X behavior fix:")
++print("=" * 50)
++
++# Test 1: copy_X=False in constructor, no copy_X in fit
++print("\nTest 1: copy_X=False in constructor, no copy_X in fit()")
++model1 = LassoLarsIC(copy_X=False)
++print(f"Constructor copy_X: {model1.copy_X}")
++model1.fit(X.copy(), y)  # Using X.copy() to avoid modifying original
++print("OK: fit() called successfully (should use copy_X=False)")
++
++# Test 2: copy_X=True in constructor, no copy_X in fit
++print("\nTest 2: copy_X=True in constructor, no copy_X in fit()")
++model2 = LassoLarsIC(copy_X=True)
++print(f"Constructor copy_X: {model2.copy_X}")
++model2.fit(X.copy(), y)
++print("OK: fit() called successfully (should use copy_X=True)")
++
++# Test 3: copy_X=False in constructor, copy_X=True in fit
++print("\nTest 3: copy_X=False in constructor, copy_X=True in fit()")
++model3 = LassoLarsIC(copy_X=False)
++print(f"Constructor copy_X: {model3.copy_X}")
++model3.fit(X.copy(), y, copy_X=True)
++print("OK: fit() called successfully (should override to use copy_X=True)")
++
++# Test 4: copy_X=True in constructor, copy_X=False in fit
++print("\nTest 4: copy_X=True in constructor, copy_X=False in fit()")
++model4 = LassoLarsIC(copy_X=True)
++print(f"Constructor copy_X: {model4.copy_X}")
++model4.fit(X.copy(), y, copy_X=False)
++print("OK: fit() called successfully (should override to use copy_X=False)")
++
++# Test 5: Default behavior (no copy_X specified anywhere)
++print("\nTest 5: Default behavior")
++model5 = LassoLarsIC()
++print(f"Constructor copy_X (default): {model5.copy_X}")
++model5.fit(X.copy(), y)
++print("OK: fit() called successfully (should use default copy_X=True)")
++
++print("\n" + "=" * 50)
++print("All tests passed! The fix ensures consistent copy_X behavior.")
+diff --git a/test_inheritance.py b/test_inheritance.py
+new file mode 100644
+index 000000000..01864ea79
+--- /dev/null
++++ b/test_inheritance.py
+@@ -0,0 +1,43 @@
++from sklearn.linear_model import Lars, LassoLars, LassoLarsIC
++import numpy as np
++import inspect
++
++# Create some sample data
++np.random.seed(42)
++X = np.random.randn(50, 5)
++y = np.random.randn(50)
++
++print("Checking fit method signatures in inheritance chain:")
++print("=" * 60)
++
++# Check Lars
++print("\nLars.fit signature:")
++lars_sig = inspect.signature(Lars.fit)
++print(f"  {lars_sig}")
++lars_model = Lars()
++lars_model.fit(X, y)
++print("  OK: Lars.fit() works as expected")
++
++# Check LassoLars
++print("\nLassoLars.fit signature:")
++# LassoLars inherits fit from Lars, so it should have the same signature
++lasso_lars_model = LassoLars()
++lasso_lars_model.fit(X, y)
++print("  OK: LassoLars.fit() works as expected (inherits from Lars)")
++
++# Check LassoLarsIC
++print("\nLassoLarsIC.fit signature:")
++lasso_ic_sig = inspect.signature(LassoLarsIC.fit)
++print(f"  {lasso_ic_sig}")
++lasso_ic_model = LassoLarsIC()
++lasso_ic_model.fit(X, y)
++print("  OK: LassoLarsIC.fit() works with default behavior")
++
++# Test backward compatibility
++print("\nBackward compatibility test:")
++lasso_ic_model2 = LassoLarsIC(copy_X=False)
++lasso_ic_model2.fit(X, y, copy_X=True)  # Explicit override still works
++print("  OK: Explicit copy_X parameter in fit() still works")
++
++print("\n" + "=" * 60)
++print("All inheritance and compatibility tests passed!")

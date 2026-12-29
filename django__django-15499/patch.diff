@@ -1,0 +1,477 @@
+diff --git a/add_alter_model_managers_optimization.py b/add_alter_model_managers_optimization.py
+new file mode 100644
+index 0000000000..73c2104ef5
+--- /dev/null
++++ b/add_alter_model_managers_optimization.py
+@@ -0,0 +1,33 @@
++import re
++
++# Read the file
++with open('./django/db/migrations/operations/models.py', 'r') as f:
++    content = f.read()
++
++# Find the location after AlterModelOptions case and before AlterTogetherOptionOperation
++# We need to insert the AlterModelManagers case
++pattern = r'(                \),\n            \]\n)(        elif \(\n            isinstance\(operation, AlterTogetherOptionOperation\))'
++
++replacement = r'''\1        elif (
++            isinstance(operation, AlterModelManagers)
++            and self.name_lower == operation.name_lower
++        ):
++            return [
++                CreateModel(
++                    self.name,
++                    fields=self.fields,
++                    options=self.options,
++                    bases=self.bases,
++                    managers=operation.managers,
++                ),
++            ]
++\2'''
++
++# Replace the content
++new_content = re.sub(pattern, replacement, content)
++
++# Write back to file
++with open('./django/db/migrations/operations/models.py', 'w') as f:
++    f.write(new_content)
++
++print("Added AlterModelManagers optimization to CreateModel.reduce()")
+diff --git a/debug_optimization.py b/debug_optimization.py
+new file mode 100644
+index 0000000000..027dfba54a
+--- /dev/null
++++ b/debug_optimization.py
+@@ -0,0 +1,73 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db.migrations.operations.models import (
++    CreateModel, AlterModelManagers, AlterModelOptions, AddField
++)
++from django.db.migrations.optimizer import MigrationOptimizer
++
++def debug_optimization():
++    """Debug the optimization process"""
++    
++    operations = [
++        CreateModel(
++            name="Article",
++            fields=[
++                ("id", models.AutoField(primary_key=True)),
++                ("title", models.CharField(max_length=200)),
++            ],
++        ),
++        AlterModelOptions(
++            name="Article",
++            options={"ordering": ["title"]},
++        ),
++        AlterModelManagers(
++            name="Article",
++            managers=[("published", models.Manager())],
++        ),
++        AddField(
++            model_name="Article",
++            name="content",
++            field=models.TextField(),
++        ),
++    ]
++    
++    optimizer = MigrationOptimizer()
++    optimized = optimizer.optimize(operations, "testapp")
++    
++    print(f"Original: {len(operations)} operations")
++    print(f"Optimized: {len(optimized)} operations\n")
++    
++    for i, op in enumerate(optimized):
++        print(f"Operation {i}: {type(op).__name__}")
++        if isinstance(op, CreateModel):
++            print(f"  Name: {op.name}")
++            print(f"  Fields: {[(name, type(field).__name__) for name, field in op.fields]}")
++            print(f"  Options: {op.options}")
++            print(f"  Managers: {[(name, type(mgr).__name__) for name, mgr in op.managers]}")
++
++# Run debug
++if __name__ == "__main__":
++    debug_optimization()
+diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py
+index 90fc31bee5..8a5c04393b 100644
+--- a/django/db/migrations/operations/models.py
++++ b/django/db/migrations/operations/models.py
+@@ -170,6 +170,19 @@ class CreateModel(ModelOperation):
+                     managers=self.managers,
+                 ),
+             ]
++        elif (
++            isinstance(operation, AlterModelManagers)
++            and self.name_lower == operation.name_lower
++        ):
++            return [
++                CreateModel(
++                    self.name,
++                    fields=self.fields,
++                    options=self.options,
++                    bases=self.bases,
++                    managers=operation.managers,
++                ),
++            ]
+         elif (
+             isinstance(operation, AlterTogetherOptionOperation)
+             and self.name_lower == operation.name_lower
+diff --git a/test_complex_scenario.py b/test_complex_scenario.py
+new file mode 100644
+index 0000000000..cae3f5730f
+--- /dev/null
++++ b/test_complex_scenario.py
+@@ -0,0 +1,123 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db.migrations.operations.models import (
++    CreateModel, AlterModelManagers, AlterModelOptions, AddField
++)
++from django.db.migrations.optimizer import MigrationOptimizer
++
++def test_complex_optimization():
++    """Test a complex scenario with multiple optimizations"""
++    
++    operations = [
++        # First model with managers and options optimization
++        CreateModel(
++            name="Article",
++            fields=[
++                ("id", models.AutoField(primary_key=True)),
++                ("title", models.CharField(max_length=200)),
++            ],
++        ),
++        AlterModelOptions(
++            name="Article",
++            options={"ordering": ["title"], "verbose_name": "Article"},
++        ),
++        AlterModelManagers(
++            name="Article",
++            managers=[
++                ("published", models.Manager()),
++                ("drafts", models.Manager()),
++            ],
++        ),
++        
++        # Second model - should not interfere
++        CreateModel(
++            name="Comment",
++            fields=[
++                ("id", models.AutoField(primary_key=True)),
++                ("text", models.TextField()),
++            ],
++        ),
++        
++        # Add field to first model
++        AddField(
++            model_name="Article",
++            name="content",
++            field=models.TextField(),
++        ),
++    ]
++    
++    optimizer = MigrationOptimizer()
++    optimized = optimizer.optimize(operations, "testapp")
++    
++    print("Complex scenario test:")
++    print(f"  Original operations: {len(operations)}")
++    print(f"  Optimized operations: {len(optimized)}")
++    
++    # Should have 3 operations:
++    # 1. CreateModel for Article (with options and managers merged)
++    # 2. CreateModel for Comment
++    # 3. AddField for Article
++    
++    if len(optimized) == 3:
++        print("  ✓ Correct number of operations")
++        
++        # Check first operation
++        article_create = optimized[0]
++        if (isinstance(article_create, CreateModel) and 
++            article_create.name == "Article" and
++            article_create.options == {"ordering": ["title"], "verbose_name": "Article"} and
++            len(article_create.managers) == 2):
++            print("  ✓ Article CreateModel has both options and managers")
++        else:
++            print("  ✗ Article CreateModel is incorrect")
++            return False
++            
++        # Check second operation
++        if isinstance(optimized[1], CreateModel) and optimized[1].name == "Comment":
++            print("  ✓ Comment CreateModel preserved")
++        else:
++            print("  ✗ Comment CreateModel is incorrect")
++            return False
++            
++        # Check third operation
++        if isinstance(optimized[2], AddField) and optimized[2].model_name == "Article":
++            print("  ✓ AddField preserved")
++        else:
++            print("  ✗ AddField is incorrect")
++            return False
++            
++        return True
++    else:
++        print("  ✗ Incorrect number of operations")
++        for i, op in enumerate(optimized):
++            print(f"    Operation {i}: {type(op).__name__} - {getattr(op, 'name', getattr(op, 'model_name', 'N/A'))}")
++        return False
++
++# Run the test
++if __name__ == "__main__":
++    success = test_complex_optimization()
++    print("\n" + ("✓ Complex scenario test passed!" if success else "✗ Complex scenario test failed!"))
++    sys.exit(0 if success else 1)
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..9fa0e3b776
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,112 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db.migrations.operations.models import CreateModel, AlterModelManagers, AddField
++from django.db.migrations.optimizer import MigrationOptimizer
++
++def test_different_model_names():
++    """Test that optimization doesn't happen when model names differ"""
++    operations = [
++        CreateModel(
++            name="Model1",
++            fields=[("id", models.AutoField(primary_key=True))],
++        ),
++        AlterModelManagers(
++            name="Model2",  # Different model
++            managers=[("custom", models.Manager())],
++        ),
++    ]
++    
++    optimizer = MigrationOptimizer()
++    optimized = optimizer.optimize(operations, "testapp")
++    
++    print("Test 1: Different model names")
++    print(f"  Original: {len(operations)} operations")
++    print(f"  Optimized: {len(optimized)} operations")
++    assert len(optimized) == 2, "Should not optimize when model names differ"
++    print("  ✓ Correctly kept separate")
++
++def test_with_existing_managers():
++    """Test that AlterModelManagers replaces existing managers"""
++    operations = [
++        CreateModel(
++            name="TestModel",
++            fields=[("id", models.AutoField(primary_key=True))],
++            managers=[("original", models.Manager())],  # Has existing managers
++        ),
++        AlterModelManagers(
++            name="TestModel",
++            managers=[("replaced", models.Manager())],  # Should replace
++        ),
++    ]
++    
++    optimizer = MigrationOptimizer()
++    optimized = optimizer.optimize(operations, "testapp")
++    
++    print("\nTest 2: CreateModel with existing managers + AlterModelManagers")
++    print(f"  Original: {len(operations)} operations")
++    print(f"  Optimized: {len(optimized)} operations")
++    assert len(optimized) == 1, "Should optimize into one operation"
++    assert optimized[0].managers == [("replaced", models.Manager())], "Should use managers from AlterModelManagers"
++    print("  ✓ Correctly replaced managers")
++
++def test_operations_in_between():
++    """Test optimization with unrelated operations in between"""
++    operations = [
++        CreateModel(
++            name="TestModel",
++            fields=[("id", models.AutoField(primary_key=True))],
++        ),
++        CreateModel(
++            name="OtherModel",
++            fields=[("id", models.AutoField(primary_key=True))],
++        ),
++        AlterModelManagers(
++            name="TestModel",
++            managers=[("custom", models.Manager())],
++        ),
++    ]
++    
++    optimizer = MigrationOptimizer()
++    optimized = optimizer.optimize(operations, "testapp")
++    
++    print("\nTest 3: Operations in between")
++    print(f"  Original: {len(operations)} operations")
++    print(f"  Optimized: {len(optimized)} operations")
++    # This should still optimize because the middle operation doesn't reference TestModel
++    assert len(optimized) == 2, "Should optimize CreateModel+AlterModelManagers"
++    print("  ✓ Correctly optimized despite operation in between")
++
++# Run all tests
++if __name__ == "__main__":
++    try:
++        test_different_model_names()
++        test_with_existing_managers()
++        test_operations_in_between()
++        print("\n✓ All edge case tests passed!")
++        sys.exit(0)
++    except AssertionError as e:
++        print(f"\n✗ Test failed: {e}")
++        sys.exit(1)
+diff --git a/test_optimization.py b/test_optimization.py
+new file mode 100644
+index 0000000000..d73fd8381d
+--- /dev/null
++++ b/test_optimization.py
+@@ -0,0 +1,82 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db.migrations.operations.models import CreateModel, AlterModelManagers
++from django.db.migrations.optimizer import MigrationOptimizer
++
++# Test the optimization
++def test_create_model_alter_managers_optimization():
++    """Test that CreateModel + AlterModelManagers gets optimized to CreateModel"""
++    
++    # Create operations
++    operations = [
++        CreateModel(
++            name="TestModel",
++            fields=[
++                ("id", models.AutoField(primary_key=True)),
++                ("name", models.CharField(max_length=100)),
++            ],
++        ),
++        AlterModelManagers(
++            name="TestModel",
++            managers=[
++                ("custom_manager", models.Manager()),
++                ("another_manager", models.Manager()),
++            ],
++        ),
++    ]
++    
++    # Run optimizer
++    optimizer = MigrationOptimizer()
++    optimized = optimizer.optimize(operations, "testapp")
++    
++    # Check results
++    print(f"Original operations: {len(operations)}")
++    print(f"Optimized operations: {len(optimized)}")
++    
++    if len(optimized) == 1:
++        print("✓ Operations were optimized into one!")
++        op = optimized[0]
++        print(f"  Operation type: {type(op).__name__}")
++        print(f"  Model name: {op.name}")
++        print(f"  Managers: {op.managers}")
++        
++        # Verify it's a CreateModel with the managers
++        if isinstance(op, CreateModel) and op.managers == [("custom_manager", models.Manager()), ("another_manager", models.Manager())]:
++            print("✓ Optimization worked correctly!")
++            return True
++        else:
++            print("✗ Optimization didn't produce expected result")
++            return False
++    else:
++        print("✗ Operations were not optimized")
++        for i, op in enumerate(optimized):
++            print(f"  Operation {i}: {type(op).__name__}")
++        return False
++
++# Run the test
++if __name__ == "__main__":
++    success = test_create_model_alter_managers_optimization()
++    sys.exit(0 if success else 1)

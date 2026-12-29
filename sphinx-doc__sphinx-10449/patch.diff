@@ -1,0 +1,350 @@
+diff --git a/debug_test.py b/debug_test.py
+new file mode 100644
+index 000000000..592a71eba
+--- /dev/null
++++ b/debug_test.py
+@@ -0,0 +1,72 @@
++import os
++import sys
++import tempfile
++import shutil
++
++# Create a temporary directory for our test
++test_dir = tempfile.mkdtemp()
++print(f"Test directory: {test_dir}")
++
++# Create the sample package
++os.makedirs(os.path.join(test_dir, "sample_package"))
++with open(os.path.join(test_dir, "sample_package", "__init__.py"), "w") as f:
++    f.write('''from typing import Optional
++
++def create_square(width: int, height: int) -> int:
++    """Create a new square.
++    
++    :param width: Width of the square
++    :param height: Height of the square
++    :return: Area of the square
++    """
++    return width * height
++
++class Square:
++    """A class representing a square figure."""
++
++    def __init__(self, width: int, height: int) -> None:
++        self.width = width
++        self.height = height
++    
++    def area(self) -> int:
++        """Calculate area."""
++        return self.width * self.height
++''')
++
++# Create docs directory
++os.makedirs(os.path.join(test_dir, "docs"))
++
++# Create index.rst
++with open(os.path.join(test_dir, "docs", "index.rst"), "w") as f:
++    f.write('''Test
++====
++
++.. autofunction:: sample_package.create_square
++
++.. autoclass:: sample_package.Square
++   :members:
++''')
++
++# Create conf.py
++with open(os.path.join(test_dir, "docs", "conf.py"), "w") as f:
++    f.write('''import os
++import sys
++sys.path.insert(0, os.path.abspath('..'))
++
++project = 'test'
++extensions = ['sphinx.ext.autodoc']
++autodoc_typehints = "description"
++''')
++
++# Build the documentation
++os.chdir(os.path.join(test_dir, "docs"))
++os.system("sphinx-build -b text . _build -q 2>/dev/null")
++
++# Check the text output (easier to parse)
++print("\n=== TEXT OUTPUT ===")
++with open("_build/index.txt", "r") as f:
++    print(f.read())
++
++# Cleanup
++os.chdir("/")
++shutil.rmtree(test_dir)
+diff --git a/fix_typehints.py b/fix_typehints.py
+new file mode 100644
+index 000000000..2122058fc
+--- /dev/null
++++ b/fix_typehints.py
+@@ -0,0 +1,58 @@
++import re
++
++# Read the original file
++with open('./sphinx/ext/autodoc/typehints.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the record_typehints function
++old_code = '''def record_typehints(app: Sphinx, objtype: str, name: str, obj: Any,
++                     options: Dict, args: str, retann: str) -> None:
++    """Record type hints to env object."""
++    if app.config.autodoc_typehints_format == 'short':
++        mode = 'smart'
++    else:
++        mode = 'fully-qualified'
++
++    try:
++        if callable(obj):
++            annotations = app.env.temp_data.setdefault('annotations', {})
++            annotation = annotations.setdefault(name, OrderedDict())
++            sig = inspect.signature(obj, type_aliases=app.config.autodoc_type_aliases)
++            for param in sig.parameters.values():
++                if param.annotation is not param.empty:
++                    annotation[param.name] = typing.stringify(param.annotation, mode)
++            if sig.return_annotation is not sig.empty:
++                annotation['return'] = typing.stringify(sig.return_annotation, mode)
++    except (TypeError, ValueError):
++        pass'''
++
++new_code = '''def record_typehints(app: Sphinx, objtype: str, name: str, obj: Any,
++                     options: Dict, args: str, retann: str) -> None:
++    """Record type hints to env object."""
++    if app.config.autodoc_typehints_format == 'short':
++        mode = 'smart'
++    else:
++        mode = 'fully-qualified'
++
++    try:
++        if callable(obj):
++            annotations = app.env.temp_data.setdefault('annotations', {})
++            annotation = annotations.setdefault(name, OrderedDict())
++            sig = inspect.signature(obj, type_aliases=app.config.autodoc_type_aliases)
++            for param in sig.parameters.values():
++                if param.annotation is not param.empty:
++                    annotation[param.name] = typing.stringify(param.annotation, mode)
++            # Don't record return type for classes (their __init__ return type)
++            if objtype != 'class' and sig.return_annotation is not sig.empty:
++                annotation['return'] = typing.stringify(sig.return_annotation, mode)
++    except (TypeError, ValueError):
++        pass'''
++
++# Replace the function
++content = content.replace(old_code, new_code)
++
++# Write the modified content back
++with open('./sphinx/ext/autodoc/typehints.py', 'w') as f:
++    f.write(content)
++
++print("Fixed typehints.py")
+diff --git a/sphinx/ext/autodoc/typehints.py b/sphinx/ext/autodoc/typehints.py
+index 06768168e..411c0cbfb 100644
+--- a/sphinx/ext/autodoc/typehints.py
++++ b/sphinx/ext/autodoc/typehints.py
+@@ -28,7 +28,8 @@ def record_typehints(app: Sphinx, objtype: str, name: str, obj: Any,
+             for param in sig.parameters.values():
+                 if param.annotation is not param.empty:
+                     annotation[param.name] = typing.stringify(param.annotation, mode)
+-            if sig.return_annotation is not sig.empty:
++            # Don't record return type for classes (their __init__ return type)
++            if objtype != 'class' and sig.return_annotation is not sig.empty:
+                 annotation['return'] = typing.stringify(sig.return_annotation, mode)
+     except (TypeError, ValueError):
+         pass
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 000000000..247433799
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,105 @@
++import os
++import sys
++import tempfile
++import shutil
++
++# Create a temporary directory for our test
++test_dir = tempfile.mkdtemp()
++
++# Create the sample package with edge cases
++os.makedirs(os.path.join(test_dir, "sample_package"))
++with open(os.path.join(test_dir, "sample_package", "__init__.py"), "w") as f:
++    f.write('''from typing import TypeVar, Generic, Type
++
++T = TypeVar('T')
++
++class Factory(Generic[T]):
++    """A generic factory class."""
++    
++    def __init__(self, cls: Type[T]) -> None:
++        self.cls = cls
++    
++    def create(self) -> T:
++        """Create an instance."""
++        return self.cls()
++
++class MetaClass(type):
++    """A metaclass."""
++    
++    def __call__(cls, *args, **kwargs):
++        """Custom call implementation."""
++        instance = super().__call__(*args, **kwargs)
++        return instance
++
++class WithMetaclass(metaclass=MetaClass):
++    """A class with a metaclass."""
++    
++    def __init__(self, value: int) -> None:
++        self.value = value
++
++class WithNew:
++    """A class with custom __new__."""
++    
++    def __new__(cls, value: int) -> "WithNew":
++        instance = super().__new__(cls)
++        return instance
++    
++    def __init__(self, value: int) -> None:
++        self.value = value
++''')
++
++# Create docs directory
++os.makedirs(os.path.join(test_dir, "docs"))
++
++# Create index.rst
++with open(os.path.join(test_dir, "docs", "index.rst"), "w") as f:
++    f.write('''Test Edge Cases
++===============
++
++.. autoclass:: sample_package.Factory
++   :members:
++
++.. autoclass:: sample_package.MetaClass
++   :members:
++
++.. autoclass:: sample_package.WithMetaclass
++   :members:
++
++.. autoclass:: sample_package.WithNew
++   :members:
++''')
++
++# Create conf.py
++with open(os.path.join(test_dir, "docs", "conf.py"), "w") as f:
++    f.write('''import os
++import sys
++sys.path.insert(0, os.path.abspath('..'))
++
++project = 'test'
++extensions = ['sphinx.ext.autodoc']
++autodoc_typehints = "description"
++''')
++
++# Build the documentation
++os.chdir(os.path.join(test_dir, "docs"))
++os.system("sphinx-build -b text . _build -q 2>/dev/null")
++
++# Check the text output
++print("=== TEXT OUTPUT ===")
++with open("_build/index.txt", "r") as f:
++    content = f.read()
++    print(content)
++    
++    # Check for any class-level return types
++    lines = content.split('\n')
++    for i, line in enumerate(lines):
++        if 'class sample_package.' in line:
++            # Check next few lines for Return type
++            for j in range(i+1, min(i+10, len(lines))):
++                if 'Return type:' in lines[j] and not any(x in lines[j-1] for x in ['()', 'create()', '__call__']):
++                    print(f"\nWARNING: Found return type for class at line {j}: {lines[j]}")
++
++# Cleanup
++os.chdir("/")
++shutil.rmtree(test_dir)
++print("\nTest completed!")
+diff --git a/test_issue/reproduce_issue.py b/test_issue/reproduce_issue.py
+new file mode 100644
+index 000000000..798306fa1
+--- /dev/null
++++ b/test_issue/reproduce_issue.py
+@@ -0,0 +1,64 @@
++import os
++import sys
++import tempfile
++import shutil
++
++# Create a temporary directory for our test
++test_dir = tempfile.mkdtemp()
++print(f"Test directory: {test_dir}")
++
++# Create the sample package
++os.makedirs(os.path.join(test_dir, "sample_package"))
++with open(os.path.join(test_dir, "sample_package", "__init__.py"), "w") as f:
++    f.write('''class Square:
++    """A class representing a square figure."""
++
++    def __init__(self, width: int, height: int) -> None:
++        self.width = width
++        self.height = height
++''')
++
++# Create docs directory
++os.makedirs(os.path.join(test_dir, "docs"))
++
++# Create index.rst
++with open(os.path.join(test_dir, "docs", "index.rst"), "w") as f:
++    f.write('''Welcome to test documentation!
++==============================
++
++.. autoclass:: sample_package.Square
++   :members:
++''')
++
++# Create conf.py
++with open(os.path.join(test_dir, "docs", "conf.py"), "w") as f:
++    f.write('''import os
++import sys
++sys.path.insert(0, os.path.abspath('..'))
++
++project = 'test'
++extensions = ['sphinx.ext.autodoc']
++autodoc_typehints = "description"
++''')
++
++# Build the documentation
++os.chdir(os.path.join(test_dir, "docs"))
++os.system("sphinx-build -b html . _build -q")
++
++# Check the output
++with open("_build/index.html", "r") as f:
++    content = f.read()
++    if "rtype" in content or "Return type" in content:
++        print("\nISSUE FOUND: Return type is shown for the class!")
++        # Show relevant part of the HTML
++        import re
++        match = re.search(r'<dt[^>]*>.*?Square.*?</dt>.*?</dd>', content, re.DOTALL)
++        if match:
++            print("\nRelevant HTML snippet:")
++            print(match.group(0)[:500] + "...")
++    else:
++        print("\nNo issue found - return type is not shown")
++
++# Cleanup
++os.chdir("/")
++shutil.rmtree(test_dir)
+diff --git a/tox.ini b/tox.ini
+index 105a02597..90ada0821 100644
+--- a/tox.ini
++++ b/tox.ini
+@@ -29,7 +29,7 @@ setenv =
+     PYTHONWARNINGS = all
+     PYTEST_ADDOPTS = {env:PYTEST_ADDOPTS:} --color yes
+ commands=
+-    python -X dev -X warn_default_encoding -m pytest --durations 25 {posargs}
++    python -X dev -X warn_default_encoding -m pytest -rA --durations 25 {posargs}
+ 
+ [testenv:du-latest]
+ commands =

@@ -1,0 +1,615 @@
+diff --git a/django/db/backends/ddl_references.py b/django/db/backends/ddl_references.py
+index 44e49806f8..e123915176 100644
+--- a/django/db/backends/ddl_references.py
++++ b/django/db/backends/ddl_references.py
+@@ -84,7 +84,11 @@ class Columns(TableColumns):
+     def __str__(self):
+         def col_str(column, idx):
+             try:
+-                return self.quote_name(column) + self.col_suffixes[idx]
++                suffix = self.col_suffixes[idx]
++                if suffix:
++                    return self.quote_name(column) + ' ' + suffix
++                else:
++                    return self.quote_name(column)
+             except IndexError:
+                 return self.quote_name(column)
+ 
+@@ -114,7 +118,9 @@ class IndexColumns(Columns):
+             # length as self.columns.
+             col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+             try:
+-                col = '{} {}'.format(col, self.col_suffixes[idx])
++                suffix = self.col_suffixes[idx]
++                if suffix:
++                    col = '{} {}'.format(col, suffix)
+             except IndexError:
+                 pass
+             return col
+diff --git a/django/db/backends/ddl_references.py.backup b/django/db/backends/ddl_references.py.backup
+new file mode 100644
+index 0000000000..44e49806f8
+--- /dev/null
++++ b/django/db/backends/ddl_references.py.backup
+@@ -0,0 +1,194 @@
++"""
++Helpers to manipulate deferred DDL statements that might need to be adjusted or
++discarded within when executing a migration.
++"""
++
++
++class Reference:
++    """Base class that defines the reference interface."""
++
++    def references_table(self, table):
++        """
++        Return whether or not this instance references the specified table.
++        """
++        return False
++
++    def references_column(self, table, column):
++        """
++        Return whether or not this instance references the specified column.
++        """
++        return False
++
++    def rename_table_references(self, old_table, new_table):
++        """
++        Rename all references to the old_name to the new_table.
++        """
++        pass
++
++    def rename_column_references(self, table, old_column, new_column):
++        """
++        Rename all references to the old_column to the new_column.
++        """
++        pass
++
++    def __repr__(self):
++        return '<%s %r>' % (self.__class__.__name__, str(self))
++
++    def __str__(self):
++        raise NotImplementedError('Subclasses must define how they should be converted to string.')
++
++
++class Table(Reference):
++    """Hold a reference to a table."""
++
++    def __init__(self, table, quote_name):
++        self.table = table
++        self.quote_name = quote_name
++
++    def references_table(self, table):
++        return self.table == table
++
++    def rename_table_references(self, old_table, new_table):
++        if self.table == old_table:
++            self.table = new_table
++
++    def __str__(self):
++        return self.quote_name(self.table)
++
++
++class TableColumns(Table):
++    """Base class for references to multiple columns of a table."""
++
++    def __init__(self, table, columns):
++        self.table = table
++        self.columns = columns
++
++    def references_column(self, table, column):
++        return self.table == table and column in self.columns
++
++    def rename_column_references(self, table, old_column, new_column):
++        if self.table == table:
++            for index, column in enumerate(self.columns):
++                if column == old_column:
++                    self.columns[index] = new_column
++
++
++class Columns(TableColumns):
++    """Hold a reference to one or many columns."""
++
++    def __init__(self, table, columns, quote_name, col_suffixes=()):
++        self.quote_name = quote_name
++        self.col_suffixes = col_suffixes
++        super().__init__(table, columns)
++
++    def __str__(self):
++        def col_str(column, idx):
++            try:
++                return self.quote_name(column) + self.col_suffixes[idx]
++            except IndexError:
++                return self.quote_name(column)
++
++        return ', '.join(col_str(column, idx) for idx, column in enumerate(self.columns))
++
++
++class IndexName(TableColumns):
++    """Hold a reference to an index name."""
++
++    def __init__(self, table, columns, suffix, create_index_name):
++        self.suffix = suffix
++        self.create_index_name = create_index_name
++        super().__init__(table, columns)
++
++    def __str__(self):
++        return self.create_index_name(self.table, self.columns, self.suffix)
++
++
++class IndexColumns(Columns):
++    def __init__(self, table, columns, quote_name, col_suffixes=(), opclasses=()):
++        self.opclasses = opclasses
++        super().__init__(table, columns, quote_name, col_suffixes)
++
++    def __str__(self):
++        def col_str(column, idx):
++            # Index.__init__() guarantees that self.opclasses is the same
++            # length as self.columns.
++            col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
++            try:
++                col = '{} {}'.format(col, self.col_suffixes[idx])
++            except IndexError:
++                pass
++            return col
++
++        return ', '.join(col_str(column, idx) for idx, column in enumerate(self.columns))
++
++
++class ForeignKeyName(TableColumns):
++    """Hold a reference to a foreign key name."""
++
++    def __init__(self, from_table, from_columns, to_table, to_columns, suffix_template, create_fk_name):
++        self.to_reference = TableColumns(to_table, to_columns)
++        self.suffix_template = suffix_template
++        self.create_fk_name = create_fk_name
++        super().__init__(from_table, from_columns,)
++
++    def references_table(self, table):
++        return super().references_table(table) or self.to_reference.references_table(table)
++
++    def references_column(self, table, column):
++        return (
++            super().references_column(table, column) or
++            self.to_reference.references_column(table, column)
++        )
++
++    def rename_table_references(self, old_table, new_table):
++        super().rename_table_references(old_table, new_table)
++        self.to_reference.rename_table_references(old_table, new_table)
++
++    def rename_column_references(self, table, old_column, new_column):
++        super().rename_column_references(table, old_column, new_column)
++        self.to_reference.rename_column_references(table, old_column, new_column)
++
++    def __str__(self):
++        suffix = self.suffix_template % {
++            'to_table': self.to_reference.table,
++            'to_column': self.to_reference.columns[0],
++        }
++        return self.create_fk_name(self.table, self.columns, suffix)
++
++
++class Statement(Reference):
++    """
++    Statement template and formatting parameters container.
++
++    Allows keeping a reference to a statement without interpolating identifiers
++    that might have to be adjusted if they're referencing a table or column
++    that is removed
++    """
++    def __init__(self, template, **parts):
++        self.template = template
++        self.parts = parts
++
++    def references_table(self, table):
++        return any(
++            hasattr(part, 'references_table') and part.references_table(table)
++            for part in self.parts.values()
++        )
++
++    def references_column(self, table, column):
++        return any(
++            hasattr(part, 'references_column') and part.references_column(table, column)
++            for part in self.parts.values()
++        )
++
++    def rename_table_references(self, old_table, new_table):
++        for part in self.parts.values():
++            if hasattr(part, 'rename_table_references'):
++                part.rename_table_references(old_table, new_table)
++
++    def rename_column_references(self, table, old_column, new_column):
++        for part in self.parts.values():
++            if hasattr(part, 'rename_column_references'):
++                part.rename_column_references(table, old_column, new_column)
++
++    def __str__(self):
++        return self.template % self.parts
+diff --git a/fix_columns.py b/fix_columns.py
+new file mode 100644
+index 0000000000..f732ae01ee
+--- /dev/null
++++ b/fix_columns.py
+@@ -0,0 +1,36 @@
++import re
++
++with open('./django/db/backends/ddl_references.py', 'r') as f:
++    content = f.read()
++
++# Fix the Columns class
++old_columns_str = '''    def __str__(self):
++        def col_str(column, idx):
++            try:
++                return self.quote_name(column) + self.col_suffixes[idx]
++            except IndexError:
++                return self.quote_name(column)'''
++
++new_columns_str = '''    def __str__(self):
++        def col_str(column, idx):
++            try:
++                suffix = self.col_suffixes[idx]
++                if suffix:
++                    return self.quote_name(column) + ' ' + suffix
++                else:
++                    return self.quote_name(column)
++            except IndexError:
++                return self.quote_name(column)'''
++
++content = content.replace(old_columns_str, new_columns_str)
++
++# Fix the IndexColumns class
++old_index_str = '''            col = '{} {}'.format(col, self.col_suffixes[idx])'''
++new_index_str = '''            suffix = self.col_suffixes[idx]
++                if suffix:
++                    col = '{} {}'.format(col, suffix)'''
++
++content = content.replace(old_index_str, new_index_str)
++
++with open('./django/db/backends/ddl_references.py', 'w') as f:
++    f.write(content)
+diff --git a/fix_ddl_references.py b/fix_ddl_references.py
+new file mode 100644
+index 0000000000..50f1665aac
+--- /dev/null
++++ b/fix_ddl_references.py
+@@ -0,0 +1,38 @@
++# Read the file
++with open('./django/db/backends/ddl_references.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and fix the Columns class __str__ method
++in_columns_str = False
++in_col_str_func = False
++for i, line in enumerate(lines):
++    # Fix Columns class
++    if 'class Columns(TableColumns):' in line:
++        in_columns_str = True
++    elif in_columns_str and 'def col_str(column, idx):' in line:
++        in_col_str_func = True
++    elif in_col_str_func and 'return self.quote_name(column) + self.col_suffixes[idx]' in line:
++        # Replace this line to add space before suffix if it's not empty
++        lines[i] = '                suffix = self.col_suffixes[idx]\n'
++        lines.insert(i + 1, '                if suffix:\n')
++        lines.insert(i + 2, '                    return self.quote_name(column) + \' \' + suffix\n')
++        lines.insert(i + 3, '                else:\n')
++        lines.insert(i + 4, '                    return self.quote_name(column)\n')
++        in_col_str_func = False
++        in_columns_str = False
++        break
++
++# Find and fix the IndexColumns class __str__ method
++for i, line in enumerate(lines):
++    if "col = '{} {}'.format(col, self.col_suffixes[idx])" in line:
++        # Replace these lines to only add space if suffix is not empty
++        lines[i] = '                suffix = self.col_suffixes[idx]\n'
++        lines.insert(i + 1, '                if suffix:\n')
++        lines.insert(i + 2, '                    col = \'{} {}\'.format(col, suffix)\n')
++        break
++
++# Write the fixed file
++with open('./django/db/backends/ddl_references.py', 'w') as f:
++    f.writelines(lines)
++
++print("File fixed successfully!")
+diff --git a/test_ddl_references.py b/test_ddl_references.py
+new file mode 100644
+index 0000000000..0a1b040b2a
+--- /dev/null
++++ b/test_ddl_references.py
+@@ -0,0 +1,54 @@
++#!/usr/bin/env python
++import sys
++sys.path.insert(0, '.')
++
++from django.db.backends.ddl_references import Columns, IndexColumns
++
++# Test 1: Columns with DESC suffix
++print("Test 1: Columns with DESC suffix")
++cols = Columns('test_table', ['name'], lambda x: f'"{x}"', col_suffixes=['DESC'])
++result = str(cols)
++print(f"Result: {result}")
++print('Expected: "name" DESC')
++expected = '"name" DESC'
++print(f"Correct: {result == expected}")
++print()
++
++# Test 2: Columns with empty suffix
++print("Test 2: Columns with empty suffix")
++cols = Columns('test_table', ['name'], lambda x: f'"{x}"', col_suffixes=[''])
++result = str(cols)
++print(f"Result: {result}")
++print('Expected: "name"')
++expected = '"name"'
++print(f"Correct: {result == expected}")
++print()
++
++# Test 3: IndexColumns with opclass and empty suffix
++print("Test 3: IndexColumns with opclass and empty suffix")
++cols = IndexColumns('test_table', ['name'], lambda x: f'"{x}"', col_suffixes=[''], opclasses=['text_pattern_ops'])
++result = str(cols)
++print(f"Result: {result}")
++print('Expected: "name" text_pattern_ops')
++expected = '"name" text_pattern_ops'
++print(f"Correct: {result == expected}")
++print()
++
++# Test 4: IndexColumns with opclass and DESC suffix
++print("Test 4: IndexColumns with opclass and DESC suffix")
++cols = IndexColumns('test_table', ['name'], lambda x: f'"{x}"', col_suffixes=['DESC'], opclasses=['text_pattern_ops'])
++result = str(cols)
++print(f"Result: {result}")
++print('Expected: "name" text_pattern_ops DESC')
++expected = '"name" text_pattern_ops DESC'
++print(f"Correct: {result == expected}")
++print()
++
++# Test 5: Multiple columns with mixed suffixes
++print("Test 5: Multiple columns with mixed suffixes")
++cols = Columns('test_table', ['name', 'age', 'email'], lambda x: f'"{x}"', col_suffixes=['DESC', '', 'ASC'])
++result = str(cols)
++print(f"Result: {result}")
++print('Expected: "name" DESC, "age", "email" ASC')
++expected = '"name" DESC, "age", "email" ASC'
++print(f"Correct: {result == expected}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..eada7fa58c
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,34 @@
++#!/usr/bin/env python
++import sys
++sys.path.insert(0, '.')
++
++from django.db.backends.ddl_references import Columns, IndexColumns
++
++# Edge case 1: No suffixes provided
++print("Edge case 1: No suffixes provided")
++cols = Columns('test_table', ['name', 'age'], lambda x: f'"{x}"')
++result = str(cols)
++print(f"Result: {result}")
++expected = '"name", "age"'
++print(f"Expected: {expected}")
++print(f"Correct: {result == expected}")
++print()
++
++# Edge case 2: Fewer suffixes than columns
++print("Edge case 2: Fewer suffixes than columns")
++cols = Columns('test_table', ['name', 'age', 'email'], lambda x: f'"{x}"', col_suffixes=['DESC'])
++result = str(cols)
++print(f"Result: {result}")
++expected = '"name" DESC, "age", "email"'
++print(f"Expected: {expected}")
++print(f"Correct: {result == expected}")
++print()
++
++# Edge case 3: All empty suffixes
++print("Edge case 3: All empty suffixes")
++cols = Columns('test_table', ['name', 'age'], lambda x: f'"{x}"', col_suffixes=['', ''])
++result = str(cols)
++print(f"Result: {result}")
++expected = '"name", "age"'
++print(f"Expected: {expected}")
++print(f"Correct: {result == expected}")
+diff --git a/test_final_integration.py b/test_final_integration.py
+new file mode 100644
+index 0000000000..28852e93fb
+--- /dev/null
++++ b/test_final_integration.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Index
++from django.db.backends.ddl_references import IndexColumns
++
++# Create a test model
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'schema_author'
++
++# Simulate what PostgreSQL backend would do
++print("Simulating PostgreSQL backend behavior:")
++print()
++
++# Test case 1: Index with descending order (uses Columns class)
++print("Test 1: Index with descending order")
++index1 = Index(fields=['-name'], name='idx1')
++with connection.schema_editor() as editor:
++    # Get the columns representation
++    columns = editor._index_columns('schema_author', ['name'], ['DESC'], [])
++    print(f"Columns representation: {columns}")
++    print(f"Expected: \"name\" DESC")
++    print()
++
++# Test case 2: Simulate PostgreSQL with opclass and no explicit ordering
++print("Test 2: Index with opclass and ascending order (PostgreSQL)")
++# Manually create what PostgreSQL backend would create
++columns = IndexColumns('schema_author', ['name'], connection.ops.quote_name, col_suffixes=[''], opclasses=['text_pattern_ops'])
++print(f"Columns representation: {columns}")
++print(f"Expected: \"name\" text_pattern_ops")
++print()
++
++# Test case 3: Simulate PostgreSQL with opclass and descending order
++print("Test 3: Index with opclass and descending order (PostgreSQL)")
++columns = IndexColumns('schema_author', ['name'], connection.ops.quote_name, col_suffixes=['DESC'], opclasses=['text_pattern_ops'])
++print(f"Columns representation: {columns}")
++print(f"Expected: \"name\" text_pattern_ops DESC")
+diff --git a/test_index_issue.py b/test_index_issue.py
+new file mode 100644
+index 0000000000..23731288db
+--- /dev/null
++++ b/test_index_issue.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Index
++
++# Create a test model
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'schema_author'
++
++# Test case 1: Index with descending order
++print("Test 1: Index with descending order")
++index1 = Index(fields=['-name'], name='idx1')
++with connection.schema_editor() as editor:
++    sql = index1.create_sql(Author, editor)
++    print(f"SQL: {sql}")
++    print(f"Expected: CREATE INDEX \"idx1\" ON \"schema_author\" (\"name\" DESC)")
++    print()
++
++# Test case 2: Index with opclass and no explicit ordering
++print("Test 2: Index with opclass and ascending order")
++index2 = Index(fields=['name'], name='idx2', opclasses=['text_pattern_ops'])
++with connection.schema_editor() as editor:
++    sql = index2.create_sql(Author, editor)
++    print(f"SQL: {sql}")
++    print(f"Expected: CREATE INDEX \"idx2\" ON \"schema_author\" (\"name\" text_pattern_ops)")
++    print()
++
++# Test case 3: Index with opclass and descending order
++print("Test 3: Index with opclass and descending order")
++index3 = Index(fields=['-name'], name='idx3', opclasses=['text_pattern_ops'])
++with connection.schema_editor() as editor:
++    sql = index3.create_sql(Author, editor)
++    print(f"SQL: {sql}")
++    print(f"Expected: CREATE INDEX \"idx3\" ON \"schema_author\" (\"name\" text_pattern_ops DESC)")
+diff --git a/test_index_issue_pg.py b/test_index_issue_pg.py
+new file mode 100644
+index 0000000000..823c60172d
+--- /dev/null
++++ b/test_index_issue_pg.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings with PostgreSQL backend
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.postgresql',
++            'NAME': 'test_db',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models, connection
++from django.db.models import Index
++
++# Create a test model
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'schema_author'
++
++# Test case 1: Index with descending order
++print("Test 1: Index with descending order")
++index1 = Index(fields=['-name'], name='idx1')
++with connection.schema_editor() as editor:
++    sql = index1.create_sql(Author, editor)
++    print(f"SQL: {sql}")
++    print(f"Expected: CREATE INDEX \"idx1\" ON \"schema_author\" (\"name\" DESC)")
++    print()
++
++# Test case 2: Index with opclass and no explicit ordering
++print("Test 2: Index with opclass and ascending order")
++index2 = Index(fields=['name'], name='idx2', opclasses=['text_pattern_ops'])
++with connection.schema_editor() as editor:
++    sql = index2.create_sql(Author, editor)
++    print(f"SQL: {sql}")
++    print(f"Expected: CREATE INDEX \"idx2\" ON \"schema_author\" (\"name\" text_pattern_ops)")
++    print()
++
++# Test case 3: Index with opclass and descending order
++print("Test 3: Index with opclass and descending order")
++index3 = Index(fields=['-name'], name='idx3', opclasses=['text_pattern_ops'])
++with connection.schema_editor() as editor:
++    sql = index3.create_sql(Author, editor)
++    print(f"SQL: {sql}")
++    print(f"Expected: CREATE INDEX \"idx3\" ON \"schema_author\" (\"name\" text_pattern_ops DESC)")

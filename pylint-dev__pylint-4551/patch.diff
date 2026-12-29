@@ -1,0 +1,867 @@
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 000000000..0e00f6b02
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,24 @@
++from pylint.pyreverse import inspector, diagrams
++import astroid
++
++# Original example from PR
++code = '''
++class C(object):
++    def __init__(self, a: str = None):
++        self.a = a
++'''
++
++module = astroid.parse(code)
++project = inspector.Project('test')
++project.add_module(module)
++
++linker = inspector.Linker(project)
++linker.visit_project(project)
++
++cls = module.body[0]
++diagram = diagrams.ClassDiagram('test', 'ALL')
++diagram.add_object(cls.name, cls)
++
++attrs = diagram.get_attrs(cls)
++print("Expected: a : String (or similar)")
++print("Actual:  ", attrs[0] if attrs else "No attributes")
+diff --git a/handle_assignattr_patch.py b/handle_assignattr_patch.py
+new file mode 100644
+index 000000000..113abecae
+--- /dev/null
++++ b/handle_assignattr_patch.py
+@@ -0,0 +1,38 @@
++# This shows the modification needed for handle_assignattr_type
++
++@staticmethod
++def handle_assignattr_type(node, parent):
++    """handle an astroid.assignattr node
++
++    handle instance_attrs_type
++    """
++    try:
++        values = set(node.infer())
++        
++        # Check if we're in a function and the assigned value is a parameter with type hint
++        if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++            # Get the function containing this assignment
++            frame = node.frame()
++            if isinstance(frame, astroid.FunctionDef):
++                param_name = node.parent.value.name
++                # Check if this name corresponds to a parameter
++                for i, arg in enumerate(frame.args.args):
++                    if arg.name == param_name:
++                        # Check if this parameter has a type annotation
++                        if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                            annotation = frame.args.annotations[i]
++                            # Try to resolve the annotation to a class
++                            if isinstance(annotation, astroid.Name):
++                                try:
++                                    # Try to infer what the annotation refers to
++                                    for inferred in annotation.infer():
++                                        if isinstance(inferred, astroid.ClassDef):
++                                            values.add(inferred)
++                                except astroid.InferenceError:
++                                    pass
++                        break
++        
++        current = set(parent.instance_attrs_type[node.attrname])
++        parent.instance_attrs_type[node.attrname] = list(current | values)
++    except astroid.InferenceError:
++        pass
+diff --git a/new_handle_assignattr.txt b/new_handle_assignattr.txt
+new file mode 100644
+index 000000000..0ad0198c4
+--- /dev/null
++++ b/new_handle_assignattr.txt
+@@ -0,0 +1,36 @@
++    @staticmethod
++    def handle_assignattr_type(node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
+diff --git a/pylint/pyreverse/inspector.py b/pylint/pyreverse/inspector.py
+index 8fa122022..70c36ef0b 100644
+--- a/pylint/pyreverse/inspector.py
++++ b/pylint/pyreverse/inspector.py
+@@ -223,19 +223,439 @@ class Linker(IdGeneratorMixIn, utils.LocalsVisitor):
+         except astroid.InferenceError:
+             pass
+ 
+-    @staticmethod
+-    def handle_assignattr_type(node, parent):
++    
++    
++    def handle_assignattr_type(self, node, parent):
+         """handle an astroid.assignattr node
+ 
+         handle instance_attrs_type
+         """
+         try:
+             values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
+             current = set(parent.instance_attrs_type[node.attrname])
+             parent.instance_attrs_type[node.attrname] = list(current | values)
+         except astroid.InferenceError:
+             pass
+ 
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++    
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++    
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++    
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++    
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++    
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
++
++    def handle_assignattr_type(self, node, parent):
++        """handle an astroid.assignattr node
++
++        handle instance_attrs_type
++        """
++        try:
++            values = set(node.infer())
++            
++            # Check if we're in a function and the assigned value is a parameter with type hint
++            if isinstance(node.parent, astroid.Assign) and isinstance(node.parent.value, astroid.Name):
++                # Get the function containing this assignment
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    param_name = node.parent.value.name
++                    # Check if this name corresponds to a parameter
++                    for i, arg in enumerate(frame.args.args):
++                        if arg.name == param_name:
++                            # Check if this parameter has a type annotation
++                            if i < len(frame.args.annotations) and frame.args.annotations[i]:
++                                annotation = frame.args.annotations[i]
++                                # Try to resolve the annotation to a class
++                                if isinstance(annotation, astroid.Name):
++                                    try:
++                                        # Try to infer what the annotation refers to
++                                        for inferred in annotation.infer():
++                                            if isinstance(inferred, astroid.ClassDef):
++                                                values.add(inferred)
++                                    except astroid.InferenceError:
++                                        pass
++                            break
++            
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
++        except astroid.InferenceError:
++            pass
+     def visit_import(self, node):
+         """visit an astroid.Import node
+ 
+diff --git a/replace_method.py b/replace_method.py
+new file mode 100644
+index 000000000..9e9c8192e
+--- /dev/null
++++ b/replace_method.py
+@@ -0,0 +1,22 @@
++import re
++
++# Read the original file
++with open('./pylint/pyreverse/inspector.py', 'r') as f:
++    content = f.read()
++
++# Read the new method
++with open('new_handle_assignattr.txt', 'r') as f:
++    new_method = f.read()
++
++# Find and replace the handle_assignattr_type method
++# Match from @staticmethod to the end of the method (next method starts with def at same indentation)
++pattern = r'(@staticmethod\s+def handle_assignattr_type\(node, parent\):.*?)(\n    def )'
++replacement = new_method + r'\2'
++
++new_content = re.sub(pattern, replacement, content, flags=re.DOTALL)
++
++# Write back
++with open('./pylint/pyreverse/inspector.py', 'w') as f:
++    f.write(new_content)
++
++print("Method replaced successfully")
+diff --git a/test_astroid_assignment.py b/test_astroid_assignment.py
+new file mode 100644
+index 000000000..7e72a06a3
+--- /dev/null
++++ b/test_astroid_assignment.py
+@@ -0,0 +1,25 @@
++import astroid
++
++code = '''
++class C(object):
++    def __init__(self, a: str = None):
++        self.a = a
++'''
++
++module = astroid.parse(code)
++cls = module.body[0]
++init_method = cls.body[0]
++assignment = init_method.body[0]  # self.a = a
++
++print("Assignment:", assignment)
++print("Target:", assignment.targets[0])
++print("Value:", assignment.value)
++print("Value name:", assignment.value.name)
++
++# Check if we can trace back to the parameter
++print("\nChecking if value is a parameter:")
++for i, arg in enumerate(init_method.args.args):
++    if arg.name == assignment.value.name:
++        print(f"Found parameter '{arg.name}' at index {i}")
++        if i < len(init_method.args.annotations) and init_method.args.annotations[i]:
++            print(f"Has annotation: {init_method.args.annotations[i]}")
+diff --git a/test_astroid_type_hints.py b/test_astroid_type_hints.py
+new file mode 100644
+index 000000000..441ca56d1
+--- /dev/null
++++ b/test_astroid_type_hints.py
+@@ -0,0 +1,17 @@
++import astroid
++
++code = '''
++class C(object):
++    def __init__(self, a: str = None):
++        self.a = a
++'''
++
++module = astroid.parse(code)
++cls = module.body[0]
++init_method = cls.body[0]
++
++print("Function name:", init_method.name)
++print("Arguments:", init_method.args)
++print("Args annotations:", init_method.args.annotations)
++print("First arg:", init_method.args.args[1])  # Skip 'self'
++print("First arg annotation:", init_method.args.annotations[1])
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 000000000..872f34793
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,54 @@
++from pylint.pyreverse import inspector, diagrams
++import astroid
++
++# Test various edge cases
++code = '''
++from typing import List, Optional, Union
++
++class TestClass:
++    def __init__(self, 
++                 simple: str,
++                 with_default: int = 42,
++                 optional: Optional[str] = None,
++                 union_type: Union[str, int] = "hello",
++                 no_hint = "no type hint",
++                 list_type: List[str] = None):
++        self.simple = simple
++        self.with_default = with_default
++        self.optional = optional
++        self.union_type = union_type
++        self.no_hint = no_hint
++        self.list_type = list_type
++        self.not_param = "direct assignment"  # This should not get type hint
++'''
++
++# Parse and analyze
++module = astroid.parse(code)
++project = inspector.Project('test')
++project.add_module(module)
++
++linker = inspector.Linker(project)
++linker.visit_project(project)
++
++# Check the results
++cls = module.body[1]  # Skip the import
++print(f"Class {cls.name}:")
++print(f"Instance attributes with types:")
++for attr_name, types in cls.instance_attrs_type.items():
++    type_names = []
++    for t in types:
++        if hasattr(t, 'name'):
++            type_names.append(t.name)
++        elif isinstance(t, astroid.Const):
++            type_names.append(str(type(t.value).__name__))
++        else:
++            type_names.append(str(t))
++    print(f"  {attr_name}: {', '.join(type_names)}")
++
++# Create diagram and check output
++diagram = diagrams.ClassDiagram('test', 'ALL')
++diagram.add_object(cls.name, cls)
++attrs = diagram.get_attrs(cls)
++print("\nAttributes in diagram:")
++for attr in attrs:
++    print(f"  {attr}")
+diff --git a/test_edge_cases_fixed.py b/test_edge_cases_fixed.py
+new file mode 100644
+index 000000000..0746a1132
+--- /dev/null
++++ b/test_edge_cases_fixed.py
+@@ -0,0 +1,40 @@
++from pylint.pyreverse import inspector, diagrams
++import astroid
++
++# Test various edge cases
++code = '''
++from typing import List, Optional, Union
++
++class TestClass:
++    def __init__(self, 
++                 simple: str,
++                 with_default: int = 42,
++                 optional: Optional[str] = None,
++                 union_type: Union[str, int] = "hello",
++                 no_hint = "no type hint",
++                 list_type: List[str] = None):
++        self.simple = simple
++        self.with_default = with_default
++        self.optional = optional
++        self.union_type = union_type
++        self.no_hint = no_hint
++        self.list_type = list_type
++        self.not_param = "direct assignment"  # This should not get type hint
++'''
++
++# Parse and analyze
++module = astroid.parse(code)
++project = inspector.Project('test')
++project.add_module(module)
++
++linker = inspector.Linker(project)
++linker.visit_project(project)
++
++# Create diagram and check output
++cls = module.body[1]  # Skip the import
++diagram = diagrams.ClassDiagram('test', 'ALL')
++diagram.add_object(cls.name, cls)
++attrs = diagram.get_attrs(cls)
++print("Attributes in diagram:")
++for attr in attrs:
++    print(f"  {attr}")
+diff --git a/test_pr_example.py b/test_pr_example.py
+new file mode 100644
+index 000000000..bae3f4f17
+--- /dev/null
++++ b/test_pr_example.py
+@@ -0,0 +1,28 @@
++from pylint.pyreverse import inspector, diagrams
++import astroid
++
++# The exact code from the PR
++code = '''
++class C(object):
++    def __init__(self, a: str = None):
++        self.a = a
++'''
++
++# Parse and analyze
++module = astroid.parse(code)
++project = inspector.Project('test')
++project.add_module(module)
++
++linker = inspector.Linker(project)
++linker.visit_project(project)
++
++# Create a class diagram
++diagram = diagrams.ClassDiagram('test', 'ALL')
++
++# Add the class to the diagram
++cls = module.body[0]
++diagram.add_object(cls.name, cls)
++
++# Get attributes as they would appear in the diagram
++attrs = diagram.get_attrs(cls)
++print("Attributes in diagram:", attrs)
+diff --git a/test_pyreverse_fix.py b/test_pyreverse_fix.py
+new file mode 100644
+index 000000000..f8b41c0a9
+--- /dev/null
++++ b/test_pyreverse_fix.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python
++"""Test script to verify pyreverse handles type hints correctly"""
++
++import os
++import sys
++import tempfile
++import subprocess
++
++# Create test file with type hints
++test_code = '''
++class C(object):
++    def __init__(self, a: str = None):
++        self.a = a
++        
++class D:
++    def __init__(self, name: str, age: int = 0, active: bool = True):
++        self.name = name
++        self.age = age
++        self.active = active
++'''
++
++# Write test file
++with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
++    f.write(test_code)
++    test_file = f.name
++
++try:
++    # Run pyreverse to generate a simple text output
++    cmd = [sys.executable, '-m', 'pylint.pyreverse.main', '-o', 'txt', test_file]
++    result = subprocess.run(cmd, capture_output=True, text=True)
++    
++    print("STDOUT:")
++    print(result.stdout)
++    print("\nSTDERR:")
++    print(result.stderr)
++    
++    # Check if classes.txt was created
++    if os.path.exists('classes.txt'):
++        print("\nGenerated classes.txt content:")
++        with open('classes.txt', 'r') as f:
++            print(f.read())
++        os.remove('classes.txt')
++    
++    # Also try to use the inspector directly
++    print("\n\nDirect inspection test:")
++    from pylint.pyreverse import inspector
++    import astroid
++    
++    # Parse the code
++    module = astroid.parse(test_code)
++    
++    # Create a project and linker
++    project = inspector.Project('test')
++    project.add_module(module)
++    
++    linker = inspector.Linker(project)
++    linker.visit_project(project)
++    
++    # Check the results
++    for cls in module.body:
++        if isinstance(cls, astroid.ClassDef):
++            print(f"\nClass {cls.name}:")
++            print(f"  instance_attrs_type: {cls.instance_attrs_type}")
++            
++finally:
++    # Clean up
++    if os.path.exists(test_file):
++        os.remove(test_file)
+diff --git a/test_type_hints.py b/test_type_hints.py
+new file mode 100644
+index 000000000..a90f4b2dc
+--- /dev/null
++++ b/test_type_hints.py
+@@ -0,0 +1,3 @@
++class C(object):
++    def __init__(self, a: str = None):
++        self.a = a

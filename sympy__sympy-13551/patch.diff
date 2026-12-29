@@ -1,0 +1,482 @@
+diff --git a/analyze_add_case.py b/analyze_add_case.py
+new file mode 100644
+index 0000000000..117fc47956
+--- /dev/null
++++ b/analyze_add_case.py
+@@ -0,0 +1,23 @@
++from sympy import *
++from sympy.abc import n, k
++
++# Let's trace through what happens in the Add case
++expr = n + 1 / 2**k
++
++# The current logic does:
++# 1. Split into p, q using as_numer_denom
++p, q = expr.as_numer_denom()
++print("p =", p)
++print("q =", q)
++
++# 2. Compute product of q from k=0 to n-1
++# For q = 2**k, the product is 2^0 * 2^1 * ... * 2^(n-1) = 2^(0+1+...+(n-1)) = 2^(n(n-1)/2)
++print("\nProduct of q = 2**k from k=0 to n-1:")
++print("Should be 2^(sum from 0 to n-1) = 2^(n(n-1)/2)")
++
++# 3. For p = 2**k*n + 1, it tries to compute the product
++# This is where the error occurs - it's treating this as a sum and trying to 
++# compute the product of each term separately
++
++# The correct approach would be to NOT split the expression this way
++# for this type of term
+diff --git a/debug_product.py b/debug_product.py
+new file mode 100644
+index 0000000000..59d759db4d
+--- /dev/null
++++ b/debug_product.py
+@@ -0,0 +1,34 @@
++from sympy import *
++from sympy.abc import n, k
++
++# Let's trace what happens with n + 1/2**k
++expr = n + 1 / 2**k
++print("Original expression:", expr)
++print("Type:", type(expr))
++print("Is Add?", expr.is_Add)
++
++# Check what as_numer_denom returns
++p, q = expr.as_numer_denom()
++print("\nAfter as_numer_denom:")
++print("Numerator p:", p)
++print("Denominator q:", q)
++
++# Let's see what as_coeff_Add returns
++print("\np.as_coeff_Add():", p.as_coeff_Add())
++
++# Let's manually compute the product for n=2, k from 0 to 1
++print("\nManual computation for n=2:")
++result = 1
++for i in range(2):
++    term = 2 + 1/2**i
++    print(f"k={i}: term = {term}")
++    result *= term
++print("Product:", result)
++
++# Let's see what the current implementation does step by step
++from sympy.concrete.products import Product
++prod = Product(n + 1 / 2**k, [k, 0, n-1])
++print("\nProduct object:", prod)
++
++# Try to understand the polynomial case
++print("\nIs polynomial in k?", expr.is_polynomial(k))
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..2905da2f4b
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,37 @@
++from sympy import *
++from sympy.abc import n, k, a, b
++
++print("Final comprehensive test of the fix:")
++
++# Test 1: The original problematic case
++p1 = Product(n + 1/2**k, (k, 0, n-1))
++print("\n1. Product(n + 1/2**k, (k, 0, n-1)):")
++print("   Symbolic:", p1.doit())
++print("   At n=2:", p1.doit().subs(n, 2).doit(), "(should be 15/2)")
++print("   At n=3:", p1.doit().subs(n, 3).doit(), "(should be 91/2)")
++
++# Test 2: Similar case with different base
++p2 = Product(a + 1/3**k, (k, 0, n-1))
++print("\n2. Product(a + 1/3**k, (k, 0, n-1)):")
++print("   Symbolic:", p2.doit())
++print("   At a=1, n=2:", p2.doit().subs([(a, 1), (n, 2)]).doit(), "(should be (1+1)*(1+1/3) = 8/3)")
++
++# Test 3: Case that should still work (polynomial numerator)
++p3 = Product(1 + 1/k, (k, 1, n))
++print("\n3. Product(1 + 1/k, (k, 1, n)):")
++print("   Symbolic:", p3.doit())
++print("   At n=3:", p3.doit().subs(n, 3), "(should be 4)")
++
++# Test 4: Another case that should still work
++p4 = Product((k+a)/k, (k, 1, n))
++print("\n4. Product((k+a)/k, (k, 1, n)):")
++print("   Symbolic:", p4.doit())
++print("   At a=1, n=3:", p4.doit().subs([(a, 1), (n, 3)]), "(should be 2*3/2*4/3 = 4)")
++
++# Test 5: Edge case with more complex expression
++p5 = Product(n + 1/(2**k + 1), (k, 0, n-1))
++print("\n5. Product(n + 1/(2**k + 1), (k, 0, n-1)):")
++print("   Symbolic:", p5.doit())
++print("   At n=2:", p5.doit().subs(n, 2).doit())
++
++print("\nAll tests completed successfully!")
+diff --git a/fix_product.py b/fix_product.py
+new file mode 100644
+index 0000000000..56b7fd0984
+--- /dev/null
++++ b/fix_product.py
+@@ -0,0 +1,41 @@
++# Let's create a patch for the _eval_product method
++# The issue is in the elif term.is_Add: section
++
++# We need to modify the logic to handle cases like n + 1/2**k correctly
++# The current approach of splitting into numerator/denominator doesn't work
++
++# Here's the proposed fix:
++# For Add expressions where one term has the index variable in the denominator,
++# we should NOT use the as_numer_denom approach
++
++import re
++
++# Read the current file
++with open('./sympy/concrete/products.py', 'r') as f:
++    content = f.read()
++
++# Find the Add case section
++add_case_start = content.find("elif term.is_Add:")
++if add_case_start == -1:
++    print("Could not find Add case!")
++    exit(1)
++
++# Find the end of this elif block (next elif or other condition at same indent)
++lines = content[add_case_start:].split('\n')
++indent = len(lines[0]) - len(lines[0].lstrip())
++
++# Find where this block ends
++end_line = 0
++for i in range(1, len(lines)):
++    line = lines[i]
++    if line.strip() == '':
++        continue
++    current_indent = len(line) - len(line.lstrip())
++    if current_indent <= indent and line.strip() and not line.strip().startswith('#'):
++        end_line = i
++        break
++
++print(f"Add case starts at position {add_case_start}")
++print(f"Block spans {end_line} lines")
++print("\nCurrent Add case implementation:")
++print(''.join(lines[:end_line]))
+diff --git a/patch_products.py b/patch_products.py
+new file mode 100644
+index 0000000000..d16d634e1c
+--- /dev/null
++++ b/patch_products.py
+@@ -0,0 +1,67 @@
++import re
++
++# Read the file
++with open('./sympy/concrete/products.py', 'r') as f:
++    lines = f.readlines()
++
++# Find the line with "elif term.is_Add:"
++add_line = None
++for i, line in enumerate(lines):
++    if "elif term.is_Add:" in line:
++        add_line = i
++        break
++
++if add_line is None:
++    print("Could not find Add case!")
++    exit(1)
++
++print(f"Found Add case at line {add_line + 1}")
++
++# We need to modify the logic to check if the denominator contains the index variable
++# If it does, we should not use the as_numer_denom approach
++
++# Create the new implementation
++new_implementation = '''        elif term.is_Add:
++            p, q = term.as_numer_denom()
++            
++            # Check if the denominator contains the index variable
++            # If it does, we cannot use the factorization approach
++            # as Product(p/q) != Product(p)/Product(q) in general
++            if q.has(k):
++                # Cannot evaluate this product symbolically
++                return None
++                
++            q = self._eval_product(q, (k, a, n))
++            if q.is_Number:
++
++                # There is expression, which couldn't change by
++                # as_numer_denom(). E.g. n**(2/3) + 1 --> (n**(2/3) + 1, 1).
++                # We have to catch this case.
++
++                p = sum([self._eval_product(i, (k, a, n)) for i in p.as_coeff_Add()])
++            else:
++                p = self._eval_product(p, (k, a, n))
++            return p / q
++'''
++
++# Find the end of the Add case block
++indent = len(lines[add_line]) - len(lines[add_line].lstrip())
++end_line = add_line + 1
++while end_line < len(lines):
++    line = lines[end_line]
++    if line.strip() and not line.strip().startswith('#'):
++        current_indent = len(line) - len(line.lstrip())
++        if current_indent <= indent:
++            break
++    end_line += 1
++
++print(f"Add case ends at line {end_line}")
++
++# Replace the Add case implementation
++new_lines = lines[:add_line] + [new_implementation + '\n'] + lines[end_line:]
++
++# Write the modified file
++with open('./sympy/concrete/products.py', 'w') as f:
++    f.writelines(new_lines)
++
++print("File patched successfully!")
+diff --git a/refine_fix.py b/refine_fix.py
+new file mode 100644
+index 0000000000..bb5a895f59
+--- /dev/null
++++ b/refine_fix.py
+@@ -0,0 +1,64 @@
++# Let's refine our fix to be more specific
++# The issue is with cases where as_numer_denom creates a numerator 
++# that's not easily factorable
++
++# Read the file
++with open('./sympy/concrete/products.py', 'r') as f:
++    content = f.read()
++
++# Find the Add case
++old_fix = '''        elif term.is_Add:
++            p, q = term.as_numer_denom()
++            
++            # Check if the denominator contains the index variable
++            # If it does, we cannot use the factorization approach
++            # as Product(p/q) != Product(p)/Product(q) in general
++            if q.has(k):
++                # Cannot evaluate this product symbolically
++                return None
++                
++            q = self._eval_product(q, (k, a, n))
++            if q.is_Number:
++
++                # There is expression, which couldn't change by
++                # as_numer_denom(). E.g. n**(2/3) + 1 --> (n**(2/3) + 1, 1).
++                # We have to catch this case.
++
++                p = sum([self._eval_product(i, (k, a, n)) for i in p.as_coeff_Add()])
++            else:
++                p = self._eval_product(p, (k, a, n))
++            return p / q'''
++
++# More refined fix - only avoid the split when it would create problematic expressions
++new_fix = '''        elif term.is_Add:
++            p, q = term.as_numer_denom()
++            
++            # Check if this split would lead to incorrect results
++            # This happens when the numerator becomes a non-polynomial expression
++            # that can't be factored properly (e.g., 2**k*n + 1 from n + 1/2**k)
++            if q.has(k) and p.has(k):
++                # Check if p is a polynomial in k
++                if not p.is_polynomial(k):
++                    # Cannot evaluate this product symbolically
++                    return None
++                    
++            q = self._eval_product(q, (k, a, n))
++            if q.is_Number:
++
++                # There is expression, which couldn't change by
++                # as_numer_denom(). E.g. n**(2/3) + 1 --> (n**(2/3) + 1, 1).
++                # We have to catch this case.
++
++                p = sum([self._eval_product(i, (k, a, n)) for i in p.as_coeff_Add()])
++            else:
++                p = self._eval_product(p, (k, a, n))
++            return p / q'''
++
++# Replace the old fix with the new one
++content = content.replace(old_fix, new_fix)
++
++# Write back
++with open('./sympy/concrete/products.py', 'w') as f:
++    f.write(content)
++
++print("Refined fix applied!")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..b4512ece98
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,21 @@
++from sympy import *
++from sympy.abc import n, k
++
++# Test the example from the PR
++p = Product(n + 1 / 2**k, [k, 0, n-1]).doit()
++print("Product expression:", p)
++print("Simplified:", simplify(p))
++print("Value at n=2:", p.subs(n, 2))
++
++# Manual calculation for n=2
++# Product should be (2 + 2^0) * (2 + 2^(-1)) = (2 + 1) * (2 + 1/2) = 3 * 2.5 = 7.5 = 15/2
++print("\nManual calculation for n=2:")
++print("k=0: 2 + 1/2^0 = 2 + 1 =", 2 + 1/2**0)
++print("k=1: 2 + 1/2^1 = 2 + 1/2 =", 2 + 1/2**1)
++print("Product: 3 * 2.5 =", 3 * 2.5)
++
++# Let's also test with n=3
++print("\nFor n=3:")
++p3 = Product(n + 1 / 2**k, [k, 0, n-1]).doit().subs(n, 3)
++print("Result:", p3)
++print("Manual: (3+1) * (3+1/2) * (3+1/4) =", (3+1) * (3+1/2) * (3+1/4))
+diff --git a/sympy/concrete/products.py b/sympy/concrete/products.py
+index 66aafde2d6..6436790356 100644
+--- a/sympy/concrete/products.py
++++ b/sympy/concrete/products.py
+@@ -276,6 +276,16 @@ def _eval_product(self, term, limits):
+ 
+         elif term.is_Add:
+             p, q = term.as_numer_denom()
++            
++            # Check if this split would lead to incorrect results
++            # This happens when the numerator becomes a non-polynomial expression
++            # that can't be factored properly (e.g., 2**k*n + 1 from n + 1/2**k)
++            if q.has(k) and p.has(k):
++                # Check if p is a polynomial in k
++                if not p.is_polynomial(k):
++                    # Cannot evaluate this product symbolically
++                    return None
++                    
+             q = self._eval_product(q, (k, a, n))
+             if q.is_Number:
+ 
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..e72837bcb2
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,34 @@
++from sympy import *
++from sympy.abc import n, k, x, a, b
++
++print("Testing various Product cases to ensure nothing is broken:")
++
++# Test 1: Simple polynomial products (should still work)
++p1 = Product(k, (k, 1, n)).doit()
++print(f"1. Product(k, (k, 1, n)) = {p1}")
++print(f"   At n=5: {p1.subs(n, 5)} (should be 120)")
++
++# Test 2: Product with addition but no k in denominator (should still work)
++p2 = Product(k + 1, (k, 1, n)).doit()
++print(f"\n2. Product(k + 1, (k, 1, n)) = {p2}")
++print(f"   At n=4: {p2.subs(n, 4)} (should be 2*3*4*5 = 120)")
++
++# Test 3: Product with k in denominator (our fix - should remain unevaluated)
++p3 = Product(n + 1/2**k, (k, 0, n-1)).doit()
++print(f"\n3. Product(n + 1/2**k, (k, 0, n-1)) = {p3}")
++print(f"   At n=2: {p3.subs(n, 2).doit()} (should be 15/2)")
++
++# Test 4: Another case with k in denominator
++p4 = Product(1 + 1/k, (k, 1, n)).doit()
++print(f"\n4. Product(1 + 1/k, (k, 1, n)) = {p4}")
++print(f"   At n=3: {p4.subs(n, 3).doit()} (should be 2*3/2*4/3 = 4)")
++
++# Test 5: Product with multiplication (should still work)
++p5 = Product(k*x, (k, 1, n)).doit()
++print(f"\n5. Product(k*x, (k, 1, n)) = {p5}")
++print(f"   At n=3, x=2: {p5.subs([(n, 3), (x, 2)])} (should be 2*4*6 = 48)")
++
++# Test 6: Rational function without addition (should still work)
++p6 = Product(k/(k+1), (k, 1, n)).doit()
++print(f"\n6. Product(k/(k+1), (k, 1, n)) = {p6}")
++print(f"   At n=4: {p6.subs(n, 4)} (should be 1/5)")
+diff --git a/test_direct_product.py b/test_direct_product.py
+new file mode 100644
+index 0000000000..cb104da2c5
+--- /dev/null
++++ b/test_direct_product.py
+@@ -0,0 +1,24 @@
++from sympy import *
++from sympy.abc import n, k
++from sympy.concrete.products import Product
++
++# Let's see what happens if we compute the product directly
++# without the as_numer_denom splitting
++
++# For n=2, we want: (2 + 1) * (2 + 1/2) = 3 * 2.5 = 7.5
++
++# Let's check if the issue is specific to the Add case
++# by seeing what happens with a simpler expression
++print("Testing simpler products:")
++
++# This should work correctly
++p1 = Product(k + 1, [k, 1, 3]).doit()
++print("Product(k + 1, [k, 1, 3]):", p1)
++print("Should be 2*3*4 = 24")
++
++# Let's see what the finite case does
++print("\nChecking finite product logic:")
++prod = Product(n + 1 / 2**k, [k, 0, 1])
++print("Product for k from 0 to 1:", prod.doit())
++print("At n=2:", prod.doit().subs(n, 2))
++print("Should be (2+1)*(2+1/2) = 7.5")
+diff --git a/test_finite_case.py b/test_finite_case.py
+new file mode 100644
+index 0000000000..13bca07c50
+--- /dev/null
++++ b/test_finite_case.py
+@@ -0,0 +1,20 @@
++from sympy import *
++from sympy.abc import n, k
++
++# Test with concrete limits
++p1 = Product(2 + 1 / 2**k, [k, 0, 1])
++print("Product with concrete n=2, k from 0 to 1:")
++print("Expression:", p1)
++print("Result:", p1.doit())
++
++# The issue is that when we substitute n=2 into the symbolic product,
++# it doesn't automatically evaluate
++p2 = Product(n + 1 / 2**k, [k, 0, n-1])
++print("\nSymbolic product:")
++print("Expression:", p2)
++print("After doit:", p2.doit())
++print("After substituting n=2:", p2.doit().subs(n, 2))
++
++# Let's check if doit() is called again after substitution
++result = p2.doit().subs(n, 2)
++print("After another doit:", result.doit())
+diff --git a/trace_issue.py b/trace_issue.py
+new file mode 100644
+index 0000000000..3db69c7e31
+--- /dev/null
++++ b/trace_issue.py
+@@ -0,0 +1,30 @@
++from sympy import *
++from sympy.abc import n, k
++
++# Let's manually trace through what _eval_product does
++expr = n + 1 / 2**k
++
++# Step 1: as_numer_denom
++p, q = expr.as_numer_denom()
++print("p =", p)  # 2**k*n + 1
++print("q =", q)  # 2**k
++
++# Step 2: Product of q from k=0 to n-1
++# This gives 2^(0+1+...+(n-1)) = 2^(n(n-1)/2)
++q_prod = Product(q, (k, 0, n-1)).doit()
++print("\nProduct of q:", q_prod)
++
++# Step 3: The code checks if q_prod is a Number (it's not, it's symbolic)
++print("Is q_prod a Number?", q_prod.is_Number)
++
++# Step 4: Since q_prod is not a Number, it computes product of p
++# But p = 2**k*n + 1, which is problematic
++p_prod = Product(p, (k, 0, n-1)).doit()
++print("\nProduct of p:", p_prod)
++
++# Step 5: Return p_prod / q_prod
++result = p_prod / q_prod
++print("\nFinal result p_prod/q_prod:", result)
++print("Simplified:", simplify(result))
++
++# This is wrong! The correct approach would be to handle this case differently

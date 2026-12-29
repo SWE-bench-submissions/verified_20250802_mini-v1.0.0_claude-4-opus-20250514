@@ -1,0 +1,354 @@
+diff --git a/django/db/models/fields/related.py b/django/db/models/fields/related.py
+index d517d7269b..c2aea9c730 100644
+--- a/django/db/models/fields/related.py
++++ b/django/db/models/fields/related.py
+@@ -914,7 +914,7 @@ class ForeignKey(ForeignObject):
+             return
+ 
+         using = router.db_for_read(self.remote_field.model, instance=model_instance)
+-        qs = self.remote_field.model._default_manager.using(using).filter(
++        qs = self.remote_field.model._base_manager.using(using).filter(
+             **{self.remote_field.field_name: value}
+         )
+         qs = qs.complex_filter(self.get_limit_choices_to())
+diff --git a/test_foreignkey_edge_cases.py b/test_foreignkey_edge_cases.py
+new file mode 100644
+index 0000000000..7e60679e2a
+--- /dev/null
++++ b/test_foreignkey_edge_cases.py
+@@ -0,0 +1,144 @@
++import django
++from django.conf import settings
++
++# Configure Django settings first
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.core.exceptions import ValidationError
++
++# Test 1: Original scenario with custom manager
++class ArticleManager(models.Manager):
++    def get_queryset(self):
++        qs = super().get_queryset()
++        return qs.filter(archived=False)
++
++class Article(models.Model):
++    title = models.CharField(max_length=100)
++    archived = models.BooleanField(default=False)
++    objects = ArticleManager()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class FavoriteArticles(models.Model):
++    article = models.ForeignKey(Article, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test 2: Model without custom manager (should still work)
++class SimpleModel(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class RelatedToSimple(models.Model):
++    simple = models.ForeignKey(SimpleModel, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test 3: Model with limit_choices_to
++class Category(models.Model):
++    name = models.CharField(max_length=100)
++    active = models.BooleanField(default=True)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class ItemWithLimitedCategory(models.Model):
++    category = models.ForeignKey(
++        Category, 
++        on_delete=models.CASCADE,
++        limit_choices_to={'active': True}
++    )
++    
++    class Meta:
++        app_label = 'test_app'
++
++if __name__ == "__main__":
++    from django.db import connection
++    
++    # Create tables
++    with connection.schema_editor() as schema_editor:
++        schema_editor.create_model(Article)
++        schema_editor.create_model(FavoriteArticles)
++        schema_editor.create_model(SimpleModel)
++        schema_editor.create_model(RelatedToSimple)
++        schema_editor.create_model(Category)
++        schema_editor.create_model(ItemWithLimitedCategory)
++    
++    print("=== Test 1: Custom manager filtering ===")
++    archived_article = Article.objects.create(title="Archived", archived=True)
++    normal_article = Article.objects.create(title="Normal", archived=False)
++    
++    # Should pass with base manager
++    fav1 = FavoriteArticles(article_id=archived_article.id)
++    try:
++        fav1.full_clean()
++        print("PASS: Validation passed for archived article (now works with base manager)")
++    except ValidationError as e:
++        print(f"FAIL: Validation failed for archived article: {e}")
++    
++    # Should still pass for normal articles
++    fav2 = FavoriteArticles(article_id=normal_article.id)
++    try:
++        fav2.full_clean()
++        print("PASS: Validation passed for normal article")
++    except ValidationError as e:
++        print(f"FAIL: Validation failed for normal article: {e}")
++    
++    print("\n=== Test 2: Model without custom manager ===")
++    simple = SimpleModel.objects.create(name="Simple")
++    related = RelatedToSimple(simple_id=simple.id)
++    try:
++        related.full_clean()
++        print("PASS: Validation passed for simple model")
++    except ValidationError as e:
++        print(f"FAIL: Validation failed for simple model: {e}")
++    
++    print("\n=== Test 3: ForeignKey with limit_choices_to ===")
++    active_cat = Category.objects.create(name="Active", active=True)
++    inactive_cat = Category.objects.create(name="Inactive", active=False)
++    
++    # Should pass for active category
++    item1 = ItemWithLimitedCategory(category_id=active_cat.id)
++    try:
++        item1.full_clean()
++        print("PASS: Validation passed for active category")
++    except ValidationError as e:
++        print(f"FAIL: Validation failed for active category: {e}")
++    
++    # Should fail for inactive category (limit_choices_to still applies)
++    item2 = ItemWithLimitedCategory(category_id=inactive_cat.id)
++    try:
++        item2.full_clean()
++        print("FAIL: Validation passed for inactive category (should have failed!)")
++    except ValidationError as e:
++        print(f"PASS: Validation correctly failed for inactive category: {e}")
++    
++    print("\n=== Test 4: Non-existent ID ===")
++    # Should still fail for truly non-existent IDs
++    fav_bad = FavoriteArticles(article_id=9999)
++    try:
++        fav_bad.full_clean()
++        print("FAIL: Validation passed for non-existent ID (should have failed!)")
++    except ValidationError as e:
++        print(f"PASS: Validation correctly failed for non-existent ID: {e}")
+diff --git a/test_foreignkey_validation.py b/test_foreignkey_validation.py
+new file mode 100644
+index 0000000000..4907e7b953
+--- /dev/null
++++ b/test_foreignkey_validation.py
+@@ -0,0 +1,83 @@
++import django
++from django.conf import settings
++
++# Configure Django settings first
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Now define the models
++from django.db import models
++from django import forms
++from django.core.exceptions import ValidationError
++
++# Define the models as described in the PR
++class ArticleManager(models.Manager):
++    def get_queryset(self):
++        qs = super().get_queryset()
++        return qs.filter(archived=False)
++
++class Article(models.Model):
++    title = models.CharField(max_length=100)
++    archived = models.BooleanField(default=False)
++    # Don't include archived articles by default.
++    objects = ArticleManager()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class FavoriteArticles(models.Model):
++    article = models.ForeignKey(Article, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test the validation issue
++if __name__ == "__main__":
++    # Create tables
++    from django.db import connection
++    with connection.schema_editor() as schema_editor:
++        schema_editor.create_model(Article)
++        schema_editor.create_model(FavoriteArticles)
++    
++    # Create test data
++    archived_article = Article.objects.create(title="Archived Article", archived=True)
++    normal_article = Article.objects.create(title="Normal Article", archived=False)
++    
++    print(f"Created archived article with id: {archived_article.id}")
++    print(f"Created normal article with id: {normal_article.id}")
++    
++    # Test validation
++    fav = FavoriteArticles(article_id=archived_article.id)
++    
++    # This should fail with current implementation
++    try:
++        fav.full_clean()
++        print("Validation passed for archived article (unexpected!)")
++    except ValidationError as e:
++        print(f"Validation failed for archived article: {e}")
++    
++    # This should pass
++    fav2 = FavoriteArticles(article_id=normal_article.id)
++    try:
++        fav2.full_clean()
++        print("Validation passed for normal article (expected)")
++    except ValidationError as e:
++        print(f"Validation failed for normal article (unexpected!): {e}")
++    
++    # Show that base manager can see both articles
++    print(f"\nArticles visible to default manager: {list(Article.objects.values_list('id', 'title'))}")
++    print(f"Articles visible to base manager: {list(Article._base_manager.values_list('id', 'title'))}")
+diff --git a/test_form_behavior.py b/test_form_behavior.py
+new file mode 100644
+index 0000000000..bfac010404
+--- /dev/null
++++ b/test_form_behavior.py
+@@ -0,0 +1,96 @@
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django import forms
++from django.core.exceptions import ValidationError
++
++# Models from PR description
++class ArticleManager(models.Manager):
++    def get_queryset(self):
++        qs = super().get_queryset()
++        return qs.filter(archived=False)
++
++class Article(models.Model):
++    title = models.CharField(max_length=100)
++    archived = models.BooleanField(default=False)
++    objects = ArticleManager()
++    
++    class Meta:
++        app_label = 'test_app'
++
++class FavoriteArticles(models.Model):
++    article = models.ForeignKey(Article, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Form from PR description
++class FavoriteArticlesForm(forms.ModelForm):
++    class Meta:
++        model = FavoriteArticles
++        fields = '__all__'
++    
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        # Use the base manager to allow archived articles
++        self.fields['article'].queryset = Article._base_manager.all()
++
++if __name__ == "__main__":
++    from django.db import connection
++    
++    # Create tables
++    with connection.schema_editor() as schema_editor:
++        schema_editor.create_model(Article)
++        schema_editor.create_model(FavoriteArticles)
++    
++    # Create test data
++    archived = Article.objects.create(title="Archived Article", archived=True)
++    normal = Article.objects.create(title="Normal Article", archived=False)
++    
++    print("=== Testing Form Behavior ===")
++    
++    # Test form with archived article (should now work with our fix)
++    form1 = FavoriteArticlesForm(data={'article': archived.id})
++    if form1.is_valid():
++        print("PASS: Form validates with archived article (fixed!)")
++        instance = form1.save(commit=False)
++        print(f"  - Can create instance with archived article: {instance.article.title}")
++    else:
++        print(f"FAIL: Form doesn't validate with archived article: {form1.errors}")
++    
++    # Test form with normal article (should still work)
++    form2 = FavoriteArticlesForm(data={'article': normal.id})
++    if form2.is_valid():
++        print("PASS: Form validates with normal article")
++    else:
++        print(f"FAIL: Form doesn't validate with normal article: {form2.errors}")
++    
++    # Test form with invalid ID
++    form3 = FavoriteArticlesForm(data={'article': 9999})
++    if form3.is_valid():
++        print("FAIL: Form validates with non-existent article")
++    else:
++        print(f"PASS: Form correctly rejects non-existent article: {form3.errors}")
++    
++    # Show that the form field queryset includes archived articles
++    print(f"\nForm field queryset count: {form1.fields['article'].queryset.count()}")
++    print(f"Default manager count: {Article.objects.count()}")
++    print(f"Base manager count: {Article._base_manager.count()}")

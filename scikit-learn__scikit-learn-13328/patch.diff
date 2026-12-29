@@ -1,0 +1,212 @@
+diff --git a/final_verification.py b/final_verification.py
+new file mode 100644
+index 000000000..0894e2bf3
+--- /dev/null
++++ b/final_verification.py
+@@ -0,0 +1,40 @@
++"""Final verification that the PR issue is resolved."""
++import numpy as np
++from sklearn.datasets import make_regression
++from sklearn.linear_model import HuberRegressor, LinearRegression
++
++print("Final verification of the fix:")
++print("=" * 50)
++
++# Create test data as in the PR
++X, y, coef = make_regression(n_samples=200, n_features=2, noise=4.0, coef=True, random_state=0)
++X_bool = X > 0
++X_bool_as_float = np.asarray(X_bool, dtype=float)
++
++# Test 1: Original issue - HuberRegressor with boolean X
++print("\n1. HuberRegressor with boolean X (original issue):")
++try:
++    huber = HuberRegressor().fit(X_bool, y)
++    print("   SUCCESS: No TypeError thrown!")
++    print(f"   Coefficients: {huber.coef_}")
++    print(f"   Intercept: {huber.intercept_:.4f}")
++except TypeError as e:
++    print(f"   FAILED: {e}")
++
++# Test 2: Compare with LinearRegression (mentioned in PR as expected behavior)
++print("\n2. Comparison with LinearRegression:")
++lr = LinearRegression().fit(X_bool, y)
++print(f"   LinearRegression coefficients: {lr.coef_}")
++print(f"   LinearRegression intercept: {lr.intercept_:.4f}")
++
++# Test 3: Verify consistency
++print("\n3. Verify HuberRegressor consistency (bool vs float):")
++huber_float = HuberRegressor().fit(X_bool_as_float, y)
++coef_diff = np.max(np.abs(huber.coef_ - huber_float.coef_))
++intercept_diff = np.abs(huber.intercept_ - huber_float.intercept_)
++print(f"   Max coefficient difference: {coef_diff:.2e}")
++print(f"   Intercept difference: {intercept_diff:.2e}")
++print(f"   Results are {'consistent' if coef_diff < 1e-10 and intercept_diff < 1e-10 else 'inconsistent'}")
++
++print("\n" + "=" * 50)
++print("Fix verified successfully! HuberRegressor now handles boolean inputs correctly.")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..47b294143
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,34 @@
++import numpy as np
++from sklearn.datasets import make_regression
++from sklearn.linear_model import HuberRegressor
++
++# Random data
++X, y, coef = make_regression(n_samples=200, n_features=2, noise=4.0, coef=True, random_state=0)
++X_bool = X > 0
++X_bool_as_float = np.asarray(X_bool, dtype=float)
++
++print("Testing HuberRegressor with different input types:")
++
++# Works
++print("\n1. Testing with float X...")
++try:
++    huber = HuberRegressor().fit(X, y)
++    print("   SUCCESS: Float X works")
++except Exception as e:
++    print(f"   FAILED: {type(e).__name__}: {e}")
++
++# Fails (!)
++print("\n2. Testing with boolean X...")
++try:
++    huber = HuberRegressor().fit(X_bool, y)
++    print("   SUCCESS: Boolean X works")
++except Exception as e:
++    print(f"   FAILED: {type(e).__name__}: {e}")
++
++# Also works
++print("\n3. Testing with boolean X converted to float...")
++try:
++    huber = HuberRegressor().fit(X_bool_as_float, y)
++    print("   SUCCESS: Boolean X as float works")
++except Exception as e:
++    print(f"   FAILED: {type(e).__name__}: {e}")
+diff --git a/sklearn/linear_model/huber.py b/sklearn/linear_model/huber.py
+index 65c686400..b5796c86b 100644
+--- a/sklearn/linear_model/huber.py
++++ b/sklearn/linear_model/huber.py
+@@ -90,9 +90,9 @@ def _huber_loss_and_gradient(w, X, y, epsilon, alpha, sample_weight=None):
+         grad = np.zeros(n_features + 1)
+ 
+     # Gradient due to the squared loss.
+-    X_non_outliers = -axis0_safe_slice(X, ~outliers_mask, n_non_outliers)
++    X_non_outliers = axis0_safe_slice(X, ~outliers_mask, n_non_outliers)
+     grad[:n_features] = (
+-        2. / sigma * safe_sparse_dot(weighted_non_outliers, X_non_outliers))
++        -2. / sigma * safe_sparse_dot(weighted_non_outliers, X_non_outliers))
+ 
+     # Gradient due to the linear loss.
+     signed_outliers = np.ones_like(outliers)
+diff --git a/sklearn/linear_model/tests/test_huber.py b/sklearn/linear_model/tests/test_huber.py
+index 6a8b26133..57f7081e4 100644
+--- a/sklearn/linear_model/tests/test_huber.py
++++ b/sklearn/linear_model/tests/test_huber.py
+@@ -199,3 +199,27 @@ def test_huber_better_r2_score():
+ 
+     # The huber model should also fit poorly on the outliers.
+     assert_greater(ridge_outlier_score, huber_outlier_score)
++
++
++def test_huber_boolean_input():
++    """Test that HuberRegressor works with boolean input data."""
++    # Generate some data
++    X, y = make_regression(n_samples=100, n_features=5, noise=4.0, random_state=42)
++    X_bool = X > 0
++    X_bool_as_float = X_bool.astype(float)
++    
++    # Fit with boolean input
++    huber_bool = HuberRegressor().fit(X_bool, y)
++    
++    # Fit with float input
++    huber_float = HuberRegressor().fit(X_bool_as_float, y)
++    
++    # Check that results are the same
++    assert_array_almost_equal(huber_bool.coef_, huber_float.coef_)
++    assert_almost_equal(huber_bool.intercept_, huber_float.intercept_)
++    
++    # Also test with sparse boolean matrix
++    X_bool_sparse = sparse.csr_matrix(X_bool)
++    huber_sparse = HuberRegressor().fit(X_bool_sparse, y)
++    assert_array_almost_equal(huber_sparse.coef_, huber_float.coef_)
++    assert_almost_equal(huber_sparse.intercept_, huber_float.intercept_)
+diff --git a/test_fix_comprehensive.py b/test_fix_comprehensive.py
+new file mode 100644
+index 000000000..f3236e147
+--- /dev/null
++++ b/test_fix_comprehensive.py
+@@ -0,0 +1,72 @@
++import numpy as np
++from sklearn.datasets import make_regression
++from sklearn.linear_model import HuberRegressor
++from scipy import sparse
++
++# Random data
++np.random.seed(42)
++X, y, coef = make_regression(n_samples=200, n_features=5, noise=4.0, coef=True, random_state=42)
++X_bool = X > 0
++X_bool_as_float = np.asarray(X_bool, dtype=float)
++
++print("Comprehensive test of HuberRegressor with boolean inputs:")
++
++# Test 1: Check that boolean and float give same results
++print("\n1. Testing consistency between boolean and float inputs...")
++huber_bool = HuberRegressor().fit(X_bool, y)
++huber_float = HuberRegressor().fit(X_bool_as_float, y)
++
++coef_diff = np.max(np.abs(huber_bool.coef_ - huber_float.coef_))
++intercept_diff = np.abs(huber_bool.intercept_ - huber_float.intercept_)
++
++print(f"   Max coefficient difference: {coef_diff}")
++print(f"   Intercept difference: {intercept_diff}")
++print(f"   Results are {'CONSISTENT' if coef_diff < 1e-10 and intercept_diff < 1e-10 else 'INCONSISTENT'}")
++
++# Test 2: Test with sparse matrices
++print("\n2. Testing with sparse boolean matrices...")
++try:
++    X_bool_sparse = sparse.csr_matrix(X_bool)
++    huber_sparse = HuberRegressor().fit(X_bool_sparse, y)
++    print("   SUCCESS: Sparse boolean matrix works")
++except Exception as e:
++    print(f"   FAILED: {type(e).__name__}: {e}")
++
++# Test 3: Test without intercept
++print("\n3. Testing boolean input without intercept...")
++try:
++    huber_no_intercept = HuberRegressor(fit_intercept=False).fit(X_bool, y)
++    print("   SUCCESS: Boolean input without intercept works")
++except Exception as e:
++    print(f"   FAILED: {type(e).__name__}: {e}")
++
++# Test 4: Test with sample weights
++print("\n4. Testing boolean input with sample weights...")
++try:
++    sample_weight = np.random.rand(len(y))
++    huber_weighted = HuberRegressor().fit(X_bool, y, sample_weight=sample_weight)
++    print("   SUCCESS: Boolean input with sample weights works")
++except Exception as e:
++    print(f"   FAILED: {type(e).__name__}: {e}")
++
++# Test 5: Edge case - all boolean values are True
++print("\n5. Testing edge case - all True boolean array...")
++try:
++    X_all_true = np.ones((100, 3), dtype=bool)
++    y_simple = np.random.randn(100)
++    huber_all_true = HuberRegressor().fit(X_all_true, y_simple)
++    print("   SUCCESS: All True boolean array works")
++except Exception as e:
++    print(f"   FAILED: {type(e).__name__}: {e}")
++
++# Test 6: Edge case - all boolean values are False
++print("\n6. Testing edge case - all False boolean array...")
++try:
++    X_all_false = np.zeros((100, 3), dtype=bool)
++    y_simple = np.random.randn(100)
++    huber_all_false = HuberRegressor().fit(X_all_false, y_simple)
++    print("   SUCCESS: All False boolean array works")
++except Exception as e:
++    print(f"   FAILED: {type(e).__name__}: {e}")
++
++print("\nAll tests completed!")

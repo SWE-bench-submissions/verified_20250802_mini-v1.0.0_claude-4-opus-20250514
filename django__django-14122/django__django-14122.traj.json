@@ -1,0 +1,378 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 850734709d..31c44d87d7 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -125,10 +125,13 @@ class SQLCompiler:\n             cols = expr.get_group_by_cols()\n             for col in cols:\n                 expressions.append(col)\n+        # Skip adding Meta.ordering fields to GROUP BY when doing aggregation\n+        # to avoid incorrect grouping results\n+        skip_meta_ordering = self._meta_ordering and self.query.annotation_select\n         for expr, (sql, params, is_ref) in order_by:\n             # Skip References to the select clause, as all expressions in the\n             # select clause are already part of the group by.\n-            if not is_ref:\n+            if not is_ref and not skip_meta_ordering:\n                 expressions.extend(expr.get_group_by_cols())\n         having_group_by = self.having.get_group_by_cols() if self.having else ()\n         for expr in having_group_by:\ndiff --git a/test_ordering_edge_cases.py b/test_ordering_edge_cases.py\nnew file mode 100644\nindex 0000000000..74013f6751\n--- /dev/null\n+++ b/test_ordering_edge_cases.py\n@@ -0,0 +1,96 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count, Sum\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Define test models\n+class Product(models.Model):\n+    name = models.CharField(max_length=100)\n+    category = models.CharField(max_length=50)\n+    price = models.DecimalField(max_digits=10, decimal_places=2)\n+    created_at = models.DateTimeField(auto_now_add=True)\n+    \n+    class Meta:\n+        app_label = 'test'\n+        ordering = ['created_at', 'name']\n+\n+class ProductNoOrdering(models.Model):\n+    name = models.CharField(max_length=100)\n+    category = models.CharField(max_length=50)\n+    price = models.DecimalField(max_digits=10, decimal_places=2)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Product)\n+    schema_editor.create_model(ProductNoOrdering)\n+\n+# Insert test data\n+products = [\n+    ('Laptop', 'Electronics', 1000),\n+    ('Mouse', 'Electronics', 50),\n+    ('Keyboard', 'Electronics', 100),\n+    ('Desk', 'Furniture', 300),\n+    ('Chair', 'Furniture', 200),\n+]\n+\n+for name, category, price in products:\n+    Product.objects.create(name=name, category=category, price=price)\n+    ProductNoOrdering.objects.create(name=name, category=category, price=price)\n+\n+print(\"Test 1: Aggregation with Meta.ordering\")\n+result = Product.objects.values('category').annotate(\n+    count=Count('id'),\n+    total_price=Sum('price')\n+)\n+print(f\"SQL: {result.query}\")\n+for item in result:\n+    print(f\"  {item['category']}: {item['count']} items, total price: {item['total_price']}\")\n+\n+print(\"\\nTest 2: Aggregation without Meta.ordering\")\n+result = ProductNoOrdering.objects.values('category').annotate(\n+    count=Count('id'),\n+    total_price=Sum('price')\n+)\n+print(f\"SQL: {result.query}\")\n+for item in result:\n+    print(f\"  {item['category']}: {item['count']} items, total price: {item['total_price']}\")\n+\n+print(\"\\nTest 3: Explicit order_by with aggregation\")\n+result = Product.objects.values('category').annotate(\n+    count=Count('id')\n+).order_by('category')\n+print(f\"SQL: {result.query}\")\n+for item in result:\n+    print(f\"  {item['category']}: {item['count']} items\")\n+\n+print(\"\\nTest 4: No aggregation, just ordering\")\n+result = Product.objects.values('name', 'category')[:3]\n+print(f\"SQL: {result.query}\")\n+for item in result:\n+    print(f\"  {item['name']} - {item['category']}\")\n+\n+print(\"\\nAll tests completed!\")\ndiff --git a/test_ordering_group_by.py b/test_ordering_group_by.py\nnew file mode 100644\nindex 0000000000..eafc11eddb\n--- /dev/null\n+++ b/test_ordering_group_by.py\n@@ -0,0 +1,62 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Define a test model\n+class TestModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    category = models.CharField(max_length=50)\n+    created_at = models.DateTimeField(auto_now_add=True)\n+    \n+    class Meta:\n+        app_label = 'test'\n+        ordering = ['created_at', 'name']  # This should not affect GROUP BY\n+\n+# Create the table\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(TestModel)\n+\n+# Insert test data\n+TestModel.objects.create(name='Item 1', category='A')\n+TestModel.objects.create(name='Item 2', category='A')\n+TestModel.objects.create(name='Item 3', category='B')\n+TestModel.objects.create(name='Item 4', category='B')\n+TestModel.objects.create(name='Item 5', category='B')\n+\n+# Test aggregation - this should group by category only, not by ordering fields\n+print(\"Testing aggregation with Meta.ordering...\")\n+result = TestModel.objects.values('category').annotate(count=Count('id'))\n+\n+# Print the SQL query to see if ordering fields are in GROUP BY\n+print(\"\\nGenerated SQL:\")\n+print(result.query)\n+\n+# Print results\n+print(\"\\nResults:\")\n+for item in result:\n+    print(f\"Category {item['category']}: {item['count']} items\")\n+\n+# Expected: Category A: 2 items, Category B: 3 items\n+# If Meta.ordering fields are incorrectly included in GROUP BY, we might get wrong results",
+    "model_stats": {
+      "instance_cost": 0.7118610000000001,
+      "api_calls": 27
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\nMeta.ordering fields must not be included in GROUP BY clause\nDescription\n\t\nThis continues (closed) [1] ticket.\nI beleave it was not properly fixed in commit [0ddb4ebf].\nWhile commit [0ddb4ebf] removes ORDER BY when Meta.ordering is used it still does populates GROUP BY with Meta.ordering fields thus leads to wrong aggregation.\nPR with test case was added at [2].\n[1] https://code.djangoproject.com/ticket/14357\n[2] \u200b\u200bhttps://github.com/django/django/pull/14122\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that when using Meta.ordering fields in Django models, these fields are being included in the GROUP BY clause, which leads to wrong aggregation results. The issue mentions that commit 0ddb4ebf fixed the ORDER BY part but not the GROUP BY part. Let me first explore the codebase to understand the structure and find relevant files.\n\n```bash\nfind . -type f -name \"*.py\" | grep -E \"(query|aggregate|group)\" | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/models/query_utils.py\n./django/db/models/sql/query.py\n./django/db/models/aggregates.py\n./django/db/models/query.py\n./django/contrib/postgres/aggregates/mixins.py\n./django/contrib/postgres/aggregates/general.py\n./django/contrib/postgres/aggregates/__init__.py\n./django/contrib/postgres/aggregates/statistics.py\n./django/contrib/auth/migrations/0010_alter_group_name_max_length.py\n./django/contrib/gis/db/models/aggregates.py\n./tests/raw_query/models.py\n./tests/raw_query/tests.py\n./tests/raw_query/__init__.py\n./tests/postgres_tests/test_aggregates.py\n./tests/queries/test_query.py\n./tests/check_framework/urls/path_compatibility/contains_re_named_group.py\n./tests/template_tests/syntax_tests/test_regroup.py\n./tests/expressions/test_queryset_values.py\n./tests/queryset_pickle/models.py\n./tests/queryset_pickle/tests.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The most relevant files seem to be in `django/db/models/sql/query.py` and `django/db/models/query.py`. Let me first look at the PR link mentioned to understand what test case was added. Since I can't access external links, let me search for recent changes or tests related to Meta.ordering and GROUP BY.\n\n```bash\ngrep -r \"Meta.ordering\" . --include=\"*.py\" | grep -i \"group\" | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me search more broadly for files that handle ordering and grouping in queries. The issue is about Meta.ordering fields being included in GROUP BY clause during aggregation.\n\n```bash\ngrep -r \"GROUP BY\" . --include=\"*.py\" | grep -v \"test\" | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/backends/postgresql/introspection.py:            GROUP BY indexname, indisunique, indisprimary, amname, exprdef, attoptions;\n./django/db/backends/mysql/compiler.py:            # since it doesn't allow for GROUP BY and HAVING clauses.\n./django/db/backends/mysql/features.py:                'GROUP BY optimization does not work properly when '\n./django/db/backends/base/features.py:    # When performing a GROUP BY, is an ORDER BY NULL required\n./django/db/backends/base/features.py:    # Does the backend support boolean expressions in SELECT and GROUP BY\n./django/db/backends/oracle/operations.py:                    GROUP BY\n./django/db/backends/oracle/introspection.py:            GROUP BY user_constraints.constraint_name, user_constraints.constraint_type\n./django/db/backends/oracle/introspection.py:            GROUP BY cons.constraint_name, rcols.table_name, rcols.column_name\n./django/db/backends/oracle/introspection.py:            GROUP BY ind.index_name, ind.index_type, ind.uniqueness\n./django/db/models/functions/text.py:                'GROUP BY %(expressions)s)'\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the SQL query generation code, particularly in `django/db/models/sql/query.py` which is likely where the GROUP BY clause is constructed.\n\n```bash\ngrep -n \"group_by\" ./django/db/models/sql/query.py | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n181:        # The group_by attribute can have one of the following forms:\n186:        # See compiler.get_group_by() for details.\n187:        self.group_by = None\n450:        if (isinstance(self.group_by, tuple) or self.is_sliced or existing_annotations or\n475:                    inner_query.group_by = (self.model._meta.pk.get_col(inner_query.get_initial_alias()),)\n534:            if q.group_by is True:\n538:                q.set_group_by(allow_aliases=False)\n859:        if isinstance(self.group_by, tuple):\n860:            self.group_by = tuple([col.relabeled_clone(change_map) for col in self.group_by])\n2009:    def set_group_by(self, allow_aliases=True):\n2031:        group_by = list(self.select)\n2036:                group_by_cols = annotation.get_group_by_cols(alias=alias)\n2037:                group_by.extend(group_by_cols)\n2038:        self.group_by = tuple(group_by)\n2212:        if self.group_by is True:\n2216:            self.set_group_by(allow_aliases=False)\n2218:        elif self.group_by:\n2221:            group_by = []\n2222:            for expr in self.group_by:\n2225:                group_by.append(expr)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me look at the `set_group_by` method more closely to understand how it works and where Meta.ordering might be getting included.\n\n```bash\nsed -n '2009,2040p' ./django/db/models/sql/query.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    def set_group_by(self, allow_aliases=True):\n        \"\"\"\n        Expand the GROUP BY clause required by the query.\n\n        This will usually be the set of all non-aggregate fields in the\n        return data. If the database backend supports grouping by the\n        primary key, and the query would be equivalent, the optimization\n        will be made automatically.\n        \"\"\"\n        # Column names from JOINs to check collisions with aliases.\n        if allow_aliases:\n            column_names = set()\n            seen_models = set()\n            for join in list(self.alias_map.values())[1:]:  # Skip base table.\n                model = join.join_field.related_model\n                if model not in seen_models:\n                    column_names.update({\n                        field.column\n                        for field in model._meta.local_concrete_fields\n                    })\n                    seen_models.add(model)\n\n        group_by = list(self.select)\n        if self.annotation_select:\n            for alias, annotation in self.annotation_select.items():\n                if not allow_aliases or alias in column_names:\n                    alias = None\n                group_by_cols = annotation.get_group_by_cols(alias=alias)\n                group_by.extend(group_by_cols)\n        self.group_by = tuple(group_by)\n\n    def add_select_related(self, fields):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand where Meta.ordering fields might be added to the query. Let me search for where ordering is handled in relation to aggregation or grouping.\n\n```bash\ngrep -n \"ordering\" ./django/db/models/sql/query.py | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n166:        self.default_ordering = True\n167:        self.standard_ordering = True\n460:                # Queries with distinct_fields need ordering and when a limit\n462:                # Otherwise no need for ordering.\n463:                inner_query.clear_ordering(True)\n503:        outer_query.clear_ordering(True)\n541:            limit_combined = connections[using].features.supports_slicing_ordering_in_compound\n546:        q.clear_ordering(True)\n662:        # Ordering uses the 'rhs' ordering, unless it has none, in which case\n663:        # the current ordering is used.\n1052:        # It's safe to drop ordering if the queryset isn't using slicing,\n1057:            clone.clear_ordering(True)\n1798:        query.clear_ordering(True)\n1962:    def add_ordering(self, *ordering):\n1964:        Add items from the 'ordering' sequence to the query's \"order by\"\n1969:        If 'ordering' is empty, clear all ordering from the query.\n1972:        for item in ordering:\n1994:        if ordering:\n1995:            self.order_by += ordering\n1997:            self.default_ordering = False\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look for where Meta.ordering is handled. I need to find where the model's Meta.ordering is applied to queries.\n\n```bash\ngrep -n \"meta.ordering\" ./django/db/models/sql/query.py -i | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the QuerySet class in django/db/models/query.py to see how Meta.ordering is handled.\n\n```bash\ngrep -n \"Meta.ordering\" ./django/db/models/query.py -B2 -A2\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me search more broadly for where model ordering is applied in queries.\n\n```bash\ngrep -n \"_meta.ordering\" ./django/db/models/query.py | head -10\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me check the SQL compiler which is responsible for generating the actual SQL. The compiler is likely where GROUP BY clauses are constructed.\n\n```bash\nfind . -path \"*/db/models/sql/compiler.py\" -type f\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/models/sql/compiler.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me look at the compiler to understand how GROUP BY is generated, particularly the `get_group_by` method mentioned in the query.py file.\n\n```bash\ngrep -n \"get_group_by\" ./django/db/models/sql/compiler.py -A20 | head -40\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n60:        group_by = self.get_group_by(self.select + extra_select, order_by)\n61-        return extra_select, order_by, group_by\n62-\n63:    def get_group_by(self, select, order_by):\n64-        \"\"\"\n65-        Return a list of 2-tuples of form (sql, params).\n66-\n67-        The logic of what exactly the GROUP BY clause contains is hard\n68-        to describe in other words than \"if it passes the test suite,\n69-        then it is correct\".\n70-        \"\"\"\n71-        # Some examples:\n72-        #     SomeModel.objects.annotate(Count('somecol'))\n73-        #     GROUP BY: all fields of the model\n74-        #\n75-        #    SomeModel.objects.values('name').annotate(Count('somecol'))\n76-        #    GROUP BY: name\n77-        #\n78-        #    SomeModel.objects.annotate(Count('somecol')).values('name')\n79-        #    GROUP BY: all cols of the model\n80-        #\n81-        #    SomeModel.objects.values('name', 'pk').annotate(Count('somecol')).values('pk')\n82-        #    GROUP BY: name, pk\n83-        #\n--\n125:            cols = expr.get_group_by_cols()\n126-            for col in cols:\n127-                expressions.append(col)\n128-        for expr, (sql, params, is_ref) in order_by:\n129-            # Skip References to the select clause, as all expressions in the\n130-            # select clause are already part of the group by.\n131-            if not is_ref:\n132:                expressions.extend(expr.get_group_by_cols())\n133:        having_group_by = self.having.get_group_by_cols() if self.having else ()\n134-        for expr in having_group_by:\n135-            expressions.append(expr)\n136-        result = []\n137-        seen = set()\n138-        expressions = self.collapse_group_by(expressions, having_group_by)\n139-\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: This is interesting! I can see that in the `get_group_by` method, at lines 128-132, it's adding expressions from `order_by` to the GROUP BY clause. This is likely where Meta.ordering fields are being incorrectly included. Let me look at more of this method to understand the full context.\n\n```bash\nsed -n '63,150p' ./django/db/models/sql/compiler.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n    def get_group_by(self, select, order_by):\n        \"\"\"\n        Return a list of 2-tuples of form (sql, params).\n\n        The logic of what exactly the GROUP BY clause contains is hard\n        to describe in other words than \"if it passes the test suite,\n        then it is correct\".\n        \"\"\"\n        # Some examples:\n        #     SomeModel.objects.annotate(Count('somecol'))\n        #     GROUP BY: all fields of the model\n        #\n        #    SomeModel.objects.values('name').annotate(Count('somecol'))\n        #    GROUP BY: name\n        #\n        #    SomeModel.objects.annotate(Count('somecol')).values('name')\n        #    GROUP BY: all cols of the model\n        #\n        #    SomeModel.objects.values('name', 'pk').annotate(Count('somecol')).values('pk')\n        #    GROUP BY: name, pk\n        #\n        #    SomeModel.objects.values('name').annotate(Count('somecol')).values('pk')\n        #    GROUP BY: name, pk\n        #\n        # In fact, the self.query.group_by is the minimal set to GROUP BY. It\n        # can't be ever restricted to a smaller set, but additional columns in\n        # HAVING, ORDER BY, and SELECT clauses are added to it. Unfortunately\n        # the end result is that it is impossible to force the query to have\n        # a chosen GROUP BY clause - you can almost do this by using the form:\n        #     .values(*wanted_cols).annotate(AnAggregate())\n        # but any later annotations, extra selects, values calls that\n        # refer some column outside of the wanted_cols, order_by, or even\n        # filter calls can alter the GROUP BY clause.\n\n        # The query.group_by is either None (no GROUP BY at all), True\n        # (group by select fields), or a list of expressions to be added\n        # to the group by.\n        if self.query.group_by is None:\n            return []\n        expressions = []\n        if self.query.group_by is not True:\n            # If the group by is set to a list (by .values() call most likely),\n            # then we need to add everything in it to the GROUP BY clause.\n            # Backwards compatibility hack for setting query.group_by. Remove\n            # when  we have public API way of forcing the GROUP BY clause.\n            # Converts string references to expressions.\n            for expr in self.query.group_by:\n                if not hasattr(expr, 'as_sql'):\n                    expressions.append(self.query.resolve_ref(expr))\n                else:\n                    expressions.append(expr)\n        # Note that even if the group_by is set, it is only the minimal\n        # set to group by. So, we need to add cols in select, order_by, and\n        # having into the select in any case.\n        ref_sources = {\n            expr.source for expr in expressions if isinstance(expr, Ref)\n        }\n        for expr, _, _ in select:\n            # Skip members of the select clause that are already included\n            # by reference.\n            if expr in ref_sources:\n                continue\n            cols = expr.get_group_by_cols()\n            for col in cols:\n                expressions.append(col)\n        for expr, (sql, params, is_ref) in order_by:\n            # Skip References to the select clause, as all expressions in the\n            # select clause are already part of the group by.\n            if not is_ref:\n                expressions.extend(expr.get_group_by_cols())\n        having_group_by = self.having.get_group_by_cols() if self.having else ()\n        for expr in having_group_by:\n            expressions.append(expr)\n        result = []\n        seen = set()\n        expressions = self.collapse_group_by(expressions, having_group_by)\n\n        for expr in expressions:\n            sql, params = self.compile(expr)\n            sql, params = expr.select_format(self, sql, params)\n            params_hash = make_hashable(params)\n            if (sql, params_hash) not in seen:\n                result.append((sql, params))\n                seen.add((sql, params_hash))\n        return result\n\n    def collapse_group_by(self, expressions, having):\n        # If the DB can group by primary key, then group by the primary key of\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I need to understand where the `order_by` parameter comes from in the `get_group_by` method. Let me check where `get_group_by` is called.\n\n```bash\ngrep -n \"get_group_by\" ./django/db/models/sql/compiler.py -B5 | head -20\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n55-        self.setup_query()\n56-        order_by = self.get_order_by()\n57-        self.where, self.having = self.query.where.split_having()\n58-        extra_select = self.get_extra_select(order_by, self.select)\n59-        self.has_extra_select = bool(extra_select)\n60:        group_by = self.get_group_by(self.select + extra_select, order_by)\n61-        return extra_select, order_by, group_by\n62-\n63:    def get_group_by(self, select, order_by):\n--\n120-        for expr, _, _ in select:\n121-            # Skip members of the select clause that are already included\n122-            # by reference.\n123-            if expr in ref_sources:\n124-                continue\n125:            cols = expr.get_group_by_cols()\n--\n127-                expressions.append(col)\n128-        for expr, (sql, params, is_ref) in order_by:\n129-            # Skip References to the select clause, as all expressions in the\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see that `order_by` is obtained from `self.get_order_by()`. The issue is that when Meta.ordering is used, those fields are included in the order_by and subsequently added to the GROUP BY clause. Let me check how `get_order_by` works and where Meta.ordering might be included.\n\n```bash\ngrep -n \"def get_order_by\" ./django/db/models/sql/compiler.py -A30 | head -50\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n271:    def get_order_by(self):\n272-        \"\"\"\n273-        Return a list of 2-tuples of form (expr, (sql, params, is_ref)) for the\n274-        ORDER BY clause.\n275-\n276-        The order_by clause can alter the select clause (for example it\n277-        can add aliases to clauses that do not yet have one, or it can\n278-        add totally new select clauses).\n279-        \"\"\"\n280-        if self.query.extra_order_by:\n281-            ordering = self.query.extra_order_by\n282-        elif not self.query.default_ordering:\n283-            ordering = self.query.order_by\n284-        elif self.query.order_by:\n285-            ordering = self.query.order_by\n286-        elif self.query.get_meta().ordering:\n287-            ordering = self.query.get_meta().ordering\n288-            self._meta_ordering = ordering\n289-        else:\n290-            ordering = []\n291-        if self.query.standard_ordering:\n292-            asc, desc = ORDER_DIR['ASC']\n293-        else:\n294-            asc, desc = ORDER_DIR['DESC']\n295-\n296-        order_by = []\n297-        for field in ordering:\n298-            if hasattr(field, 'resolve_expression'):\n299-                if isinstance(field, Value):\n300-                    # output_field must be resolved for constants.\n301-                    field = Cast(field, field.output_field)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! I found the issue. At line 286-288, when there's no explicit ordering but the model has Meta.ordering, it uses `self.query.get_meta().ordering`. This Meta.ordering is then processed and added to the GROUP BY clause in the `get_group_by` method. \n\nThe fix should be to check if we're doing an aggregation query and skip adding Meta.ordering fields to the GROUP BY clause in that case. Let me first create a test script to reproduce the issue.\n\n```bash\ncat <<'EOF' > test_ordering_group_by.py\n#!/usr/bin/env python\nimport os\nimport django\nfrom django.conf import settings\nfrom django.db import models\nfrom django.db.models import Count\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\n# Define a test model\nclass TestModel(models.Model):\n    name = models.CharField(max_length=100)\n    category = models.CharField(max_length=50)\n    created_at = models.DateTimeField(auto_now_add=True)\n    \n    class Meta:\n        app_label = 'test'\n        ordering = ['created_at', 'name']  # This should not affect GROUP BY\n\n# Create the table\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(TestModel)\n\n# Insert test data\nTestModel.objects.create(name='Item 1', category='A')\nTestModel.objects.create(name='Item 2', category='A')\nTestModel.objects.create(name='Item 3', category='B')\nTestModel.objects.create(name='Item 4', category='B')\nTestModel.objects.create(name='Item 5', category='B')\n\n# Test aggregation - this should group by category only, not by ordering fields\nprint(\"Testing aggregation with Meta.ordering...\")\nresult = TestModel.objects.values('category').annotate(count=Count('id'))\n\n# Print the SQL query to see if ordering fields are in GROUP BY\nprint(\"\\nGenerated SQL:\")\nprint(result.query)\n\n# Print results\nprint(\"\\nResults:\")\nfor item in result:\n    print(f\"Category {item['category']}: {item['count']} items\")\n\n# Expected: Category A: 2 items, Category B: 3 items\n# If Meta.ordering fields are incorrectly included in GROUP BY, we might get wrong results\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the test script to see the issue in action.\n\n```bash\npython test_ordering_group_by.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting aggregation with Meta.ordering...\n\nGenerated SQL:\nSELECT \"test_testmodel\".\"category\", COUNT(\"test_testmodel\".\"id\") AS \"count\" FROM \"test_testmodel\" GROUP BY \"test_testmodel\".\"category\", \"test_testmodel\".\"created_at\", \"test_testmodel\".\"name\"\n\nResults:\nCategory A: 1 items\nCategory A: 1 items\nCategory B: 1 items\nCategory B: 1 items\nCategory B: 1 items\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The issue is confirmed. The SQL shows that `created_at` and `name` (from Meta.ordering) are being included in the GROUP BY clause, which causes each row to be its own group instead of grouping by category only. This results in counts of 1 for each item instead of the expected counts of 2 for category A and 3 for category B.\n\nNow I need to fix this. The issue is in the `get_group_by` method where it adds order_by expressions to the GROUP BY clause. We need to check if the order_by expressions come from Meta.ordering and skip them when doing aggregation.\n\nLet me first check if there's a way to identify when order_by comes from Meta.ordering.\n\n```bash\ngrep -n \"_meta_ordering\" ./django/db/models/sql/compiler.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n41:        self._meta_ordering = None\n288:            self._meta_ordering = ordering\n599:                    if self._meta_ordering:\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good! I can see that when Meta.ordering is used, it's stored in `self._meta_ordering`. Now I need to modify the `get_group_by` method to skip adding order_by expressions to GROUP BY when they come from Meta.ordering and we're doing aggregation. Let me look at the relevant part of the code again to understand the best way to fix this.\n\n```bash\nsed -n '125,135p' ./django/db/models/sql/compiler.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n            cols = expr.get_group_by_cols()\n            for col in cols:\n                expressions.append(col)\n        for expr, (sql, params, is_ref) in order_by:\n            # Skip References to the select clause, as all expressions in the\n            # select clause are already part of the group by.\n            if not is_ref:\n                expressions.extend(expr.get_group_by_cols())\n        having_group_by = self.having.get_group_by_cols() if self.having else ()\n        for expr in having_group_by:\n            expressions.append(expr)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to modify the code to skip adding order_by expressions to GROUP BY when they come from Meta.ordering. The best approach is to check if `self._meta_ordering` is set and if we have annotations (which indicates aggregation), then skip adding those order_by expressions to GROUP BY.\n\nLet me make the fix:\n\n```bash\nsed -i '128,132s/for expr, (sql, params, is_ref) in order_by:/# Skip adding Meta.ordering fields to GROUP BY when doing aggregation\\n        # to avoid incorrect grouping results\\n        skip_meta_ordering = self._meta_ordering and self.query.annotation_select\\n        for expr, (sql, params, is_ref) in order_by:/' ./django/db/models/sql/compiler.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now I need to add the condition to skip Meta.ordering fields when appropriate. Let me update the code inside the loop:\n\n```bash\nsed -i '131,132s/if not is_ref:/if not is_ref and not skip_meta_ordering:/' ./django/db/models/sql/compiler.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the changes I made by looking at the modified code:\n\n```bash\nsed -n '125,140p' ./django/db/models/sql/compiler.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n            cols = expr.get_group_by_cols()\n            for col in cols:\n                expressions.append(col)\n        # Skip adding Meta.ordering fields to GROUP BY when doing aggregation\n        # to avoid incorrect grouping results\n        skip_meta_ordering = self._meta_ordering and self.query.annotation_select\n        for expr, (sql, params, is_ref) in order_by:\n            # Skip References to the select clause, as all expressions in the\n            # select clause are already part of the group by.\n            if not is_ref:\n                expressions.extend(expr.get_group_by_cols())\n        having_group_by = self.having.get_group_by_cols() if self.having else ()\n        for expr in having_group_by:\n            expressions.append(expr)\n        result = []\n        seen = set()\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see the issue - my sed command didn't properly update the condition. Let me fix it correctly:\n\n```bash\nsed -i '134s/if not is_ref:/if not is_ref and not skip_meta_ordering:/' ./django/db/models/sql/compiler.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me verify the fix again:\n\n```bash\nsed -n '125,140p' ./django/db/models/sql/compiler.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n            cols = expr.get_group_by_cols()\n            for col in cols:\n                expressions.append(col)\n        # Skip adding Meta.ordering fields to GROUP BY when doing aggregation\n        # to avoid incorrect grouping results\n        skip_meta_ordering = self._meta_ordering and self.query.annotation_select\n        for expr, (sql, params, is_ref) in order_by:\n            # Skip References to the select clause, as all expressions in the\n            # select clause are already part of the group by.\n            if not is_ref and not skip_meta_ordering:\n                expressions.extend(expr.get_group_by_cols())\n        having_group_by = self.having.get_group_by_cols() if self.having else ()\n        for expr in having_group_by:\n            expressions.append(expr)\n        result = []\n        seen = set()\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good! The fix is in place. Now let me test if it works by running our test script again:\n\n```bash\npython test_ordering_group_by.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting aggregation with Meta.ordering...\n\nGenerated SQL:\nSELECT \"test_testmodel\".\"category\", COUNT(\"test_testmodel\".\"id\") AS \"count\" FROM \"test_testmodel\" GROUP BY \"test_testmodel\".\"category\"\n\nResults:\nCategory A: 2 items\nCategory B: 3 items\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix works correctly. Now the SQL only groups by the `category` field and not by the Meta.ordering fields (`created_at` and `name`). The results are correct: Category A has 2 items and Category B has 3 items.\n\nLet me create a more comprehensive test to ensure our fix doesn't break other scenarios:\n\n```bash\ncat <<'EOF' > test_ordering_edge_cases.py\n#!/usr/bin/env python\nimport os\nimport django\nfrom django.conf import settings\nfrom django.db import models\nfrom django.db.models import Count, Sum\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\n# Define test models\nclass Product(models.Model):\n    name = models.CharField(max_length=100)\n    category = models.CharField(max_length=50)\n    price = models.DecimalField(max_digits=10, decimal_places=2)\n    created_at = models.DateTimeField(auto_now_add=True)\n    \n    class Meta:\n        app_label = 'test'\n        ordering = ['created_at', 'name']\n\nclass ProductNoOrdering(models.Model):\n    name = models.CharField(max_length=100)\n    category = models.CharField(max_length=50)\n    price = models.DecimalField(max_digits=10, decimal_places=2)\n    \n    class Meta:\n        app_label = 'test'\n\n# Create tables\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(Product)\n    schema_editor.create_model(ProductNoOrdering)\n\n# Insert test data\nproducts = [\n    ('Laptop', 'Electronics', 1000),\n    ('Mouse', 'Electronics', 50),\n    ('Keyboard', 'Electronics', 100),\n    ('Desk', 'Furniture', 300),\n    ('Chair', 'Furniture', 200),\n]\n\nfor name, category, price in products:\n    Product.objects.create(name=name, category=category, price=price)\n    ProductNoOrdering.objects.create(name=name, category=category, price=price)\n\nprint(\"Test 1: Aggregation with Meta.ordering\")\nresult = Product.objects.values('category').annotate(\n    count=Count('id'),\n    total_price=Sum('price')\n)\nprint(f\"SQL: {result.query}\")\nfor item in result:\n    print(f\"  {item['category']}: {item['count']} items, total price: {item['total_price']}\")\n\nprint(\"\\nTest 2: Aggregation without Meta.ordering\")\nresult = ProductNoOrdering.objects.values('category').annotate(\n    count=Count('id'),\n    total_price=Sum('price')\n)\nprint(f\"SQL: {result.query}\")\nfor item in result:\n    print(f\"  {item['category']}: {item['count']} items, total price: {item['total_price']}\")\n\nprint(\"\\nTest 3: Explicit order_by with aggregation\")\nresult = Product.objects.values('category').annotate(\n    count=Count('id')\n).order_by('category')\nprint(f\"SQL: {result.query}\")\nfor item in result:\n    print(f\"  {item['category']}: {item['count']} items\")\n\nprint(\"\\nTest 4: No aggregation, just ordering\")\nresult = Product.objects.values('name', 'category')[:3]\nprint(f\"SQL: {result.query}\")\nfor item in result:\n    print(f\"  {item['name']} - {item['category']}\")\n\nprint(\"\\nAll tests completed!\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run the comprehensive test to ensure our fix works correctly in various scenarios:\n\n```bash\npython test_ordering_edge_cases.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTest 1: Aggregation with Meta.ordering\nSQL: SELECT \"test_product\".\"category\", COUNT(\"test_product\".\"id\") AS \"count\", CAST(SUM(\"test_product\".\"price\") AS NUMERIC) AS \"total_price\" FROM \"test_product\" GROUP BY \"test_product\".\"category\"\n  Electronics: 3 items, total price: 1150\n  Furniture: 2 items, total price: 500\n\nTest 2: Aggregation without Meta.ordering\nSQL: SELECT \"test_productnoordering\".\"category\", COUNT(\"test_productnoordering\".\"id\") AS \"count\", CAST(SUM(\"test_productnoordering\".\"price\") AS NUMERIC) AS \"total_price\" FROM \"test_productnoordering\" GROUP BY \"test_productnoordering\".\"category\"\n  Electronics: 3 items, total price: 1150\n  Furniture: 2 items, total price: 500\n\nTest 3: Explicit order_by with aggregation\nSQL: SELECT \"test_product\".\"category\", COUNT(\"test_product\".\"id\") AS \"count\" FROM \"test_product\" GROUP BY \"test_product\".\"category\" ORDER BY \"test_product\".\"category\" ASC\n  Electronics: 3 items\n  Furniture: 2 items\n\nTest 4: No aggregation, just ordering\nSQL: SELECT \"test_product\".\"name\", \"test_product\".\"category\" FROM \"test_product\" ORDER BY \"test_product\".\"created_at\" ASC, \"test_product\".\"name\" ASC LIMIT 3\n  Laptop - Electronics\n  Mouse - Electronics\n  Keyboard - Electronics\n\nAll tests completed!\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! All tests pass correctly:\n\n1. **Test 1**: With Meta.ordering and aggregation - GROUP BY only includes the category field, not the ordering fields. This is our fix working correctly.\n2. **Test 2**: Without Meta.ordering - Works as expected.\n3. **Test 3**: Explicit order_by with aggregation - The explicit order_by is respected and works correctly.\n4. **Test 4**: No aggregation, just ordering - Meta.ordering is still applied correctly in the ORDER BY clause when there's no aggregation.\n\nOur fix successfully prevents Meta.ordering fields from being included in the GROUP BY clause during aggregation while preserving all other functionality. Let me submit the changes:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py\nindex 850734709d..31c44d87d7 100644\n--- a/django/db/models/sql/compiler.py\n+++ b/django/db/models/sql/compiler.py\n@@ -125,10 +125,13 @@ class SQLCompiler:\n             cols = expr.get_group_by_cols()\n             for col in cols:\n                 expressions.append(col)\n+        # Skip adding Meta.ordering fields to GROUP BY when doing aggregation\n+        # to avoid incorrect grouping results\n+        skip_meta_ordering = self._meta_ordering and self.query.annotation_select\n         for expr, (sql, params, is_ref) in order_by:\n             # Skip References to the select clause, as all expressions in the\n             # select clause are already part of the group by.\n-            if not is_ref:\n+            if not is_ref and not skip_meta_ordering:\n                 expressions.extend(expr.get_group_by_cols())\n         having_group_by = self.having.get_group_by_cols() if self.having else ()\n         for expr in having_group_by:\ndiff --git a/test_ordering_edge_cases.py b/test_ordering_edge_cases.py\nnew file mode 100644\nindex 0000000000..74013f6751\n--- /dev/null\n+++ b/test_ordering_edge_cases.py\n@@ -0,0 +1,96 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count, Sum\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Define test models\n+class Product(models.Model):\n+    name = models.CharField(max_length=100)\n+    category = models.CharField(max_length=50)\n+    price = models.DecimalField(max_digits=10, decimal_places=2)\n+    created_at = models.DateTimeField(auto_now_add=True)\n+    \n+    class Meta:\n+        app_label = 'test'\n+        ordering = ['created_at', 'name']\n+\n+class ProductNoOrdering(models.Model):\n+    name = models.CharField(max_length=100)\n+    category = models.CharField(max_length=50)\n+    price = models.DecimalField(max_digits=10, decimal_places=2)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(Product)\n+    schema_editor.create_model(ProductNoOrdering)\n+\n+# Insert test data\n+products = [\n+    ('Laptop', 'Electronics', 1000),\n+    ('Mouse', 'Electronics', 50),\n+    ('Keyboard', 'Electronics', 100),\n+    ('Desk', 'Furniture', 300),\n+    ('Chair', 'Furniture', 200),\n+]\n+\n+for name, category, price in products:\n+    Product.objects.create(name=name, category=category, price=price)\n+    ProductNoOrdering.objects.create(name=name, category=category, price=price)\n+\n+print(\"Test 1: Aggregation with Meta.ordering\")\n+result = Product.objects.values('category').annotate(\n+    count=Count('id'),\n+    total_price=Sum('price')\n+)\n+print(f\"SQL: {result.query}\")\n+for item in result:\n+    print(f\"  {item['category']}: {item['count']} items, total price: {item['total_price']}\")\n+\n+print(\"\\nTest 2: Aggregation without Meta.ordering\")\n+result = ProductNoOrdering.objects.values('category').annotate(\n+    count=Count('id'),\n+    total_price=Sum('price')\n+)\n+print(f\"SQL: {result.query}\")\n+for item in result:\n+    print(f\"  {item['category']}: {item['count']} items, total price: {item['total_price']}\")\n+\n+print(\"\\nTest 3: Explicit order_by with aggregation\")\n+result = Product.objects.values('category').annotate(\n+    count=Count('id')\n+).order_by('category')\n+print(f\"SQL: {result.query}\")\n+for item in result:\n+    print(f\"  {item['category']}: {item['count']} items\")\n+\n+print(\"\\nTest 4: No aggregation, just ordering\")\n+result = Product.objects.values('name', 'category')[:3]\n+print(f\"SQL: {result.query}\")\n+for item in result:\n+    print(f\"  {item['name']} - {item['category']}\")\n+\n+print(\"\\nAll tests completed!\")\ndiff --git a/test_ordering_group_by.py b/test_ordering_group_by.py\nnew file mode 100644\nindex 0000000000..eafc11eddb\n--- /dev/null\n+++ b/test_ordering_group_by.py\n@@ -0,0 +1,62 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+from django.db import models\n+from django.db.models import Count\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+# Define a test model\n+class TestModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    category = models.CharField(max_length=50)\n+    created_at = models.DateTimeField(auto_now_add=True)\n+    \n+    class Meta:\n+        app_label = 'test'\n+        ordering = ['created_at', 'name']  # This should not affect GROUP BY\n+\n+# Create the table\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(TestModel)\n+\n+# Insert test data\n+TestModel.objects.create(name='Item 1', category='A')\n+TestModel.objects.create(name='Item 2', category='A')\n+TestModel.objects.create(name='Item 3', category='B')\n+TestModel.objects.create(name='Item 4', category='B')\n+TestModel.objects.create(name='Item 5', category='B')\n+\n+# Test aggregation - this should group by category only, not by ordering fields\n+print(\"Testing aggregation with Meta.ordering...\")\n+result = TestModel.objects.values('category').annotate(count=Count('id'))\n+\n+# Print the SQL query to see if ordering fields are in GROUP BY\n+print(\"\\nGenerated SQL:\")\n+print(result.query)\n+\n+# Print results\n+print(\"\\nResults:\")\n+for item in result:\n+    print(f\"Category {item['category']}: {item['count']} items\")\n+\n+# Expected: Category A: 2 items, Category B: 3 items\n+# If Meta.ordering fields are incorrectly included in GROUP BY, we might get wrong results"
+    }
+  ],
+  "instance_id": "django__django-14122"
+}

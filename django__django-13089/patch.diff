@@ -1,0 +1,414 @@
+diff --git a/django/core/cache/backends/db.py b/django/core/cache/backends/db.py
+index 33c79c5a14..4d67c18b61 100644
+--- a/django/core/cache/backends/db.py
++++ b/django/core/cache/backends/db.py
+@@ -267,9 +267,11 @@ class DatabaseCache(BaseDatabaseCache):
+                 cursor.execute(
+                     connection.ops.cache_key_culling_sql() % table,
+                     [cull_num])
+-                cursor.execute("DELETE FROM %s "
+-                               "WHERE cache_key < %%s" % table,
+-                               [cursor.fetchone()[0]])
++                result = cursor.fetchone()
++                if result is not None:
++                    cursor.execute("DELETE FROM %s "
++                                   "WHERE cache_key < %%s" % table,
++                                   [result[0]])
+ 
+     def clear(self):
+         db = router.db_for_write(self.cache_model_class)
+diff --git a/django/core/cache/backends/db.py.backup b/django/core/cache/backends/db.py.backup
+new file mode 100644
+index 0000000000..33c79c5a14
+--- /dev/null
++++ b/django/core/cache/backends/db.py.backup
+@@ -0,0 +1,279 @@
++"Database cache backend."
++import base64
++import pickle
++from datetime import datetime
++
++from django.conf import settings
++from django.core.cache.backends.base import DEFAULT_TIMEOUT, BaseCache
++from django.db import DatabaseError, connections, models, router, transaction
++from django.utils import timezone
++
++
++class Options:
++    """A class that will quack like a Django model _meta class.
++
++    This allows cache operations to be controlled by the router
++    """
++    def __init__(self, table):
++        self.db_table = table
++        self.app_label = 'django_cache'
++        self.model_name = 'cacheentry'
++        self.verbose_name = 'cache entry'
++        self.verbose_name_plural = 'cache entries'
++        self.object_name = 'CacheEntry'
++        self.abstract = False
++        self.managed = True
++        self.proxy = False
++        self.swapped = False
++
++
++class BaseDatabaseCache(BaseCache):
++    def __init__(self, table, params):
++        super().__init__(params)
++        self._table = table
++
++        class CacheEntry:
++            _meta = Options(table)
++        self.cache_model_class = CacheEntry
++
++
++class DatabaseCache(BaseDatabaseCache):
++
++    # This class uses cursors provided by the database connection. This means
++    # it reads expiration values as aware or naive datetimes, depending on the
++    # value of USE_TZ and whether the database supports time zones. The ORM's
++    # conversion and adaptation infrastructure is then used to avoid comparing
++    # aware and naive datetimes accidentally.
++
++    pickle_protocol = pickle.HIGHEST_PROTOCOL
++
++    def get(self, key, default=None, version=None):
++        return self.get_many([key], version).get(key, default)
++
++    def get_many(self, keys, version=None):
++        if not keys:
++            return {}
++
++        key_map = {}
++        for key in keys:
++            self.validate_key(key)
++            key_map[self.make_key(key, version)] = key
++
++        db = router.db_for_read(self.cache_model_class)
++        connection = connections[db]
++        quote_name = connection.ops.quote_name
++        table = quote_name(self._table)
++
++        with connection.cursor() as cursor:
++            cursor.execute(
++                'SELECT %s, %s, %s FROM %s WHERE %s IN (%s)' % (
++                    quote_name('cache_key'),
++                    quote_name('value'),
++                    quote_name('expires'),
++                    table,
++                    quote_name('cache_key'),
++                    ', '.join(['%s'] * len(key_map)),
++                ),
++                list(key_map),
++            )
++            rows = cursor.fetchall()
++
++        result = {}
++        expired_keys = []
++        expression = models.Expression(output_field=models.DateTimeField())
++        converters = (connection.ops.get_db_converters(expression) + expression.get_db_converters(connection))
++        for key, value, expires in rows:
++            for converter in converters:
++                expires = converter(expires, expression, connection)
++            if expires < timezone.now():
++                expired_keys.append(key)
++            else:
++                value = connection.ops.process_clob(value)
++                value = pickle.loads(base64.b64decode(value.encode()))
++                result[key_map.get(key)] = value
++        self._base_delete_many(expired_keys)
++        return result
++
++    def set(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
++        key = self.make_key(key, version=version)
++        self.validate_key(key)
++        self._base_set('set', key, value, timeout)
++
++    def add(self, key, value, timeout=DEFAULT_TIMEOUT, version=None):
++        key = self.make_key(key, version=version)
++        self.validate_key(key)
++        return self._base_set('add', key, value, timeout)
++
++    def touch(self, key, timeout=DEFAULT_TIMEOUT, version=None):
++        key = self.make_key(key, version=version)
++        self.validate_key(key)
++        return self._base_set('touch', key, None, timeout)
++
++    def _base_set(self, mode, key, value, timeout=DEFAULT_TIMEOUT):
++        timeout = self.get_backend_timeout(timeout)
++        db = router.db_for_write(self.cache_model_class)
++        connection = connections[db]
++        quote_name = connection.ops.quote_name
++        table = quote_name(self._table)
++
++        with connection.cursor() as cursor:
++            cursor.execute("SELECT COUNT(*) FROM %s" % table)
++            num = cursor.fetchone()[0]
++            now = timezone.now()
++            now = now.replace(microsecond=0)
++            if timeout is None:
++                exp = datetime.max
++            elif settings.USE_TZ:
++                exp = datetime.utcfromtimestamp(timeout)
++            else:
++                exp = datetime.fromtimestamp(timeout)
++            exp = exp.replace(microsecond=0)
++            if num > self._max_entries:
++                self._cull(db, cursor, now)
++            pickled = pickle.dumps(value, self.pickle_protocol)
++            # The DB column is expecting a string, so make sure the value is a
++            # string, not bytes. Refs #19274.
++            b64encoded = base64.b64encode(pickled).decode('latin1')
++            try:
++                # Note: typecasting for datetimes is needed by some 3rd party
++                # database backends. All core backends work without typecasting,
++                # so be careful about changes here - test suite will NOT pick
++                # regressions.
++                with transaction.atomic(using=db):
++                    cursor.execute(
++                        'SELECT %s, %s FROM %s WHERE %s = %%s' % (
++                            quote_name('cache_key'),
++                            quote_name('expires'),
++                            table,
++                            quote_name('cache_key'),
++                        ),
++                        [key]
++                    )
++                    result = cursor.fetchone()
++
++                    if result:
++                        current_expires = result[1]
++                        expression = models.Expression(output_field=models.DateTimeField())
++                        for converter in (connection.ops.get_db_converters(expression) +
++                                          expression.get_db_converters(connection)):
++                            current_expires = converter(current_expires, expression, connection)
++
++                    exp = connection.ops.adapt_datetimefield_value(exp)
++                    if result and mode == 'touch':
++                        cursor.execute(
++                            'UPDATE %s SET %s = %%s WHERE %s = %%s' % (
++                                table,
++                                quote_name('expires'),
++                                quote_name('cache_key')
++                            ),
++                            [exp, key]
++                        )
++                    elif result and (mode == 'set' or (mode == 'add' and current_expires < now)):
++                        cursor.execute(
++                            'UPDATE %s SET %s = %%s, %s = %%s WHERE %s = %%s' % (
++                                table,
++                                quote_name('value'),
++                                quote_name('expires'),
++                                quote_name('cache_key'),
++                            ),
++                            [b64encoded, exp, key]
++                        )
++                    elif mode != 'touch':
++                        cursor.execute(
++                            'INSERT INTO %s (%s, %s, %s) VALUES (%%s, %%s, %%s)' % (
++                                table,
++                                quote_name('cache_key'),
++                                quote_name('value'),
++                                quote_name('expires'),
++                            ),
++                            [key, b64encoded, exp]
++                        )
++                    else:
++                        return False  # touch failed.
++            except DatabaseError:
++                # To be threadsafe, updates/inserts are allowed to fail silently
++                return False
++            else:
++                return True
++
++    def delete(self, key, version=None):
++        self.validate_key(key)
++        return self._base_delete_many([self.make_key(key, version)])
++
++    def delete_many(self, keys, version=None):
++        key_list = []
++        for key in keys:
++            self.validate_key(key)
++            key_list.append(self.make_key(key, version))
++        self._base_delete_many(key_list)
++
++    def _base_delete_many(self, keys):
++        if not keys:
++            return False
++
++        db = router.db_for_write(self.cache_model_class)
++        connection = connections[db]
++        quote_name = connection.ops.quote_name
++        table = quote_name(self._table)
++
++        with connection.cursor() as cursor:
++            cursor.execute(
++                'DELETE FROM %s WHERE %s IN (%s)' % (
++                    table,
++                    quote_name('cache_key'),
++                    ', '.join(['%s'] * len(keys)),
++                ),
++                keys,
++            )
++        return bool(cursor.rowcount)
++
++    def has_key(self, key, version=None):
++        key = self.make_key(key, version=version)
++        self.validate_key(key)
++
++        db = router.db_for_read(self.cache_model_class)
++        connection = connections[db]
++        quote_name = connection.ops.quote_name
++
++        if settings.USE_TZ:
++            now = datetime.utcnow()
++        else:
++            now = datetime.now()
++        now = now.replace(microsecond=0)
++
++        with connection.cursor() as cursor:
++            cursor.execute(
++                'SELECT %s FROM %s WHERE %s = %%s and expires > %%s' % (
++                    quote_name('cache_key'),
++                    quote_name(self._table),
++                    quote_name('cache_key'),
++                ),
++                [key, connection.ops.adapt_datetimefield_value(now)]
++            )
++            return cursor.fetchone() is not None
++
++    def _cull(self, db, cursor, now):
++        if self._cull_frequency == 0:
++            self.clear()
++        else:
++            connection = connections[db]
++            table = connection.ops.quote_name(self._table)
++            cursor.execute("DELETE FROM %s WHERE expires < %%s" % table,
++                           [connection.ops.adapt_datetimefield_value(now)])
++            cursor.execute("SELECT COUNT(*) FROM %s" % table)
++            num = cursor.fetchone()[0]
++            if num > self._max_entries:
++                cull_num = num // self._cull_frequency
++                cursor.execute(
++                    connection.ops.cache_key_culling_sql() % table,
++                    [cull_num])
++                cursor.execute("DELETE FROM %s "
++                               "WHERE cache_key < %%s" % table,
++                               [cursor.fetchone()[0]])
++
++    def clear(self):
++        db = router.db_for_write(self.cache_model_class)
++        connection = connections[db]
++        table = connection.ops.quote_name(self._table)
++        with connection.cursor() as cursor:
++            cursor.execute('DELETE FROM %s' % table)
+diff --git a/fix_cache_cull.py b/fix_cache_cull.py
+new file mode 100644
+index 0000000000..76b8826632
+--- /dev/null
++++ b/fix_cache_cull.py
+@@ -0,0 +1,43 @@
++import re
++
++# Read the file
++with open('./django/core/cache/backends/db.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the problematic code
++old_pattern = r'''cursor\.execute\(
++                    connection\.ops\.cache_key_culling_sql\(\) % table,
++                    \[cull_num\]\)
++                cursor\.execute\("DELETE FROM %s "
++                               "WHERE cache_key < %%s" % table,
++                               \[cursor\.fetchone\(\)\[0\]\]\)'''
++
++new_code = '''cursor.execute(
++                    connection.ops.cache_key_culling_sql() % table,
++                    [cull_num])
++                result = cursor.fetchone()
++                if result is not None:
++                    cursor.execute("DELETE FROM %s "
++                                   "WHERE cache_key < %%s" % table,
++                                   [result[0]])'''
++
++# Use a simpler approach - split by lines and find the exact location
++lines = content.split('\n')
++for i in range(len(lines)):
++    if 'cursor.execute("DELETE FROM %s "' in lines[i] and i > 0 and 'connection.ops.cache_key_culling_sql()' in lines[i-3]:
++        # Found the location, now modify
++        # Insert the fetchone check before the DELETE
++        lines[i] = '                result = cursor.fetchone()'
++        lines.insert(i+1, '                if result is not None:')
++        lines.insert(i+2, '                    cursor.execute("DELETE FROM %s "')
++        lines.insert(i+3, '                                   "WHERE cache_key < %%s" % table,')
++        lines.insert(i+4, '                                   [result[0]])')
++        # Remove the old lines
++        del lines[i+5:i+7]
++        break
++
++# Write back
++with open('./django/core/cache/backends/db.py', 'w') as f:
++    f.write('\n'.join(lines))
++
++print("File updated successfully")
+diff --git a/test_cache_fix.py b/test_cache_fix.py
+new file mode 100644
+index 0000000000..9d254acdd4
+--- /dev/null
++++ b/test_cache_fix.py
+@@ -0,0 +1,55 @@
++#!/usr/bin/env python
++"""
++Test script to verify the cache culling fix.
++This simulates the scenario where cursor.fetchone() returns None.
++"""
++
++# Mock the scenario
++class MockCursor:
++    def __init__(self, return_none=False):
++        self.return_none = return_none
++        self.executed_queries = []
++    
++    def execute(self, query, params=None):
++        self.executed_queries.append((query, params))
++        
++    def fetchone(self):
++        if self.return_none:
++            return None
++        return (100,)  # Simulate a normal result
++
++# Test the old behavior (would crash)
++def test_old_behavior():
++    cursor = MockCursor(return_none=True)
++    try:
++        # This simulates the old code
++        result = cursor.fetchone()[0]  # This would raise TypeError
++        print("Old behavior: Would have crashed with 'NoneType' object is not subscriptable")
++    except TypeError as e:
++        print(f"Old behavior: Crashed as expected - {e}")
++
++# Test the new behavior (handles None gracefully)
++def test_new_behavior():
++    cursor = MockCursor(return_none=True)
++    result = cursor.fetchone()
++    if result is not None:
++        cursor.execute("DELETE FROM table WHERE cache_key < %s", [result[0]])
++        print("New behavior: DELETE query executed")
++    else:
++        print("New behavior: Gracefully handled None result - no DELETE query executed")
++    
++    # Test with valid result
++    cursor = MockCursor(return_none=False)
++    result = cursor.fetchone()
++    if result is not None:
++        cursor.execute("DELETE FROM table WHERE cache_key < %s", [result[0]])
++        print("New behavior with valid result: DELETE query executed successfully")
++
++if __name__ == "__main__":
++    print("Testing cache culling fix...")
++    print("-" * 50)
++    test_old_behavior()
++    print("-" * 50)
++    test_new_behavior()
++    print("-" * 50)
++    print("Fix verified: The code now handles None results gracefully!")

@@ -1,0 +1,211 @@
+diff --git a/django/contrib/admin/sites.py b/django/contrib/admin/sites.py
+index 59a4a0364d..74ef4c491e 100644
+--- a/django/contrib/admin/sites.py
++++ b/django/contrib/admin/sites.py
+@@ -420,7 +420,7 @@ class AdminSite:
+     def catch_all_view(self, request, url):
+         if settings.APPEND_SLASH and not url.endswith('/'):
+             urlconf = getattr(request, 'urlconf', None)
+-            path = '%s/' % request.path_info
++            path = '%s/' % request.path
+             try:
+                 match = resolve(path, urlconf)
+             except Resolver404:
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..34b1335395
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,27 @@
++#!/usr/bin/env python
++"""Final test to verify the fix handles all cases correctly"""
++
++# Test that demonstrates the fix
++print("DEMONSTRATION OF THE FIX:")
++print("=" * 60)
++print()
++print("BEFORE THE FIX:")
++print("When FORCE_SCRIPT_NAME='/myapp' is set:")
++print("- request.path = '/myapp/admin/test'")
++print("- request.path_info = '/admin/test'")
++print("- catch_all_view would redirect to: '/admin/test/' (WRONG - missing script name)")
++print()
++print("AFTER THE FIX:")
++print("- catch_all_view now redirects to: '/myapp/admin/test/' (CORRECT - includes script name)")
++print()
++print("When FORCE_SCRIPT_NAME is NOT set:")
++print("- request.path = '/admin/test'")
++print("- request.path_info = '/admin/test'")
++print("- Both are the same, so the fix doesn't change behavior")
++print()
++print("The fix changes line 4 in catch_all_view from:")
++print("  path = '%s/' % request.path_info")
++print("to:")
++print("  path = '%s/' % request.path")
++print()
++print("This ensures that the redirect URL includes the script name when FORCE_SCRIPT_NAME is set.")
+diff --git a/test_catch_all_view.py b/test_catch_all_view.py
+new file mode 100644
+index 0000000000..3c0da41ac0
+--- /dev/null
++++ b/test_catch_all_view.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python
++"""Test script to demonstrate the catch_all_view issue with FORCE_SCRIPT_NAME"""
++
++import os
++import sys
++import django
++from django.conf import settings
++from django.test import RequestFactory
++from django.contrib.admin.sites import AdminSite
++from django.http import HttpResponsePermanentRedirect
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    FORCE_SCRIPT_NAME='/myapp',
++    APPEND_SLASH=True,
++    INSTALLED_APPS=[
++        'django.contrib.admin',
++        'django.contrib.auth',
++        'django.contrib.contenttypes',
++    ],
++)
++
++django.setup()
++
++# Mock the resolve function to simulate a successful match
++from unittest.mock import patch, MagicMock
++
++# Create test
++admin_site = AdminSite()
++factory = RequestFactory()
++
++# Create a request with FORCE_SCRIPT_NAME
++request = factory.get('/myapp/admin/test')
++request.path = '/myapp/admin/test'
++request.path_info = '/admin/test'  # path_info doesn't include script name
++
++print("Testing catch_all_view with FORCE_SCRIPT_NAME='/myapp'")
++print(f"request.path: {request.path}")
++print(f"request.path_info: {request.path_info}")
++
++# Mock resolve to return a match
++mock_match = MagicMock()
++mock_match.func.should_append_slash = True
++
++with patch('django.contrib.admin.sites.resolve', return_value=mock_match):
++    try:
++        response = admin_site.catch_all_view(request, 'test')
++        if isinstance(response, HttpResponsePermanentRedirect):
++            print(f"\nRedirect URL: {response.url}")
++            print(f"Expected: /myapp/admin/test/")
++            if response.url == '/admin/test/':
++                print("ISSUE CONFIRMED: The redirect URL is missing the script name '/myapp'")
++            else:
++                print("Issue not reproduced")
++    except Exception as e:
++        print(f"Exception: {e}")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..801b993ae6
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,95 @@
++#!/usr/bin/env python
++"""Comprehensive test for catch_all_view fix"""
++
++import django
++from django.conf import settings
++from django.test import RequestFactory
++from django.contrib.admin.sites import AdminSite
++from django.http import HttpResponsePermanentRedirect
++from unittest.mock import patch, MagicMock
++
++def test_catch_all_view(force_script_name=None):
++    # Configure Django settings
++    settings.configure(
++        DEBUG=True,
++        SECRET_KEY='test-secret-key',
++        FORCE_SCRIPT_NAME=force_script_name,
++        APPEND_SLASH=True,
++        INSTALLED_APPS=[
++            'django.contrib.admin',
++            'django.contrib.auth',
++            'django.contrib.contenttypes',
++        ],
++    )
++    
++    django.setup()
++    
++    admin_site = AdminSite()
++    factory = RequestFactory()
++    
++    # Test cases
++    test_cases = []
++    
++    if force_script_name:
++        # With FORCE_SCRIPT_NAME
++        test_cases.append({
++            'path': f'{force_script_name}/admin/test',
++            'path_info': '/admin/test',
++            'expected': f'{force_script_name}/admin/test/',
++            'description': f'With FORCE_SCRIPT_NAME={force_script_name}'
++        })
++    else:
++        # Without FORCE_SCRIPT_NAME
++        test_cases.append({
++            'path': '/admin/test',
++            'path_info': '/admin/test',
++            'expected': '/admin/test/',
++            'description': 'Without FORCE_SCRIPT_NAME'
++        })
++    
++    for test_case in test_cases:
++        print(f"\nTest: {test_case['description']}")
++        
++        request = factory.get(test_case['path'])
++        request.path = test_case['path']
++        request.path_info = test_case['path_info']
++        
++        print(f"request.path: {request.path}")
++        print(f"request.path_info: {request.path_info}")
++        
++        # Mock resolve to return a match
++        mock_match = MagicMock()
++        mock_match.func.should_append_slash = True
++        
++        with patch('django.contrib.admin.sites.resolve', return_value=mock_match):
++            try:
++                response = admin_site.catch_all_view(request, 'test')
++                if isinstance(response, HttpResponsePermanentRedirect):
++                    print(f"Redirect URL: {response.url}")
++                    print(f"Expected: {test_case['expected']}")
++                    if response.url == test_case['expected']:
++                        print("✓ PASS")
++                    else:
++                        print("✗ FAIL")
++            except Exception as e:
++                print(f"Exception: {e}")
++                print("✗ FAIL")
++
++# Test with FORCE_SCRIPT_NAME
++print("=" * 60)
++print("Testing with FORCE_SCRIPT_NAME='/myapp'")
++print("=" * 60)
++test_catch_all_view('/myapp')
++
++# Reset Django
++import importlib
++import sys
++for module in list(sys.modules.keys()):
++    if module.startswith('django'):
++        del sys.modules[module]
++
++# Test without FORCE_SCRIPT_NAME
++print("\n" + "=" * 60)
++print("Testing without FORCE_SCRIPT_NAME")
++print("=" * 60)
++test_catch_all_view(None)

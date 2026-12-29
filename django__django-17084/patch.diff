@@ -1,0 +1,569 @@
+diff --git a/debug_window_aggregate.py b/debug_window_aggregate.py
+new file mode 100644
+index 0000000000..91bb7e9c57
+--- /dev/null
++++ b/debug_window_aggregate.py
+@@ -0,0 +1,77 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import F, Sum, Window
++from django.db.models.functions import Coalesce
++from django.core.exceptions import FieldError
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a simple model
++class TestModel(models.Model):
++    date = models.DateField()
++    DJR = models.FloatField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.create(date='2023-01-01', DJR=10.0)
++
++# Create queryset with window function
++queryset = TestModel.objects.all()
++queryset = queryset.annotate(
++    cumul_DJR=Coalesce(Window(Sum("DJR"), order_by=F("date").asc()), 0.0)
++)
++
++# Debug the annotation
++print("Annotation 'cumul_DJR':")
++annotation = queryset.query.annotations['cumul_DJR']
++print(f"  Type: {type(annotation)}")
++print(f"  Contains over clause: {annotation.contains_over_clause}")
++
++# Now let's see what happens when we create an aggregate
++from django.db.models.aggregates import Sum as SumAggregate
++sum_expr = SumAggregate("cumul_DJR")
++
++# Resolve it in the context of the query
++print("\nResolving Sum('cumul_DJR'):")
++resolved = sum_expr.resolve_expression(queryset.query, allow_joins=True, reuse=None, summarize=True)
++print(f"  Resolved type: {type(resolved)}")
++print(f"  Resolved: {resolved}")
++
++# Check source expressions
++source_exprs = resolved.get_source_expressions()
++print(f"  Source expressions: {source_exprs}")
++if source_exprs:
++    for i, expr in enumerate(source_exprs):
++        print(f"    [{i}] Type: {type(expr)}")
++        print(f"    [{i}] Value: {expr}")
++        if hasattr(expr, 'contains_over_clause'):
++            print(f"    [{i}] Contains over clause: {expr.contains_over_clause}")
++        if hasattr(expr, 'source'):
++            print(f"    [{i}] Source: {expr.source}")
++            if hasattr(expr.source, 'contains_over_clause'):
++                print(f"    [{i}] Source contains over clause: {expr.source.contains_over_clause}")
+diff --git a/django/db/models/aggregates.py b/django/db/models/aggregates.py
+index a778cd413b..23823bbe54 100644
+--- a/django/db/models/aggregates.py
++++ b/django/db/models/aggregates.py
+@@ -72,6 +72,10 @@ class Aggregate(Func):
+                     raise FieldError(
+                         f"Cannot compute {c.name}('{ref}'): '{ref}' is an aggregate"
+                     )
++                if query.annotations[ref].contains_over_clause:
++                    raise FieldError(
++                        f"Cannot compute {c.name}('{ref}'): '{ref}' is a window expression"
++                    )
+         elif not self.is_summary:
+             # Call Aggregate.get_source_expressions() to avoid
+             # returning self.filter and including that in this loop.
+@@ -88,6 +92,17 @@ class Aggregate(Func):
+                         "Cannot compute %s('%s'): '%s' is an aggregate"
+                         % (c.name, name, name)
+                     )
++                if expr.contains_over_clause:
++                    before_resolved = self.get_source_expressions()[index]
++                    name = (
++                        before_resolved.name
++                        if hasattr(before_resolved, "name")
++                        else repr(before_resolved)
++                    )
++                    raise FieldError(
++                        "Cannot compute %s(%s): %s is a window expression"
++                        % (c.name, name, name)
++                    )
+         if (default := c.default) is None:
+             return c
+         if hasattr(default, "resolve_expression"):
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..5aac64f7a5
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,58 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import F, Sum, Window
++from django.db.models.functions import Coalesce
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a simple model
++class TestModel(models.Model):
++    date = models.DateField()
++    DJR = models.FloatField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.create(date='2023-01-01', DJR=10.0)
++TestModel.objects.create(date='2023-01-02', DJR=20.0)
++TestModel.objects.create(date='2023-01-03', DJR=30.0)
++
++# Try to reproduce the issue
++try:
++    queryset = TestModel.objects.all()
++    queryset = queryset.annotate(
++        cumul_DJR=Coalesce(Window(Sum("DJR"), order_by=F("date").asc()), 0.0)
++    )
++    aggregate = queryset.aggregate(
++        DJR_total=Sum("DJR"),
++        cumul_DJR_total=Sum("cumul_DJR")
++    )
++    print("Success! Aggregate result:", aggregate)
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
++    import traceback
++    traceback.print_exc()
+diff --git a/test_aggregate_window.py b/test_aggregate_window.py
+new file mode 100644
+index 0000000000..77a6f46b1d
+--- /dev/null
++++ b/test_aggregate_window.py
+@@ -0,0 +1,74 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import F, Sum, Window
++from django.db.models.functions import Coalesce
++from django.core.exceptions import FieldError
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a simple model
++class TestModel(models.Model):
++    date = models.DateField()
++    DJR = models.FloatField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.create(date='2023-01-01', DJR=10.0)
++TestModel.objects.create(date='2023-01-02', DJR=20.0)
++TestModel.objects.create(date='2023-01-03', DJR=30.0)
++
++# Test 1: Try to reproduce the issue
++print("Test 1: Aggregate over window function")
++try:
++    queryset = TestModel.objects.all()
++    queryset = queryset.annotate(
++        cumul_DJR=Coalesce(Window(Sum("DJR"), order_by=F("date").asc()), 0.0)
++    )
++    aggregate = queryset.aggregate(
++        DJR_total=Sum("DJR"),
++        cumul_DJR_total=Sum("cumul_DJR")
++    )
++    print("Success! Aggregate result:", aggregate)
++except FieldError as e:
++    print(f"FieldError (expected): {e}")
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
++
++# Test 2: Direct aggregate expression
++print("\nTest 2: Direct aggregate expression with window")
++try:
++    from django.db.models.aggregates import Sum as SumAggregate
++    from django.db.models.expressions import F as FieldRef
++    
++    # Create a Sum aggregate directly
++    sum_expr = SumAggregate("cumul_DJR")
++    print(f"Sum expression created: {sum_expr}")
++    print(f"Source expressions: {sum_expr.get_source_expressions()}")
++    
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..1028a49ab5
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,97 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import F, Sum, Avg, Max, Min, Count, Window
++from django.db.models.functions import Coalesce
++from django.core.exceptions import FieldError
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a simple model
++class TestModel(models.Model):
++    date = models.DateField()
++    value = models.FloatField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.create(date='2023-01-01', value=10.0)
++TestModel.objects.create(date='2023-01-02', value=20.0)
++TestModel.objects.create(date='2023-01-03', value=30.0)
++
++print("Testing various aggregate functions over window expressions...\n")
++
++# Test different aggregate functions
++aggregates = [
++    ('Sum', Sum),
++    ('Avg', Avg),
++    ('Max', Max),
++    ('Min', Min),
++    ('Count', Count),
++]
++
++for agg_name, agg_func in aggregates:
++    print(f"Test {agg_name} over window function:")
++    try:
++        queryset = TestModel.objects.all()
++        queryset = queryset.annotate(
++            window_value=Window(Sum("value"), order_by=F("date").asc())
++        )
++        result = queryset.aggregate(
++            total=agg_func("window_value")
++        )
++        print(f"  ERROR: Should have raised FieldError but got result: {result}")
++    except FieldError as e:
++        print(f"  SUCCESS: Got expected FieldError: {e}")
++    except Exception as e:
++        print(f"  ERROR: Got unexpected error: {type(e).__name__}: {e}")
++
++# Test that normal aggregates still work
++print("\nTest normal aggregates (should work):")
++try:
++    result = TestModel.objects.aggregate(
++        total=Sum("value"),
++        avg=Avg("value"),
++        max=Max("value"),
++        min=Min("value"),
++        count=Count("value")
++    )
++    print(f"  SUCCESS: Normal aggregates work: {result}")
++except Exception as e:
++    print(f"  ERROR: Normal aggregates failed: {type(e).__name__}: {e}")
++
++# Test aggregate over non-window annotation (should work)
++print("\nTest aggregate over non-window annotation (should work):")
++try:
++    queryset = TestModel.objects.annotate(
++        doubled_value=F("value") * 2
++    )
++    result = queryset.aggregate(
++        total_doubled=Sum("doubled_value")
++    )
++    print(f"  SUCCESS: Aggregate over normal annotation works: {result}")
++except Exception as e:
++    print(f"  ERROR: Aggregate over normal annotation failed: {type(e).__name__}: {e}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..8c5321bed0
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,97 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import F, Sum, Window, Case, When, Value
++from django.db.models.functions import Coalesce
++from django.core.exceptions import FieldError
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a simple model
++class TestModel(models.Model):
++    date = models.DateField()
++    value = models.FloatField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.create(date='2023-01-01', value=10.0)
++TestModel.objects.create(date='2023-01-02', value=20.0)
++
++print("Testing edge cases...\n")
++
++# Test 1: Window function wrapped in Coalesce (from original issue)
++print("Test 1: Window function wrapped in Coalesce:")
++try:
++    queryset = TestModel.objects.annotate(
++        cumul_value=Coalesce(Window(Sum("value"), order_by=F("date").asc()), 0.0)
++    )
++    result = queryset.aggregate(cumul_total=Sum("cumul_value"))
++    print(f"  ERROR: Should have raised FieldError but got result: {result}")
++except FieldError as e:
++    print(f"  SUCCESS: Got expected FieldError: {e}")
++
++# Test 2: Window function in Case/When
++print("\nTest 2: Window function in Case/When:")
++try:
++    queryset = TestModel.objects.annotate(
++        window_val=Window(Sum("value"), order_by=F("date").asc()),
++        conditional_window=Case(
++            When(value__gt=15, then=F("window_val")),
++            default=Value(0.0)
++        )
++    )
++    result = queryset.aggregate(total=Sum("conditional_window"))
++    print(f"  ERROR: Should have raised FieldError but got result: {result}")
++except FieldError as e:
++    print(f"  SUCCESS: Got expected FieldError: {e}")
++
++# Test 3: Multiple window functions
++print("\nTest 3: Multiple window functions in annotation:")
++try:
++    queryset = TestModel.objects.annotate(
++        running_sum=Window(Sum("value"), order_by=F("date").asc()),
++        running_avg=Window(Sum("value"), order_by=F("date").asc()) / Count("*")
++    )
++    result = queryset.aggregate(
++        sum_total=Sum("running_sum"),
++        avg_total=Sum("running_avg")
++    )
++    print(f"  ERROR: Should have raised FieldError but got result: {result}")
++except FieldError as e:
++    print(f"  SUCCESS: Got expected FieldError: {e}")
++
++# Test 4: Ensure we can still use window functions without aggregating over them
++print("\nTest 4: Using window functions without aggregating over them (should work):")
++try:
++    queryset = TestModel.objects.annotate(
++        running_sum=Window(Sum("value"), order_by=F("date").asc())
++    )
++    # Just get the values, don't aggregate
++    results = list(queryset.values("date", "value", "running_sum"))
++    print(f"  SUCCESS: Can use window functions without aggregating: {results}")
++except Exception as e:
++    print(f"  ERROR: {type(e).__name__}: {e}")
+diff --git a/test_edge_cases_fixed.py b/test_edge_cases_fixed.py
+new file mode 100644
+index 0000000000..17ad73b085
+--- /dev/null
++++ b/test_edge_cases_fixed.py
+@@ -0,0 +1,97 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from django.db.models import F, Sum, Window, Case, When, Value, Count
++from django.db.models.functions import Coalesce
++from django.core.exceptions import FieldError
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define a simple model
++class TestModel(models.Model):
++    date = models.DateField()
++    value = models.FloatField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Insert some test data
++TestModel.objects.create(date='2023-01-01', value=10.0)
++TestModel.objects.create(date='2023-01-02', value=20.0)
++
++print("Testing edge cases...\n")
++
++# Test 1: Window function wrapped in Coalesce (from original issue)
++print("Test 1: Window function wrapped in Coalesce:")
++try:
++    queryset = TestModel.objects.annotate(
++        cumul_value=Coalesce(Window(Sum("value"), order_by=F("date").asc()), 0.0)
++    )
++    result = queryset.aggregate(cumul_total=Sum("cumul_value"))
++    print(f"  ERROR: Should have raised FieldError but got result: {result}")
++except FieldError as e:
++    print(f"  SUCCESS: Got expected FieldError: {e}")
++
++# Test 2: Window function in Case/When
++print("\nTest 2: Window function in Case/When:")
++try:
++    queryset = TestModel.objects.annotate(
++        window_val=Window(Sum("value"), order_by=F("date").asc()),
++        conditional_window=Case(
++            When(value__gt=15, then=F("window_val")),
++            default=Value(0.0)
++        )
++    )
++    result = queryset.aggregate(total=Sum("conditional_window"))
++    print(f"  ERROR: Should have raised FieldError but got result: {result}")
++except FieldError as e:
++    print(f"  SUCCESS: Got expected FieldError: {e}")
++
++# Test 3: Multiple window functions
++print("\nTest 3: Multiple window functions in annotation:")
++try:
++    queryset = TestModel.objects.annotate(
++        running_sum=Window(Sum("value"), order_by=F("date").asc()),
++        running_count=Window(Count("*"), order_by=F("date").asc())
++    )
++    result = queryset.aggregate(
++        sum_total=Sum("running_sum"),
++        count_total=Sum("running_count")
++    )
++    print(f"  ERROR: Should have raised FieldError but got result: {result}")
++except FieldError as e:
++    print(f"  SUCCESS: Got expected FieldError: {e}")
++
++# Test 4: Ensure we can still use window functions without aggregating over them
++print("\nTest 4: Using window functions without aggregating over them (should work):")
++try:
++    queryset = TestModel.objects.annotate(
++        running_sum=Window(Sum("value"), order_by=F("date").asc())
++    )
++    # Just get the values, don't aggregate
++    results = list(queryset.values("date", "value", "running_sum"))
++    print(f"  SUCCESS: Can use window functions without aggregating: {results}")
++except Exception as e:
++    print(f"  ERROR: {type(e).__name__}: {e}")

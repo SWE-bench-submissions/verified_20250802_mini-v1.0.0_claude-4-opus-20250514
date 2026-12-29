@@ -1,0 +1,592 @@
+diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py
+index 35f3c5e1ea..8a977a51f0 100644
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -1702,7 +1702,7 @@ class Query(BaseExpression):
+         handle.
+         """
+         filter_lhs, filter_rhs = filter_expr
+-        if isinstance(filter_rhs, F):
++        if isinstance(filter_rhs, F) and not isinstance(filter_rhs, OuterRef):
+             filter_expr = (filter_lhs, OuterRef(filter_rhs.name))
+         # Generate the inner query.
+         query = Query(self.model)
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..e52bf3b530
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,91 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Exists, OuterRef, Q
++
++# Define test models
++class Tag(models.Model):
++    name = models.CharField(max_length=10)
++    category_id = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++class Item(models.Model):
++    name = models.CharField(max_length=10)
++    tags = models.ManyToManyField(Tag, blank=True)
++    
++    class Meta:
++        app_label = 'test'
++
++class Number(models.Model):
++    num = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    try:
++        schema_editor.create_model(Tag)
++        schema_editor.create_model(Item)
++        schema_editor.create_model(Number)
++        # The through table is created automatically with Item
++    except:
++        pass
++
++# Test the issue
++print("Testing filter() - should work:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.filter(tags__category_id=OuterRef('pk'))
++        )
++    ).filter(foo=True)
++    print(f"Success: {qs.query}")
++except Exception as e:
++    print(f"Error: {e}")
++
++print("\nTesting exclude() - should crash:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.exclude(tags__category_id=OuterRef('pk'))
++        )
++    ).filter(foo=True)
++    print(f"Success: {qs.query}")
++except Exception as e:
++    print(f"Error: {e}")
++
++print("\nTesting filter(~Q()) - should crash:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.filter(~Q(tags__category_id=OuterRef('pk')))
++        )
++    ).filter(foo=True)
++    print(f"Success: {qs.query}")
++except Exception as e:
++    print(f"Error: {e}")
+diff --git a/reproduce_issue2.py b/reproduce_issue2.py
+new file mode 100644
+index 0000000000..7295d3bbfe
+--- /dev/null
++++ b/reproduce_issue2.py
+@@ -0,0 +1,96 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Exists, OuterRef, Q
++
++# Define test models
++class Tag(models.Model):
++    name = models.CharField(max_length=10)
++    category_id = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++class Item(models.Model):
++    name = models.CharField(max_length=10)
++    tags = models.ManyToManyField(Tag, blank=True)
++    
++    class Meta:
++        app_label = 'test'
++
++class Number(models.Model):
++    num = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    try:
++        schema_editor.create_model(Tag)
++        schema_editor.create_model(Item)
++        schema_editor.create_model(Number)
++    except:
++        pass
++
++# Test the issue
++print("Testing filter() - should work:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.filter(tags__category_id=OuterRef('pk'))
++        )
++    ).filter(foo=True)
++    # Force evaluation
++    list(qs)
++    print(f"Success")
++except Exception as e:
++    print(f"Error: {e}")
++
++print("\nTesting exclude() - should crash:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.exclude(tags__category_id=OuterRef('pk'))
++        )
++    ).filter(foo=True)
++    # Force evaluation
++    list(qs)
++    print(f"Success")
++except Exception as e:
++    print(f"Error: {e}")
++
++print("\nTesting filter(~Q()) - should crash:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.filter(~Q(tags__category_id=OuterRef('pk')))
++        )
++    ).filter(foo=True)
++    # Force evaluation
++    list(qs)
++    print(f"Success")
++except Exception as e:
++    print(f"Error: {e}")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..89032ea5ef
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,126 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Exists, OuterRef, Q, F
++
++# Define test models
++class Tag(models.Model):
++    name = models.CharField(max_length=10)
++    category_id = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++class Item(models.Model):
++    name = models.CharField(max_length=10)
++    tags = models.ManyToManyField(Tag, blank=True)
++    
++    class Meta:
++        app_label = 'test'
++
++class Number(models.Model):
++    num = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    try:
++        schema_editor.create_model(Tag)
++        schema_editor.create_model(Item)
++        schema_editor.create_model(Number)
++    except:
++        pass
++
++# Create test data
++print("Creating test data...")
++n1 = Number.objects.create(num=1)
++n2 = Number.objects.create(num=2)
++n3 = Number.objects.create(num=3)
++
++item1 = Item.objects.create(name="item1")
++item2 = Item.objects.create(name="item2")
++item3 = Item.objects.create(name="item3")
++
++tag1 = Tag.objects.create(name="tag1", category_id=1)  # matches n1
++tag2 = Tag.objects.create(name="tag2", category_id=2)  # matches n2
++tag4 = Tag.objects.create(name="tag4", category_id=4)  # no match
++
++item1.tags.add(tag1)  # item1 has tag with category_id=1
++item2.tags.add(tag2)  # item2 has tag with category_id=2
++item3.tags.add(tag4)  # item3 has tag with category_id=4
++
++print("\nTest 1: Items with tags matching number pk (filter)")
++qs = Number.objects.annotate(
++    has_matching_item=Exists(
++        Item.objects.filter(tags__category_id=OuterRef('pk'))
++    )
++)
++for n in qs:
++    print(f"  Number {n.num} (pk={n.pk}): has_matching_item={n.has_matching_item}")
++
++print("\nTest 2: Items WITHOUT tags matching number pk (exclude)")
++qs = Number.objects.annotate(
++    has_non_matching_item=Exists(
++        Item.objects.exclude(tags__category_id=OuterRef('pk'))
++    )
++)
++for n in qs:
++    print(f"  Number {n.num} (pk={n.pk}): has_non_matching_item={n.has_non_matching_item}")
++
++print("\nTest 3: Items WITHOUT tags matching number pk (filter ~Q)")
++qs = Number.objects.annotate(
++    has_non_matching_item2=Exists(
++        Item.objects.filter(~Q(tags__category_id=OuterRef('pk')))
++    )
++)
++for n in qs:
++    print(f"  Number {n.num} (pk={n.pk}): has_non_matching_item2={n.has_non_matching_item2}")
++
++print("\nTest 4: Complex case with F expressions")
++try:
++    # This should also work now
++    qs = Number.objects.annotate(
++        complex_check=Exists(
++            Item.objects.exclude(tags__category_id=F('pk'))
++        )
++    )
++    print("  Complex F expression test: SUCCESS")
++except Exception as e:
++    print(f"  Complex F expression test: FAILED - {e}")
++
++print("\nTest 5: Nested OuterRef (edge case)")
++try:
++    # Make sure we don't break nested OuterRef usage
++    inner_ref = OuterRef('pk')
++    qs = Number.objects.annotate(
++        nested_check=Exists(
++            Item.objects.exclude(tags__category_id=inner_ref)
++        )
++    )
++    print("  Nested OuterRef test: SUCCESS")
++except Exception as e:
++    print(f"  Nested OuterRef test: FAILED - {e}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..1f0bd46a57
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,121 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Exists, OuterRef, Q, F
++
++# Define test models
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    age = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++class Book(models.Model):
++    title = models.CharField(max_length=100)
++    author = models.ForeignKey(Author, on_delete=models.CASCADE)
++    pages = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    try:
++        schema_editor.create_model(Author)
++        schema_editor.create_model(Book)
++    except:
++        pass
++
++print("Testing various edge cases with OuterRef in exclude()...")
++
++# Test 1: Regular F expression (not OuterRef) should still be wrapped
++print("\n1. Testing regular F expression in exclude:")
++try:
++    # This should work - F expressions that aren't OuterRef should be wrapped
++    qs = Author.objects.annotate(
++        has_books_with_different_pages=Exists(
++            Book.objects.exclude(pages=F('author__age'))
++        )
++    )
++    print("  SUCCESS: Regular F expression handling works")
++except Exception as e:
++    print(f"  FAILED: {e}")
++
++# Test 2: Multiple levels of negation
++print("\n2. Testing multiple levels of negation:")
++try:
++    qs = Author.objects.annotate(
++        complex_exists=Exists(
++            Book.objects.exclude(~Q(pages=OuterRef('age')))
++        )
++    )
++    print("  SUCCESS: Multiple negation levels work")
++except Exception as e:
++    print(f"  FAILED: {e}")
++
++# Test 3: OuterRef with lookups
++print("\n3. Testing OuterRef with lookups:")
++try:
++    qs = Author.objects.annotate(
++        has_long_books=Exists(
++            Book.objects.exclude(pages__lt=OuterRef('age'))
++        )
++    )
++    print("  SUCCESS: OuterRef with lookups works")
++except Exception as e:
++    print(f"  FAILED: {e}")
++
++# Test 4: Combined Q objects with OuterRef
++print("\n4. Testing combined Q objects:")
++try:
++    qs = Author.objects.annotate(
++        combined_check=Exists(
++            Book.objects.filter(
++                Q(pages__gt=100) & ~Q(author_id=OuterRef('pk'))
++            )
++        )
++    )
++    print("  SUCCESS: Combined Q objects with OuterRef work")
++except Exception as e:
++    print(f"  FAILED: {e}")
++
++# Test 5: Nested subqueries
++print("\n5. Testing nested subqueries:")
++try:
++    qs = Author.objects.annotate(
++        nested_exists=Exists(
++            Book.objects.exclude(
++                author_id__in=Author.objects.filter(
++                    age=OuterRef('age')
++                ).values('pk')
++            )
++        )
++    )
++    print("  SUCCESS: Nested subqueries with OuterRef work")
++except Exception as e:
++    print(f"  FAILED: {e}")
++
++print("\nAll edge case tests completed!")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..3f1c42712a
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,115 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++from django.db import models
++from django.db.models import Exists, OuterRef, Q
++
++# Define test models
++class Tag(models.Model):
++    name = models.CharField(max_length=10)
++    category_id = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++class Item(models.Model):
++    name = models.CharField(max_length=10)
++    tags = models.ManyToManyField(Tag, blank=True)
++    
++    class Meta:
++        app_label = 'test'
++
++class Number(models.Model):
++    num = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    try:
++        schema_editor.create_model(Tag)
++        schema_editor.create_model(Item)
++        schema_editor.create_model(Number)
++    except:
++        pass
++
++# Create some test data
++Number.objects.create(num=1)
++Number.objects.create(num=2)
++item1 = Item.objects.create(name="item1")
++item2 = Item.objects.create(name="item2")
++tag1 = Tag.objects.create(name="tag1", category_id=1)
++tag2 = Tag.objects.create(name="tag2", category_id=2)
++item1.tags.add(tag1)
++item2.tags.add(tag2)
++
++# Test the issue
++print("Testing filter() - should work:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.filter(tags__category_id=OuterRef('pk'))
++        )
++    ).filter(foo=True)
++    result = list(qs)
++    print(f"Success: Found {len(result)} results")
++    for r in result:
++        print(f"  Number {r.num} has foo={r.foo}")
++except Exception as e:
++    print(f"Error: {e}")
++    import traceback
++    traceback.print_exc()
++
++print("\nTesting exclude() - should now work with our fix:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.exclude(tags__category_id=OuterRef('pk'))
++        )
++    ).filter(foo=True)
++    result = list(qs)
++    print(f"Success: Found {len(result)} results")
++    for r in result:
++        print(f"  Number {r.num} has foo={r.foo}")
++except Exception as e:
++    print(f"Error: {e}")
++    import traceback
++    traceback.print_exc()
++
++print("\nTesting filter(~Q()) - should now work with our fix:")
++try:
++    qs = Number.objects.annotate(
++        foo=Exists(
++            Item.objects.filter(~Q(tags__category_id=OuterRef('pk')))
++        )
++    ).filter(foo=True)
++    result = list(qs)
++    print(f"Success: Found {len(result)} results")
++    for r in result:
++        print(f"  Number {r.num} has foo={r.foo}")
++except Exception as e:
++    print(f"Error: {e}")
++    import traceback
++    traceback.print_exc()

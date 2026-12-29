@@ -1,0 +1,525 @@
+diff --git a/django/core/serializers/python.py b/django/core/serializers/python.py
+index 36048601af..4ad563ba43 100644
+--- a/django/core/serializers/python.py
++++ b/django/core/serializers/python.py
+@@ -79,7 +79,7 @@ class Serializer(base.Serializer):
+                     return self._value_from_field(value, value._meta.pk)
+ 
+                 def queryset_iterator(obj, field):
+-                    return getattr(obj, field.name).only("pk").iterator()
++                    return getattr(obj, field.name).select_related(None).only("pk").iterator()
+ 
+             m2m_iter = getattr(obj, "_prefetched_objects_cache", {}).get(
+                 field.name,
+diff --git a/django/core/serializers/xml_serializer.py b/django/core/serializers/xml_serializer.py
+index 1d3269c41a..44458be22c 100644
+--- a/django/core/serializers/xml_serializer.py
++++ b/django/core/serializers/xml_serializer.py
+@@ -155,7 +155,7 @@ class Serializer(base.Serializer):
+                     self.xml.addQuickElement("object", attrs={"pk": str(value.pk)})
+ 
+                 def queryset_iterator(obj, field):
+-                    return getattr(obj, field.name).only("pk").iterator()
++                    return getattr(obj, field.name).select_related(None).only("pk").iterator()
+ 
+             m2m_iter = getattr(obj, "_prefetched_objects_cache", {}).get(
+                 field.name,
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..b2798095e7
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,77 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define models
++from django.db import models
++from django.db.models import Manager
++
++class TestTagManager(Manager):
++    def get_queryset(self):
++        qs = super().get_queryset()
++        qs = qs.select_related("master")  # follow master when retrieving object by default
++        return qs
++
++class TestTagMaster(models.Model):
++    name = models.CharField(max_length=120)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class TestTag(models.Model):
++    objects = TestTagManager()
++    name = models.CharField(max_length=120)
++    master = models.ForeignKey(TestTagMaster, on_delete=models.SET_NULL, null=True)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Test(models.Model):
++    name = models.CharField(max_length=120)
++    tags = models.ManyToManyField(TestTag, blank=True)
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Create tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestTagMaster)
++    schema_editor.create_model(TestTag)
++    schema_editor.create_model(Test)
++
++# Test the issue
++from django.core import serializers
++
++tag_master = TestTagMaster.objects.create(name="master")
++tag = TestTag.objects.create(name="tag", master=tag_master)
++test = Test.objects.create(name="test")
++test.tags.add(tag)
++test.save()
++
++try:
++    result = serializers.serialize("json", [test])
++    print("SUCCESS: Serialization worked!")
++    print(result)
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
++    import traceback
++    traceback.print_exc()
+diff --git a/reproduce_issue2.py b/reproduce_issue2.py
+new file mode 100644
+index 0000000000..631253d0c5
+--- /dev/null
++++ b/reproduce_issue2.py
+@@ -0,0 +1,121 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define models
++from django.db import models
++from django.db.models import Manager
++
++class TestTagManager(Manager):
++    def get_queryset(self):
++        qs = super().get_queryset()
++        qs = qs.select_related("master")  # follow master when retrieving object by default
++        return qs
++
++class TestTagMaster(models.Model):
++    name = models.CharField(max_length=120)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_tag_master'
++
++class TestTag(models.Model):
++    objects = TestTagManager()
++    name = models.CharField(max_length=120)
++    master = models.ForeignKey(TestTagMaster, on_delete=models.SET_NULL, null=True)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_tag'
++
++class Test(models.Model):
++    name = models.CharField(max_length=120)
++    tags = models.ManyToManyField(TestTag, blank=True)
++    
++    class Meta:
++        app_label = 'test_app'
++        db_table = 'test_model'
++
++# Create tables using migrations
++from django.db import connection
++from django.db.migrations.executor import MigrationExecutor
++from django.db.migrations.migration import Migration
++from django.db.migrations import operations
++
++# Create a fake migration
++class FakeMigration(Migration):
++    operations = [
++        operations.CreateModel(
++            name='TestTagMaster',
++            fields=[
++                ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++                ('name', models.CharField(max_length=120)),
++            ],
++            options={
++                'db_table': 'test_tag_master',
++            },
++        ),
++        operations.CreateModel(
++            name='TestTag',
++            fields=[
++                ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++                ('name', models.CharField(max_length=120)),
++                ('master', models.ForeignKey(null=True, on_delete=models.SET_NULL, to='test_app.TestTagMaster')),
++            ],
++            options={
++                'db_table': 'test_tag',
++            },
++        ),
++        operations.CreateModel(
++            name='Test',
++            fields=[
++                ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++                ('name', models.CharField(max_length=120)),
++                ('tags', models.ManyToManyField(blank=True, to='test_app.TestTag')),
++            ],
++            options={
++                'db_table': 'test_model',
++            },
++        ),
++    ]
++
++# Apply the migration
++executor = MigrationExecutor(connection)
++migration = FakeMigration('fake', 'test_app')
++with connection.schema_editor() as schema_editor:
++    migration.apply(executor.loader.project_state(), schema_editor)
++
++# Test the issue
++from django.core import serializers
++
++tag_master = TestTagMaster.objects.create(name="master")
++tag = TestTag.objects.create(name="tag", master=tag_master)
++test = Test.objects.create(name="test")
++test.tags.add(tag)
++
++try:
++    result = serializers.serialize("json", [test])
++    print("SUCCESS: Serialization worked!")
++    print(result)
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
++    import traceback
++    traceback.print_exc()
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..61e93b0f40
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,109 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': 'test_edge.db',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'testapp_edge',
++    ],
++)
++
++# Create test app directory
++os.makedirs('testapp_edge', exist_ok=True)
++with open('testapp_edge/__init__.py', 'w') as f:
++    f.write('')
++
++# Create models
++with open('testapp_edge/models.py', 'w') as f:
++    f.write('''
++from django.db import models
++from django.db.models import Manager
++
++# Model with custom manager using select_related
++class TestTagManager(Manager):
++    def get_queryset(self):
++        qs = super().get_queryset()
++        qs = qs.select_related("master")
++        return qs
++
++class TestTagMaster(models.Model):
++    name = models.CharField(max_length=120)
++
++class TestTag(models.Model):
++    objects = TestTagManager()
++    name = models.CharField(max_length=120)
++    master = models.ForeignKey(TestTagMaster, on_delete=models.SET_NULL, null=True)
++
++# Model with normal manager
++class NormalTag(models.Model):
++    name = models.CharField(max_length=120)
++
++class Test(models.Model):
++    name = models.CharField(max_length=120)
++    tags = models.ManyToManyField(TestTag, blank=True, related_name='tests')
++    normal_tags = models.ManyToManyField(NormalTag, blank=True, related_name='tests')
++''')
++
++django.setup()
++
++# Create and run migrations
++from django.core.management import execute_from_command_line
++execute_from_command_line(['manage.py', 'makemigrations', 'testapp_edge'])
++execute_from_command_line(['manage.py', 'migrate'])
++
++# Test various scenarios
++from testapp_edge.models import TestTagMaster, TestTag, Test, NormalTag
++from django.core import serializers
++
++print("=== Test 1: M2M with custom manager using select_related ===")
++tag_master = TestTagMaster.objects.create(name="master1")
++tag1 = TestTag.objects.create(name="tag1", master=tag_master)
++tag2 = TestTag.objects.create(name="tag2", master=tag_master)
++test1 = Test.objects.create(name="test1")
++test1.tags.add(tag1, tag2)
++
++try:
++    result = serializers.serialize("json", [test1])
++    print("SUCCESS: Serialization with select_related manager worked!")
++    print(result)
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
++
++print("\n=== Test 2: M2M with normal manager ===")
++normal_tag1 = NormalTag.objects.create(name="normal1")
++normal_tag2 = NormalTag.objects.create(name="normal2")
++test1.normal_tags.add(normal_tag1, normal_tag2)
++
++try:
++    result = serializers.serialize("json", [test1])
++    print("SUCCESS: Serialization with normal manager worked!")
++    print(result)
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
++
++print("\n=== Test 3: Prefetch related ===")
++# Test that prefetch_related still works
++test_qs = Test.objects.prefetch_related('tags', 'normal_tags')
++try:
++    result = serializers.serialize("json", test_qs)
++    print("SUCCESS: Serialization with prefetch_related worked!")
++    print(result)
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
++
++# Cleanup
++os.remove('test_edge.db')
++import shutil
++shutil.rmtree('testapp_edge')
+diff --git a/test_serialization.py b/test_serialization.py
+new file mode 100644
+index 0000000000..33a36df96e
+--- /dev/null
++++ b/test_serialization.py
+@@ -0,0 +1,81 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': 'test.db',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'testapp',
++    ],
++)
++
++# Create test app directory
++os.makedirs('testapp', exist_ok=True)
++with open('testapp/__init__.py', 'w') as f:
++    f.write('')
++
++# Create models
++with open('testapp/models.py', 'w') as f:
++    f.write('''
++from django.db import models
++from django.db.models import Manager
++
++class TestTagManager(Manager):
++    def get_queryset(self):
++        qs = super().get_queryset()
++        qs = qs.select_related("master")
++        return qs
++
++class TestTagMaster(models.Model):
++    name = models.CharField(max_length=120)
++
++class TestTag(models.Model):
++    objects = TestTagManager()
++    name = models.CharField(max_length=120)
++    master = models.ForeignKey(TestTagMaster, on_delete=models.SET_NULL, null=True)
++
++class Test(models.Model):
++    name = models.CharField(max_length=120)
++    tags = models.ManyToManyField(TestTag, blank=True)
++''')
++
++django.setup()
++
++# Create and run migrations
++from django.core.management import execute_from_command_line
++execute_from_command_line(['manage.py', 'makemigrations', 'testapp'])
++execute_from_command_line(['manage.py', 'migrate'])
++
++# Test serialization
++from testapp.models import TestTagMaster, TestTag, Test
++from django.core import serializers
++
++tag_master = TestTagMaster.objects.create(name="master")
++tag = TestTag.objects.create(name="tag", master=tag_master)
++test = Test.objects.create(name="test")
++test.tags.add(tag)
++
++try:
++    result = serializers.serialize("json", [test])
++    print("SUCCESS: Serialization worked!")
++    print(result)
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
++    import traceback
++    traceback.print_exc()
++
++# Cleanup
++os.remove('test.db')
++import shutil
++shutil.rmtree('testapp')
+diff --git a/test_xml_serialization.py b/test_xml_serialization.py
+new file mode 100644
+index 0000000000..57e559b76a
+--- /dev/null
++++ b/test_xml_serialization.py
+@@ -0,0 +1,81 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': 'test_xml.db',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'testapp_xml',
++    ],
++)
++
++# Create test app directory
++os.makedirs('testapp_xml', exist_ok=True)
++with open('testapp_xml/__init__.py', 'w') as f:
++    f.write('')
++
++# Create models
++with open('testapp_xml/models.py', 'w') as f:
++    f.write('''
++from django.db import models
++from django.db.models import Manager
++
++class TestTagManager(Manager):
++    def get_queryset(self):
++        qs = super().get_queryset()
++        qs = qs.select_related("master")
++        return qs
++
++class TestTagMaster(models.Model):
++    name = models.CharField(max_length=120)
++
++class TestTag(models.Model):
++    objects = TestTagManager()
++    name = models.CharField(max_length=120)
++    master = models.ForeignKey(TestTagMaster, on_delete=models.SET_NULL, null=True)
++
++class Test(models.Model):
++    name = models.CharField(max_length=120)
++    tags = models.ManyToManyField(TestTag, blank=True)
++''')
++
++django.setup()
++
++# Create and run migrations
++from django.core.management import execute_from_command_line
++execute_from_command_line(['manage.py', 'makemigrations', 'testapp_xml'])
++execute_from_command_line(['manage.py', 'migrate'])
++
++# Test XML serialization
++from testapp_xml.models import TestTagMaster, TestTag, Test
++from django.core import serializers
++
++tag_master = TestTagMaster.objects.create(name="master")
++tag = TestTag.objects.create(name="tag", master=tag_master)
++test = Test.objects.create(name="test")
++test.tags.add(tag)
++
++try:
++    result = serializers.serialize("xml", [test])
++    print("SUCCESS: XML Serialization worked!")
++    print(result)
++except Exception as e:
++    print(f"ERROR: {type(e).__name__}: {e}")
++    import traceback
++    traceback.print_exc()
++
++# Cleanup
++os.remove('test_xml.db')
++import shutil
++shutil.rmtree('testapp_xml')

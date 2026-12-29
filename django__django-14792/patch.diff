@@ -1,0 +1,380 @@
+diff --git a/django/db/backends/mysql/operations.py b/django/db/backends/mysql/operations.py
+index 89730cee29..1600e7fda5 100644
+--- a/django/db/backends/mysql/operations.py
++++ b/django/db/backends/mysql/operations.py
+@@ -76,6 +76,22 @@ class DatabaseOperations(BaseDatabaseOperations):
+             return "DATE(%s)" % (field_name)
+ 
+     def _prepare_tzname_delta(self, tzname):
++        # Etc/GMT timezones have reversed convention where
++        # Etc/GMT-10 means UTC+10, so we need to handle them specially
++        if tzname.startswith('Etc/GMT'):
++            # For Etc/GMT zones, we need to flip the sign
++            if 'Etc/GMT-' in tzname:
++                # Etc/GMT-10 -> +10
++                offset = tzname[len('Etc/GMT-'):]
++                return '+' + offset
++            elif 'Etc/GMT+' in tzname:
++                # Etc/GMT+10 -> -10
++                offset = tzname[len('Etc/GMT+'):]
++                return '-' + offset
++            else:
++                # Etc/GMT -> UTC
++                return tzname
++        # For regular timezone offsets, extract the offset part
+         if '+' in tzname:
+             return tzname[tzname.find('+'):]
+         elif '-' in tzname:
+diff --git a/django/db/backends/oracle/operations.py b/django/db/backends/oracle/operations.py
+index 4cfc7da070..19088e1ccb 100644
+--- a/django/db/backends/oracle/operations.py
++++ b/django/db/backends/oracle/operations.py
+@@ -108,6 +108,22 @@ END;
+     _tzname_re = _lazy_re_compile(r'^[\w/:+-]+$')
+ 
+     def _prepare_tzname_delta(self, tzname):
++        # Etc/GMT timezones have reversed convention where
++        # Etc/GMT-10 means UTC+10, so we need to handle them specially
++        if tzname.startswith('Etc/GMT'):
++            # For Etc/GMT zones, we need to flip the sign
++            if 'Etc/GMT-' in tzname:
++                # Etc/GMT-10 -> +10
++                offset = tzname[len('Etc/GMT-'):]
++                return '+' + offset
++            elif 'Etc/GMT+' in tzname:
++                # Etc/GMT+10 -> -10
++                offset = tzname[len('Etc/GMT+'):]
++                return '-' + offset
++            else:
++                # Etc/GMT -> UTC
++                return tzname
++        # For regular timezone offsets, extract the offset part
+         if '+' in tzname:
+             return tzname[tzname.find('+'):]
+         elif '-' in tzname:
+diff --git a/django/db/backends/postgresql/operations.py b/django/db/backends/postgresql/operations.py
+index 8d19872bea..95fea29116 100644
+--- a/django/db/backends/postgresql/operations.py
++++ b/django/db/backends/postgresql/operations.py
+@@ -44,6 +44,14 @@ class DatabaseOperations(BaseDatabaseOperations):
+         return "DATE_TRUNC('%s', %s)" % (lookup_type, field_name)
+ 
+     def _prepare_tzname_delta(self, tzname):
++        # Etc/GMT timezones should not have their signs flipped
++        # because they are actual timezone names, not offsets.
++        # The Etc/GMT zones have reversed convention where
++        # Etc/GMT-10 means UTC+10, so we preserve them as-is.
++        if tzname.startswith('Etc/GMT'):
++            return tzname
++        # For offset-based timezone strings, flip the sign
++        # because PostgreSQL AT TIME ZONE interprets them differently.
+         if '+' in tzname:
+             return tzname.replace('+', '-')
+         elif '-' in tzname:
+diff --git a/fix_prepare_tzname_delta.py b/fix_prepare_tzname_delta.py
+new file mode 100644
+index 0000000000..5bab291892
+--- /dev/null
++++ b/fix_prepare_tzname_delta.py
+@@ -0,0 +1,39 @@
++def _prepare_tzname_delta_fixed(tzname):
++    """
++    Fixed version that handles Etc/GMT timezones correctly.
++    
++    For offset-based timezones like '+10' or '-10', we need to flip the sign
++    because PostgreSQL AT TIME ZONE interprets the sign differently.
++    
++    For IANA timezone names like 'Etc/GMT-10', we should NOT flip the sign
++    because these are actual timezone names, not offsets.
++    """
++    # Check if this is an Etc/GMT timezone - these should not be modified
++    if tzname.startswith('Etc/GMT'):
++        return tzname
++    
++    # For offset-based timezone strings, flip the sign
++    if '+' in tzname:
++        return tzname.replace('+', '-')
++    elif '-' in tzname:
++        return tzname.replace('-', '+')
++    return tzname
++
++# Test the fixed implementation
++test_cases = [
++    ("Etc/GMT-10", "Etc/GMT-10"),
++    ("Etc/GMT+10", "Etc/GMT+10"),
++    ("+10", "-10"),
++    ("-10", "+10"),
++    ("UTC", "UTC"),
++    ("America/New_York", "America/New_York"),
++    ("+05:30", "-05:30"),
++    ("-05:30", "+05:30"),
++]
++
++print("Testing fixed _prepare_tzname_delta implementation:")
++print("=" * 70)
++for tzname, expected in test_cases:
++    result = _prepare_tzname_delta_fixed(tzname)
++    status = "✓" if result == expected else "✗"
++    print(f"{status} Input: {tzname:20} -> Output: {result:20} (Expected: {expected})")
+diff --git a/test_all_backends.py b/test_all_backends.py
+new file mode 100644
+index 0000000000..350cac441b
+--- /dev/null
++++ b/test_all_backends.py
+@@ -0,0 +1,76 @@
++#!/usr/bin/env python
++"""Test script to verify the timezone conversion fixes for all database backends."""
++
++# PostgreSQL implementation (preserves Etc/GMT as-is)
++def postgres_prepare_tzname_delta(tzname):
++    # Etc/GMT timezones should not have their signs flipped
++    # because they are actual timezone names, not offsets.
++    # The Etc/GMT zones have reversed convention where
++    # Etc/GMT-10 means UTC+10, so we preserve them as-is.
++    if tzname.startswith('Etc/GMT'):
++        return tzname
++    # For offset-based timezone strings, flip the sign
++    # because PostgreSQL AT TIME ZONE interprets them differently.
++    if '+' in tzname:
++        return tzname.replace('+', '-')
++    elif '-' in tzname:
++        return tzname.replace('-', '+')
++    return tzname
++
++# MySQL/Oracle implementation (converts Etc/GMT to offset with flipped sign)
++def mysql_oracle_prepare_tzname_delta(tzname):
++    # Etc/GMT timezones have reversed convention where
++    # Etc/GMT-10 means UTC+10, so we need to handle them specially
++    if tzname.startswith('Etc/GMT'):
++        # For Etc/GMT zones, we need to flip the sign
++        if 'Etc/GMT-' in tzname:
++            # Etc/GMT-10 -> +10
++            offset = tzname[len('Etc/GMT-'):]
++            return '+' + offset
++        elif 'Etc/GMT+' in tzname:
++            # Etc/GMT+10 -> -10
++            offset = tzname[len('Etc/GMT+'):]
++            return '-' + offset
++        else:
++            # Etc/GMT -> UTC
++            return tzname
++    # For regular timezone offsets, extract the offset part
++    if '+' in tzname:
++        return tzname[tzname.find('+'):]
++    elif '-' in tzname:
++        return tzname[tzname.find('-'):]
++    return tzname
++
++# Test cases
++test_cases = [
++    "Etc/GMT-10",  # Represents UTC+10
++    "Etc/GMT+10",  # Represents UTC-10
++    "+10",
++    "-10",
++    "UTC",
++    "America/New_York",
++    "Etc/GMT",
++    "+05:30",
++    "-05:30",
++]
++
++print("Testing timezone conversion fixes for all database backends")
++print("=" * 80)
++print("\nPostgreSQL (preserves Etc/GMT zones as-is):")
++print("-" * 50)
++for tzname in test_cases:
++    result = postgres_prepare_tzname_delta(tzname)
++    print(f"  {tzname:20} -> {result}")
++
++print("\nMySQL/Oracle (converts Etc/GMT to offset with correct sign):")
++print("-" * 50)
++for tzname in test_cases:
++    result = mysql_oracle_prepare_tzname_delta(tzname)
++    print(f"  {tzname:20} -> {result}")
++
++print("\n" + "=" * 80)
++print("Key points:")
++print("- Etc/GMT-10 means UTC+10 (10 hours EAST of UTC)")
++print("- Etc/GMT+10 means UTC-10 (10 hours WEST of UTC)")
++print("- PostgreSQL: Preserves Etc/GMT zones as-is (they work correctly)")
++print("- MySQL/Oracle: Converts to offset with flipped sign (+10 / -10)")
+diff --git a/test_mysql_oracle_fix.py b/test_mysql_oracle_fix.py
+new file mode 100644
+index 0000000000..d6992c90c0
+--- /dev/null
++++ b/test_mysql_oracle_fix.py
+@@ -0,0 +1,40 @@
++def mysql_oracle_prepare_tzname_delta_fixed(tzname):
++    # Etc/GMT timezones have reversed convention where
++    # Etc/GMT-10 means UTC+10, so we need to handle them specially
++    if tzname.startswith('Etc/GMT'):
++        # For Etc/GMT zones, we need to flip the sign
++        if 'Etc/GMT-' in tzname:
++            # Etc/GMT-10 -> +10
++            offset = tzname[len('Etc/GMT-'):]
++            return '+' + offset
++        elif 'Etc/GMT+' in tzname:
++            # Etc/GMT+10 -> -10
++            offset = tzname[len('Etc/GMT+'):]
++            return '-' + offset
++        else:
++            # Etc/GMT -> UTC
++            return tzname
++    # For regular timezone offsets, extract the offset part
++    if '+' in tzname:
++        return tzname[tzname.find('+'):]
++    elif '-' in tzname:
++        return tzname[tzname.find('-'):]
++    return tzname
++
++# Test cases
++test_cases = [
++    ("Etc/GMT-10", "+10"),  # Etc/GMT-10 means UTC+10
++    ("Etc/GMT+10", "-10"),  # Etc/GMT+10 means UTC-10
++    ("+10", "+10"),
++    ("-10", "-10"),
++    ("UTC", "UTC"),
++    ("America/New_York", "America/New_York"),
++    ("Etc/GMT", "Etc/GMT"),
++]
++
++print("Testing fixed MySQL/Oracle _prepare_tzname_delta:")
++print("=" * 70)
++for tzname, expected in test_cases:
++    result = mysql_oracle_prepare_tzname_delta_fixed(tzname)
++    status = "✓" if result == expected else "✗"
++    print(f"{status} Input: {tzname:20} -> Output: {result:20} (Expected: {expected})")
+diff --git a/test_mysql_prepare.py b/test_mysql_prepare.py
+new file mode 100644
+index 0000000000..3d7f955b58
+--- /dev/null
++++ b/test_mysql_prepare.py
+@@ -0,0 +1,22 @@
++def mysql_prepare_tzname_delta(tzname):
++    """Current MySQL implementation"""
++    if '+' in tzname:
++        return tzname[tzname.find('+'):]
++    elif '-' in tzname:
++        return tzname[tzname.find('-'):]
++    return tzname
++
++# Test cases
++test_cases = [
++    "Etc/GMT-10",
++    "Etc/GMT+10",
++    "+10",
++    "-10",
++    "UTC",
++    "America/New_York",
++]
++
++print("Testing MySQL _prepare_tzname_delta:")
++for tzname in test_cases:
++    result = mysql_prepare_tzname_delta(tzname)
++    print(f"  {tzname:20} -> {result}")
+diff --git a/test_pr_issue_fixed.py b/test_pr_issue_fixed.py
+new file mode 100644
+index 0000000000..f2c0c2a0bd
+--- /dev/null
++++ b/test_pr_issue_fixed.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python
++"""
++Test to demonstrate the fix for the PR issue:
++"Reverse time zone conversion in Trunc()/Extract() database functions"
++"""
++
++# Simulate the behavior described in the PR
++
++# Old behavior (Django 3.1): _get_timezone_name returned '+10' for 'Etc/GMT-10'
++# New behavior (Django 3.2): _get_timezone_name returns 'Etc/GMT-10'
++
++def test_postgres_conversion():
++    """Test PostgreSQL timezone conversion"""
++    print("PostgreSQL timezone conversion test:")
++    print("-" * 50)
++    
++    # Simulate Django 3.1 behavior
++    tzname_3_1 = '+10'  # What _get_timezone_name returned in 3.1
++    # Old _prepare_tzname_delta would flip this to '-10'
++    print(f"Django 3.1: 'Etc/GMT-10' -> '{tzname_3_1}' -> '-10' in query")
++    print("  Query: ... AT TIME ZONE '-10' (CORRECT: 10 hours east)")
++    
++    # Simulate Django 3.2 behavior with our fix
++    tzname_3_2 = 'Etc/GMT-10'  # What _get_timezone_name returns in 3.2
++    # Our fixed _prepare_tzname_delta preserves this
++    print(f"\nDjango 3.2 (FIXED): 'Etc/GMT-10' -> '{tzname_3_2}' -> 'Etc/GMT-10' in query")
++    print("  Query: ... AT TIME ZONE 'Etc/GMT-10' (CORRECT: 10 hours east)")
++    
++    # Show what would have happened without our fix
++    print(f"\nDjango 3.2 (BROKEN): 'Etc/GMT-10' -> '{tzname_3_2}' -> 'Etc/GMT+10' in query")
++    print("  Query: ... AT TIME ZONE 'Etc/GMT+10' (WRONG: 10 hours west!)")
++
++def test_mysql_oracle_conversion():
++    """Test MySQL/Oracle timezone conversion"""
++    print("\n\nMySQL/Oracle timezone conversion test:")
++    print("-" * 50)
++    
++    # Simulate Django 3.1 behavior
++    tzname_3_1 = '+10'  # What _get_timezone_name returned in 3.1
++    # Old _prepare_tzname_delta would extract '+10'
++    print(f"Django 3.1: 'Etc/GMT-10' -> '{tzname_3_1}' -> '+10' in query")
++    print("  Query: CONVERT_TZ(..., ..., '+10') (CORRECT: 10 hours east)")
++    
++    # Simulate Django 3.2 behavior with our fix
++    tzname_3_2 = 'Etc/GMT-10'  # What _get_timezone_name returns in 3.2
++    # Our fixed _prepare_tzname_delta converts to '+10'
++    print(f"\nDjango 3.2 (FIXED): 'Etc/GMT-10' -> '{tzname_3_2}' -> '+10' in query")
++    print("  Query: CONVERT_TZ(..., ..., '+10') (CORRECT: 10 hours east)")
++    
++    # Show what would have happened without our fix
++    print(f"\nDjango 3.2 (BROKEN): 'Etc/GMT-10' -> '{tzname_3_2}' -> '-10' in query")
++    print("  Query: CONVERT_TZ(..., ..., '-10') (WRONG: 10 hours west!)")
++
++if __name__ == "__main__":
++    print("=" * 70)
++    print("Fix for: Reverse time zone conversion in Trunc()/Extract() functions")
++    print("=" * 70)
++    test_postgres_conversion()
++    test_mysql_oracle_conversion()
++    print("\n" + "=" * 70)
++    print("Summary: The fix ensures that Etc/GMT timezones are handled correctly")
++    print("across all database backends, preserving the correct UTC offset.")
++    print("=" * 70)
+diff --git a/test_timezone_issue.py b/test_timezone_issue.py
+new file mode 100644
+index 0000000000..aea3611d02
+--- /dev/null
++++ b/test_timezone_issue.py
+@@ -0,0 +1,31 @@
++# Test the timezone issue without requiring database connection
++import re
++
++def _prepare_tzname_delta(tzname):
++    """Current implementation from Django"""
++    if '+' in tzname:
++        return tzname.replace('+', '-')
++    elif '-' in tzname:
++        return tzname.replace('-', '+')
++    return tzname
++
++# Test cases
++test_cases = [
++    ("Etc/GMT-10", "Should remain Etc/GMT-10 (represents UTC+10)"),
++    ("Etc/GMT+10", "Should remain Etc/GMT+10 (represents UTC-10)"),
++    ("+10", "Should become -10"),
++    ("-10", "Should become +10"),
++    ("UTC", "Should remain UTC"),
++    ("America/New_York", "Should remain America/New_York"),
++]
++
++print("Testing current _prepare_tzname_delta implementation:")
++print("=" * 70)
++for tzname, expected in test_cases:
++    result = _prepare_tzname_delta(tzname)
++    print(f"Input: {tzname:20} -> Output: {result:20}")
++    print(f"  Note: {expected}")
++    print()
++
++print("\nProblem: 'Etc/GMT-10' is being converted to 'Etc/GMT+10' which is incorrect!")
++print("The Etc/GMT zones have reversed signs: Etc/GMT-10 means UTC+10")

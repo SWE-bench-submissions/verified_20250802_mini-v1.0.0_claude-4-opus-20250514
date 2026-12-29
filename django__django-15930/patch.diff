@@ -1,0 +1,422 @@
+diff --git a/debug_issue.py b/debug_issue.py
+new file mode 100644
+index 0000000000..2d56f2d37d
+--- /dev/null
++++ b/debug_issue.py
+@@ -0,0 +1,55 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models
++from django.db.models import Q, Case, When, Value, BooleanField
++from django.contrib.auth.models import User
++from django.db import connection
++from django.db.models.sql.compiler import SQLCompiler
++
++# Create the database tables
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(User)
++
++# Let's manually test what happens when we compile the Q object
++from django.db.models.sql.query import Query
++
++q = ~Q(pk__in=[])
++print(f"Q object: {q}")
++
++# Create a dummy query to test compilation
++query = Query(User)
++compiler = query.get_compiler(using='default')
++
++# Try to compile the Q object
++try:
++    # First resolve it
++    resolved = q.resolve_expression(query)
++    print(f"Resolved: {resolved}")
++    
++    # Then compile it
++    sql, params = compiler.compile(resolved)
++    print(f"SQL: '{sql}'")
++    print(f"Params: {params}")
++except Exception as e:
++    print(f"Error during compilation: {type(e).__name__}: {e}")
+diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py
+index 822968ef56..5fc3e451f6 100644
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -1258,7 +1258,7 @@ class When(Expression):
+                 "When() supports a Q object, a boolean expression, or lookups "
+                 "as a condition."
+             )
+-        if isinstance(condition, Q) and not condition:
++        if isinstance(condition, Q) and not condition and not condition.negated:
+             raise ValueError("An empty Q() can't be used as a When() condition.")
+         super().__init__(output_field=None)
+         self.condition = condition
+@@ -1299,6 +1299,16 @@ class When(Expression):
+         template_params = extra_context
+         sql_params = []
+         condition_sql, condition_params = compiler.compile(self.condition)
++        
++        # Handle cases where the condition compiles to empty SQL
++        # This can happen with ~Q(pk__in=[]) which should be True
++        if not condition_sql:
++            # Check if this is a negated Q object
++            if hasattr(self.condition, "negated") and self.condition.negated:
++                condition_sql = "1=1"  # Always true for negated empty conditions
++            else:
++                condition_sql = "1=0"  # Always false for non-negated empty conditions
++        
+         template_params["condition"] = condition_sql
+         sql_params.extend(condition_params)
+         result_sql, result_params = compiler.compile(self.result)
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..8c7ec8e611
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,65 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models
++from django.db.models import Q, Case, When, Value, BooleanField
++from django.contrib.auth.models import User
++
++# Create the database tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(User)
++
++# Test the issue
++try:
++    # This should work but crashes
++    result = User.objects.annotate(
++        _a=Case(
++            When(~Q(pk__in=[]), then=Value(True)),
++            default=Value(False),
++            output_field=BooleanField(),
++        )
++    )
++    
++    # Try to get the SQL
++    print("Generated SQL:", result.query)
++    
++    # Try to execute
++    list(result)
++    print("Success! The query executed without errors.")
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
++    
++# Let's also test what happens with a regular empty Q
++try:
++    result2 = User.objects.annotate(
++        _a=Case(
++            When(Q(pk__in=[]), then=Value(True)),
++            default=Value(False),
++            output_field=BooleanField(),
++        )
++    )
++    list(result2)
++    print("Empty Q() also works")
++except Exception as e:
++    print(f"Empty Q() error: {type(e).__name__}: {e}")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..8b3e37f7ab
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,74 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models
++from django.db.models import Q, Case, When, Value, BooleanField
++from django.contrib.auth.models import User
++
++# Create the database tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(User)
++
++# Create a test user
++User.objects.create(username='test', pk=1)
++
++# Test cases
++test_cases = [
++    ("~Q(pk__in=[])", ~Q(pk__in=[]), "Should match all (negated empty in)"),
++    ("Q(pk__in=[1])", Q(pk__in=[1]), "Should match pk=1"),
++    ("~Q(pk__in=[1])", ~Q(pk__in=[1]), "Should match all except pk=1"),
++    ("~Q(pk__in=[]) & Q(pk=1)", ~Q(pk__in=[]) & Q(pk=1), "Should match pk=1"),
++]
++
++for desc, condition, expected in test_cases:
++    print(f"\nTesting: {desc}")
++    try:
++        result = User.objects.annotate(
++            _match=Case(
++                When(condition, then=Value(True)),
++                default=Value(False),
++                output_field=BooleanField(),
++            )
++        ).values('pk', '_match')
++        
++        for row in result:
++            print(f"  User {row['pk']}: match={row['_match']} - {expected}")
++            
++    except Exception as e:
++        print(f"  Error: {type(e).__name__}: {e}")
++
++# Also test with order_by as in the original issue
++print("\nTesting with order_by (original issue):")
++try:
++    result = User.objects.annotate(
++        _a=Case(
++            When(~Q(pk__in=[]), then=Value(True)),
++            default=Value(False),
++            output_field=BooleanField(),
++        )
++    ).order_by("-_a").values("pk")
++    
++    print("Success! Query with order_by works:", list(result))
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..5f68c6b29a
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,86 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models
++from django.db.models import Q, Case, When, Value, BooleanField, F
++from django.contrib.auth.models import User
++
++# Create the database tables
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(User)
++
++# Test that our fix doesn't break other types of conditions
++print("Testing various condition types:")
++
++# Boolean value condition
++try:
++    result = User.objects.annotate(
++        _a=Case(
++            When(Value(True), then=Value(1)),
++            default=Value(0),
++        )
++    )
++    print("✓ Boolean Value condition works")
++except Exception as e:
++    print(f"✗ Boolean Value error: {e}")
++
++# F expression condition  
++try:
++    result = User.objects.annotate(
++        _a=Case(
++            When(id__gt=0, then=Value(1)),
++            default=Value(0),
++        )
++    )
++    print("✓ Field lookup condition works")
++except Exception as e:
++    print(f"✗ Field lookup error: {e}")
++
++# Complex Q with multiple conditions
++try:
++    result = User.objects.annotate(
++        _a=Case(
++            When(Q(pk__gt=0) | Q(username__isnull=False), then=Value(1)),
++            default=Value(0),
++        )
++    )
++    print("✓ Complex Q condition works")
++except Exception as e:
++    print(f"✗ Complex Q error: {e}")
++
++# The problematic case from the PR
++try:
++    result = User.objects.annotate(
++        _a=Case(
++            When(~Q(pk__in=[]), then=Value(True)),
++            default=Value(False),
++            output_field=BooleanField(),
++        )
++    ).order_by("-_a").values("pk")
++    list(result)  # Force evaluation
++    print("✓ ~Q(pk__in=[]) condition works")
++except Exception as e:
++    print(f"✗ ~Q(pk__in=[]) error: {e}")
++
++print("\nAll tests completed!")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 0000000000..8fcb038a8a
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,40 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db import models
++from django.db.models import Q, Case, When, Value, BooleanField
++
++# Let's test the Q object directly
++q = ~Q(pk__in=[])
++print(f"Q object: {q}")
++print(f"Q negated: {q.negated}")
++print(f"Q children: {q.children}")
++print(f"bool(Q): {bool(q)}")
++
++# Let's see what happens when we create a When with this Q
++try:
++    when = When(q, then=Value(True))
++    print(f"When condition type: {type(when.condition)}")
++    print(f"When condition: {when.condition}")
++except Exception as e:
++    print(f"Error creating When: {e}")
+diff --git a/test_q_empty.py b/test_q_empty.py
+new file mode 100644
+index 0000000000..4e7046ed68
+--- /dev/null
++++ b/test_q_empty.py
+@@ -0,0 +1,36 @@
++import os
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++from django.db.models import Q
++
++# Test different Q objects
++q1 = Q()  # Empty Q
++q2 = ~Q()  # Negated empty Q  
++q3 = Q(pk__in=[])  # Q with empty in lookup
++q4 = ~Q(pk__in=[])  # Negated Q with empty in lookup
++
++for i, q in enumerate([q1, q2, q3, q4], 1):
++    print(f"\nQ{i}: {q}")
++    print(f"  negated: {q.negated}")
++    print(f"  children: {q.children}")
++    print(f"  bool: {bool(q)}")

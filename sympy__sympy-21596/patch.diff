@@ -1,0 +1,213 @@
+diff --git a/debug_intersection.py b/debug_intersection.py
+new file mode 100644
+index 0000000000..3d9e696339
+--- /dev/null
++++ b/debug_intersection.py
+@@ -0,0 +1,35 @@
++from sympy import *
++from sympy.sets import imageset
++from sympy.solvers.solvers import solve_linear
++
++# Create the imageset
++n = Symbol('n')
++expr = n + (n - 1)*(n + 1)*I
++S1 = imageset(Lambda(n, expr), S.Integers)
++
++# Let's manually trace through what should happen
++print("Expression:", expr)
++re, im = expr.as_real_imag()
++print("Real part:", re)
++print("Imaginary part:", im)
++
++# Check Mul.make_args
++print("\nMul.make_args(im):", Mul.make_args(im))
++
++# Check solve_linear results
++results = []
++for i in Mul.make_args(im):
++    if n in i.free_symbols:
++        result = solve_linear(i, 0)
++        results.append(result)
++        print(f"solve_linear({i}, 0) = {result}")
++
++# Extract x and xis
++if results:
++    x, xis = zip(*results)
++    print("\nx values:", x)
++    print("xis values:", xis)
++    print("FiniteSet(xis):", FiniteSet(*xis))
++    
++# Test intersection
++print("\nS.Integers.intersect(FiniteSet(-1, 1)):", S.Integers.intersect(FiniteSet(-1, 1)))
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..6fb70487a8
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,19 @@
++from sympy import *
++from sympy.sets import imageset
++
++# Create the imageset as described in the PR
++n = Symbol('n')
++S1 = imageset(Lambda(n, n + (n - 1)*(n + 1)*I), S.Integers)
++
++print("S1 =", S1)
++print("2 in S1 =", 2 in S1)
++print("2 in S1.intersect(Reals) =", 2 in S1.intersect(Reals))
++print("S1.intersect(Reals) =", S1.intersect(Reals))
++
++# Let's also check what elements are actually in the intersection
++# For n + (n-1)*(n+1)*I to be real, we need (n-1)*(n+1) = 0
++# This happens when n = 1 or n = -1
++print("\nChecking specific values:")
++for val in [-2, -1, 0, 1, 2]:
++    expr = val + (val - 1)*(val + 1)*I
++    print(f"n={val}: {expr} = {expr.simplify()}")
+diff --git a/sympy/sets/handlers/intersection.py b/sympy/sets/handlers/intersection.py
+index c54dc8f72a..d53f82da82 100644
+--- a/sympy/sets/handlers/intersection.py
++++ b/sympy/sets/handlers/intersection.py
+@@ -306,17 +306,17 @@ def intersection_sets(self, other): # noqa:F811
+             # univarite imaginary part in same variable
+             x, xis = zip(*[solve_linear(i, 0) for i in Mul.make_args(im) if n in i.free_symbols])
+             if x and all(i == n for i in x):
+-                base_set -= FiniteSet(xis)
++                base_set = base_set.intersect(FiniteSet(*xis))
+             else:
+-                base_set -= ConditionSet(n, Eq(im, 0), S.Integers)
++                base_set = base_set.intersect(ConditionSet(n, Eq(im, 0), S.Integers))
+         # exclude values that make denominators 0
+         for i in denoms(f):
+             if i.has(n):
+-                sol = list(zip(*[solve_linear(i, 0) for i in Mul.make_args(im) if n in i.free_symbols]))
++                sol = list(zip(*[solve_linear(i, 0) for i in Mul.make_args(i) if n in i.free_symbols]))
+                 if sol != []:
+                     x, xis = sol
+                     if x and all(i == n for i in x):
+-                        base_set -= FiniteSet(xis)
++                        base_set -= FiniteSet(*xis)
+                 else:
+                     base_set -= ConditionSet(n, Eq(i, 0), S.Integers)
+         return imageset(lam, base_set)
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..bf76baf920
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,30 @@
++from sympy import *
++from sympy.sets import imageset
++
++print("Test 1: Original issue")
++n = Symbol('n')
++S1 = imageset(Lambda(n, n + (n - 1)*(n + 1)*I), S.Integers)
++print("S1.intersect(Reals) =", S1.intersect(Reals))
++print("2 in S1.intersect(Reals) =", 2 in S1.intersect(Reals))
++print("-1 in S1.intersect(Reals) =", -1 in S1.intersect(Reals))
++print("1 in S1.intersect(Reals) =", 1 in S1.intersect(Reals))
++
++print("\nTest 2: Always real imageset")
++S2 = imageset(Lambda(n, 2*n), S.Integers)
++print("S2.intersect(Reals) =", S2.intersect(Reals))
++
++print("\nTest 3: Never real imageset")
++S3 = imageset(Lambda(n, n + I), S.Integers)
++print("S3.intersect(Reals) =", S3.intersect(Reals))
++
++print("\nTest 4: Single point real intersection")
++S4 = imageset(Lambda(n, n + n*I), S.Integers)
++print("S4.intersect(Reals) =", S4.intersect(Reals))
++print("0 in S4.intersect(Reals) =", 0 in S4.intersect(Reals))
++
++print("\nTest 5: More complex expression")
++S5 = imageset(Lambda(n, n + (n**2 - 4)*I), S.Integers)
++print("S5.intersect(Reals) =", S5.intersect(Reals))
++print("-2 in S5.intersect(Reals) =", -2 in S5.intersect(Reals))
++print("2 in S5.intersect(Reals) =", 2 in S5.intersect(Reals))
++print("3 in S5.intersect(Reals) =", 3 in S5.intersect(Reals))
+diff --git a/test_expand_complex.py b/test_expand_complex.py
+new file mode 100644
+index 0000000000..3bfa5dc860
+--- /dev/null
++++ b/test_expand_complex.py
+@@ -0,0 +1,27 @@
++from sympy import *
++from sympy.core.function import expand_complex
++
++# Create the expression with a real dummy variable
++n = Symbol('n')
++n_ = Dummy('n', real=True)
++expr = n + (n - 1)*(n + 1)*I
++expr_ = expr.subs(n, n_)
++
++print("Original expression:", expr)
++print("Expression with real dummy:", expr_)
++
++re, im = expr_.as_real_imag()
++print("\nBefore expand_complex:")
++print("Real part:", re)
++print("Imaginary part:", im)
++
++im_expanded = expand_complex(im)
++print("\nAfter expand_complex:")
++print("Imaginary part:", im_expanded)
++
++# Substitute back
++re = re.subs(n_, n)
++im = im_expanded.subs(n_, n)
++print("\nAfter substituting back:")
++print("Real part:", re)
++print("Imaginary part:", im)
+diff --git a/test_intersection_logic.py b/test_intersection_logic.py
+new file mode 100644
+index 0000000000..e3200a131e
+--- /dev/null
++++ b/test_intersection_logic.py
+@@ -0,0 +1,25 @@
++from sympy import *
++from sympy.sets import imageset
++from sympy.solvers.solvers import solve_linear
++
++n = Symbol('n')
++im = (n - 1)*(n + 1)
++
++# Get the solutions
++results = []
++for i in Mul.make_args(im):
++    if n in i.free_symbols:
++        result = solve_linear(i, 0)
++        results.append(result)
++
++x, xis = zip(*results)
++print("x:", x)
++print("xis:", xis)
++
++# The issue might be that xis is a tuple, not individual values
++print("\nFiniteSet(xis):", FiniteSet(xis))
++print("FiniteSet(*xis):", FiniteSet(*xis))
++
++# Test intersection
++print("\nS.Integers.intersect(FiniteSet(xis)):", S.Integers.intersect(FiniteSet(xis)))
++print("S.Integers.intersect(FiniteSet(*xis)):", S.Integers.intersect(FiniteSet(*xis)))
+diff --git a/test_solve_linear.py b/test_solve_linear.py
+new file mode 100644
+index 0000000000..8123582dd7
+--- /dev/null
++++ b/test_solve_linear.py
+@@ -0,0 +1,15 @@
++from sympy import *
++from sympy.solvers.solvers import solve_linear
++
++n = Symbol('n')
++# The imaginary part of n + (n-1)*(n+1)*I is (n-1)*(n+1)
++im = (n - 1)*(n + 1)
++
++print("Imaginary part:", im)
++print("Mul.make_args(im):", Mul.make_args(im))
++
++# What solve_linear returns
++for i in Mul.make_args(im):
++    if n in i.free_symbols:
++        result = solve_linear(i, 0)
++        print(f"solve_linear({i}, 0) = {result}")

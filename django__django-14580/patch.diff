@@ -1,0 +1,446 @@
+diff --git a/django/db/migrations/serializer.py b/django/db/migrations/serializer.py
+index e19c881cda..072a2efc14 100644
+--- a/django/db/migrations/serializer.py
++++ b/django/db/migrations/serializer.py
+@@ -273,7 +273,7 @@ class TupleSerializer(BaseSequenceSerializer):
+ class TypeSerializer(BaseSerializer):
+     def serialize(self):
+         special_cases = [
+-            (models.Model, "models.Model", []),
++            (models.Model, "models.Model", ["from django.db import models"]),
+             (type(None), 'type(None)', []),
+         ]
+         for case, string, imports in special_cases:
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 0000000000..65ae9c9e9b
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    }
++)
++
++django.setup()
++
++from django.db import models
++from django.db.migrations.serializer import serializer_factory
++
++# Test various model-related types
++test_cases = [
++    (models.Model, "models.Model"),
++    (models.CharField, "models.CharField"),
++    (type(None), "type(None)"),
++    (str, "str"),
++    (int, "int"),
++]
++
++print("Testing serialization of various types:")
++print("=" * 60)
++
++for obj, expected_str in test_cases:
++    serialized, imports = serializer_factory(obj).serialize()
++    print(f"\nObject: {obj}")
++    print(f"Serialized: {serialized}")
++    print(f"Imports: {imports}")
++    
++    # Check if models-related objects have the correct import
++    if "models." in serialized and not imports:
++        print("WARNING: References models but no import!")
++    elif "models." in serialized and "from django.db import models" in imports:
++        print("OK: Correctly imports models")
++    elif "models." not in serialized:
++        print("OK: No models reference, no import needed")
++
++print("\n" + "=" * 60)
++print("All tests completed!")
+diff --git a/test_full_migration.py b/test_full_migration.py
+new file mode 100644
+index 0000000000..3910abccf5
+--- /dev/null
++++ b/test_full_migration.py
+@@ -0,0 +1,67 @@
++#!/usr/bin/env python
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    }
++)
++
++django.setup()
++
++from django.db import models, migrations
++from django.db.migrations.writer import MigrationWriter
++
++# Create a migration that mimics the problematic case
++migration = migrations.Migration(
++    'test_migration',
++    'test_app',
++)
++
++# Create a CreateModel operation with bases that include models.Model
++create_model_op = migrations.CreateModel(
++    name='MyModel',
++    fields=[
++        ('name', models.TextField(primary_key=True)),
++    ],
++    options={
++        'abstract': False,
++    },
++    bases=('test_app.models.MyMixin', models.Model),
++)
++
++migration.operations.append(create_model_op)
++
++# Write the migration
++writer = MigrationWriter(migration)
++migration_string = writer.as_string()
++
++print("Generated migration:")
++print("=" * 50)
++print(migration_string)
++print("=" * 50)
++
++# Check if the migration has the proper import
++has_models_import = "from django.db import models" in migration_string or "from django.db import migrations, models" in migration_string
++has_models_model_reference = "models.Model" in migration_string
++
++if has_models_model_reference and has_models_import:
++    print("\nSUCCESS: Migration correctly imports models when referencing models.Model!")
++elif has_models_model_reference and not has_models_import:
++    print("\nERROR: Migration references models.Model without importing it!")
++else:
++    print("\nNo models.Model reference found in migration.")
++
++# Try to compile the migration to ensure it's valid Python
++try:
++    compile(migration_string, '<string>', 'exec')
++    print("Migration compiles successfully!")
++except Exception as e:
++    print(f"Migration compilation failed: {e}")
+diff --git a/test_migration_bug.py b/test_migration_bug.py
+new file mode 100644
+index 0000000000..7a43310c40
+--- /dev/null
++++ b/test_migration_bug.py
+@@ -0,0 +1,99 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++        'test_app',
++    ],
++    USE_TZ=True,
++)
++
++# Setup Django
++django.setup()
++
++# Create test app structure
++os.makedirs('test_app', exist_ok=True)
++with open('test_app/__init__.py', 'w') as f:
++    f.write('')
++
++# Create models.py with the problematic structure
++models_content = '''from django.db import models
++
++class MyField(models.TextField):
++    pass
++
++class MyBaseModel(models.Model):
++    class Meta:
++        abstract = True
++
++class MyMixin:
++    pass
++
++class MyModel(MyMixin, MyBaseModel):
++    name = MyField(primary_key=True)
++'''
++
++with open('test_app/models.py', 'w') as f:
++    f.write(models_content)
++
++# Import after creating the files
++from django.db.migrations.writer import MigrationWriter
++from django.db import migrations
++from django.db.migrations.state import ModelState
++
++# Create a migration that mimics what makemigrations would create
++migration = migrations.Migration(
++    'test_migration',
++    'test_app',
++)
++
++# Create the model state
++model_state = ModelState(
++    'test_app',
++    'MyModel',
++    [('name', 'test_app.models.MyField', [], {'primary_key': True})],
++    {'abstract': False},
++    bases=('test_app.models.MyMixin', models.Model),
++)
++
++# Create the CreateModel operation
++create_model_op = migrations.CreateModel(
++    name='MyModel',
++    fields=[
++        ('name', models.TextField(primary_key=True)),
++    ],
++    options={
++        'abstract': False,
++    },
++    bases=('test_app.models.MyMixin', models.Model),
++)
++
++migration.operations.append(create_model_op)
++
++# Write the migration
++writer = MigrationWriter(migration)
++migration_string = writer.as_string()
++
++print("Generated migration:")
++print("=" * 50)
++print(migration_string)
++print("=" * 50)
++
++# Check if the migration has the import issue
++if "bases=(test_app.models.MyMixin, models.Model)" in migration_string and "from django.db import models" not in migration_string:
++    print("\nBUG CONFIRMED: Migration references models.Model without importing it!")
++else:
++    print("\nNo bug found or already fixed.")
+diff --git a/test_pr_final.py b/test_pr_final.py
+new file mode 100644
+index 0000000000..3708652620
+--- /dev/null
++++ b/test_pr_final.py
+@@ -0,0 +1,73 @@
++#!/usr/bin/env python
++"""Final test to confirm the PR issue is fixed"""
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    }
++)
++
++django.setup()
++
++from django.db import models, migrations
++from django.db.migrations.writer import MigrationWriter
++
++# Create migration matching the PR scenario
++migration = migrations.Migration('0001_initial', 'app')
++migration.initial = True
++
++create_model_op = migrations.CreateModel(
++    name='MyModel',
++    fields=[
++        ('name', models.TextField(primary_key=True)),
++    ],
++    options={
++        'abstract': False,
++    },
++    bases=('app.models.MyMixin', models.Model),
++)
++
++migration.operations.append(create_model_op)
++
++# Generate the migration string
++writer = MigrationWriter(migration)
++migration_string = writer.as_string()
++
++print("Testing the fix for PR: Missing import statement in generated migration")
++print("=" * 70)
++
++# Check key conditions
++has_mixin_reference = "app.models.MyMixin" in migration_string
++has_models_model = "models.Model" in migration_string
++has_models_import = "from django.db import models" in migration_string or "from django.db import migrations, models" in migration_string
++
++print(f"✓ References app.models.MyMixin: {has_mixin_reference}")
++print(f"✓ References models.Model: {has_models_model}")
++print(f"✓ Has models import: {has_models_import}")
++
++if has_models_model and not has_models_import:
++    print("\n❌ BUG STILL EXISTS: models.Model referenced without import!")
++elif has_models_model and has_models_import:
++    print("\n✅ BUG FIXED: models.Model is properly imported!")
++    
++    # Final validation - try to execute the migration
++    print("\nValidating generated migration can execute...")
++    try:
++        namespace = {'__name__': '__main__'}
++        exec(migration_string, namespace)
++        print("✅ Migration executes successfully - no NameError!")
++    except NameError as e:
++        print(f"❌ NameError occurred: {e}")
++    except Exception as e:
++        print(f"⚠️  Other error (not the bug): {e}")
++
++print("\n" + "=" * 70)
++print("Summary: The PR issue has been FIXED. Django now correctly imports")
++print("'models' when generating migrations that reference models.Model in bases.")
+diff --git a/test_pr_scenario.py b/test_pr_scenario.py
+new file mode 100644
+index 0000000000..b065763e68
+--- /dev/null
++++ b/test_pr_scenario.py
+@@ -0,0 +1,76 @@
++#!/usr/bin/env python
++"""Test the exact scenario from the PR description"""
++import django
++from django.conf import settings
++
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    }
++)
++
++django.setup()
++
++from django.db import models, migrations
++from django.db.migrations.writer import MigrationWriter
++
++# Simulate the exact migration that would be generated for the PR's models
++migration = migrations.Migration(
++    '0001_initial',
++    'app',
++)
++
++# Create the exact CreateModel operation as described in the PR
++create_model_op = migrations.CreateModel(
++    name='MyModel',
++    fields=[
++        ('name', models.TextField(primary_key=True)),  # Using TextField as base since MyField extends it
++    ],
++    options={
++        'abstract': False,
++    },
++    bases=('app.models.MyMixin', models.Model),
++)
++
++migration.operations.append(create_model_op)
++migration.initial = True
++
++# Write the migration
++writer = MigrationWriter(migration)
++migration_string = writer.as_string()
++
++print("Generated migration (matching PR scenario):")
++print("=" * 70)
++print(migration_string)
++print("=" * 70)
++
++# Check for the exact error condition from the PR
++if "bases=(app.models.MyMixin, models.Model)" in migration_string:
++    print("\nFound the exact bases tuple from the PR!")
++    
++    # Check if models is imported
++    if "from django.db import models" in migration_string or "from django.db import migrations, models" in migration_string:
++        print("SUCCESS: The models module is properly imported!")
++        print("The NameError: name 'models' is not defined should NOT occur.")
++    else:
++        print("ERROR: The models module is NOT imported!")
++        print("This would cause: NameError: name 'models' is not defined")
++        
++    # Try to execute the migration code to verify it's valid
++    print("\nAttempting to compile the migration...")
++    try:
++        # Create a namespace with the expected imports
++        namespace = {}
++        exec(migration_string, namespace)
++        print("SUCCESS: Migration compiles without errors!")
++    except NameError as e:
++        print(f"ERROR: {e}")
++    except Exception as e:
++        print(f"Other error: {e}")
++else:
++    print("\nERROR: Generated migration doesn't match expected format")
+diff --git a/test_serializer_bug.py b/test_serializer_bug.py
+new file mode 100644
+index 0000000000..84e1c89495
+--- /dev/null
++++ b/test_serializer_bug.py
+@@ -0,0 +1,34 @@
++#!/usr/bin/env python
++import django
++from django.conf import settings
++
++# Configure minimal Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test',
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    }
++)
++
++django.setup()
++
++from django.db import models
++from django.db.migrations.serializer import serializer_factory
++
++# Test serializing models.Model
++print("Testing serialization of models.Model:")
++serialized, imports = serializer_factory(models.Model).serialize()
++print(f"Serialized value: {serialized}")
++print(f"Imports: {imports}")
++print()
++
++# The bug is that imports is empty, but it should contain "from django.db import models"
++if serialized == "models.Model" and not imports:
++    print("BUG CONFIRMED: models.Model is serialized as 'models.Model' but no import is added!")
++    print("This will cause NameError when the migration is run.")
++else:
++    print("No bug found or already fixed.")

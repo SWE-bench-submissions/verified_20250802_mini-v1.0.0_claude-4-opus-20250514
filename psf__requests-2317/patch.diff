@@ -1,0 +1,185 @@
+diff --git a/requests/sessions.py b/requests/sessions.py
+index d701ff2e..a77dc5c6 100644
+--- a/requests/sessions.py
++++ b/requests/sessions.py
+@@ -425,7 +425,11 @@ class Session(SessionRedirectMixin):
+             If Tuple, ('cert', 'key') pair.
+         """
+ 
+-        method = builtin_str(method)
++        # Handle both string and bytes for method parameter
++        if isinstance(method, bytes):
++            method = method.decode("utf-8")
++        else:
++            method = builtin_str(method)
+ 
+         # Create the Request.
+         req = Request(
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 00000000..0364bc4a
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,37 @@
++#!/usr/bin/env python
++import sys
++sys.path.insert(0, '.')
++
++# Test edge cases
++test_cases = [
++    ('GET', 'Regular string'),
++    (b'POST', 'Bytes string'),
++    (b'PUT', 'Another bytes string'),
++    (b'DELETE', 'Yet another bytes string'),
++    ('PATCH', 'Regular string again'),
++    (b'\xc3\xa9', 'Bytes with non-ASCII (é)'),  # UTF-8 encoded 'é'
++]
++
++def test_method_conversion(method):
++    if isinstance(method, bytes):
++        method = method.decode("utf-8")
++    else:
++        method = str(method)
++    return method
++
++print("Testing edge cases:")
++for method, description in test_cases:
++    try:
++        result = test_method_conversion(method)
++        print(f"{description}: {repr(method)} -> {repr(result)}")
++    except Exception as e:
++        print(f"{description}: {repr(method)} -> ERROR: {e}")
++
++# Test that upper() works correctly after conversion
++print("\nTesting .upper() on converted methods:")
++for method, description in test_cases[:5]:  # Skip non-ASCII for upper test
++    try:
++        result = test_method_conversion(method).upper()
++        print(f"{description}: {repr(method)} -> {repr(result)}")
++    except Exception as e:
++        print(f"{description}: {repr(method)} -> ERROR: {e}")
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 00000000..07ad86fe
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python
++import sys
++sys.path.insert(0, '.')
++
++# Mock a simple test of the logic
++method_str = 'GET'
++method_bytes = b'GET'
++method_unicode = u'GET'
++
++# Test the fix logic
++def test_method_conversion(method):
++    if isinstance(method, bytes):
++        method = method.decode("utf-8")
++    else:
++        method = str(method)
++    return method
++
++print("Testing method conversion:")
++print("String 'GET':", repr(test_method_conversion(method_str)))
++print("Bytes b'GET':", repr(test_method_conversion(method_bytes)))
++print("Unicode u'GET':", repr(test_method_conversion(method_unicode)))
++
++# Now test with actual requests if possible
++try:
++    import requests
++    
++    # Create a mock server response
++    class MockAdapter:
++        def send(self, request, **kwargs):
++            from requests import Response
++            resp = Response()
++            resp.status_code = 200
++            resp._content = b'Method was: ' + request.method.encode('utf-8')
++            return resp
++    
++    # Test with bytes method
++    session = requests.Session()
++    session.mount('http://', MockAdapter())
++    
++    # This should work now with bytes
++    response = session.request(b'GET', 'http://example.com')
++    print("\nTesting actual request with bytes method:")
++    print("Response content:", response.content)
++    
++except Exception as e:
++    print("\nCould not test with actual requests:", e)
+diff --git a/test_issue.py b/test_issue.py
+new file mode 100644
+index 00000000..0418c5c2
+--- /dev/null
++++ b/test_issue.py
+@@ -0,0 +1,15 @@
++#!/usr/bin/env python
++import sys
++
++# Test the behavior of str() on bytes
++method_bytes = b'GET'
++print("Python version:", sys.version)
++print("Original bytes:", repr(method_bytes))
++print("str(bytes):", repr(str(method_bytes)))
++print("bytes.decode():", repr(method_bytes.decode('utf-8')))
++
++# Test what happens with upper()
++try:
++    print("str(bytes).upper():", str(method_bytes).upper())
++except:
++    print("Error with str(bytes).upper()")
+diff --git a/test_neutronclient_scenario.py b/test_neutronclient_scenario.py
+new file mode 100644
+index 00000000..98f70c04
+--- /dev/null
++++ b/test_neutronclient_scenario.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python
++"""
++Simulate the neutronclient scenario where method is passed as bytes
++"""
++import sys
++sys.path.insert(0, '.')
++
++try:
++    import requests
++    
++    # Simulate what neutronclient does - converting args to binary strings
++    method = 'GET'
++    # This simulates utils.safe_encode_list(args) behavior
++    method_as_bytes = method.encode('utf-8')  # This converts 'GET' to b'GET'
++    
++    print(f"Original method: {repr(method)}")
++    print(f"After safe_encode_list: {repr(method_as_bytes)}")
++    
++    # Create a session and try to make a request
++    session = requests.Session()
++    
++    # Add a mock adapter to avoid actual network calls
++    from requests.adapters import HTTPAdapter
++    from requests.models import Response
++    
++    class MockAdapter(HTTPAdapter):
++        def send(self, request, **kwargs):
++            resp = Response()
++            resp.status_code = 200
++            resp._content = f'Success! Method was: {request.method}'.encode('utf-8')
++            resp.headers['Content-Type'] = 'text/plain'
++            return resp
++    
++    session.mount('http://', MockAdapter())
++    session.mount('https://', MockAdapter())
++    
++    # This should now work with our fix
++    response = session.request(method_as_bytes, 'http://example.com')
++    print(f"\nRequest with bytes method b'GET':")
++    print(f"Status: {response.status_code}")
++    print(f"Content: {response.content.decode('utf-8')}")
++    
++except Exception as e:
++    print(f"Error: {e}")
++    import traceback
++    traceback.print_exc()

@@ -1,0 +1,165 @@
+diff --git a/src/_pytest/capture.py b/src/_pytest/capture.py
+index 25eab7fdf..2967d11ca 100644
+--- a/src/_pytest/capture.py
++++ b/src/_pytest/capture.py
+@@ -447,6 +447,12 @@ class EncodedFile(object):
+         """Ensure that file.name is a string."""
+         return repr(self.buffer)
+ 
++    @property
++    def mode(self):
++        """Return the mode without the binary flag since we only accept text."""
++        mode = self.buffer.mode
++        return mode.replace("b", "")
++
+     def __getattr__(self, name):
+         return getattr(object.__getattribute__(self, "buffer"), name)
+ 
+diff --git a/test_fix.py b/test_fix.py
+new file mode 100644
+index 000000000..50bf1dbef
+--- /dev/null
++++ b/test_fix.py
+@@ -0,0 +1,49 @@
++import sys
++import os
++
++# Add the src directory to the path so we can import _pytest
++sys.path.insert(0, './src')
++
++from _pytest.capture import EncodedFile
++
++# Create a mock buffer with binary mode
++class MockBuffer:
++    def __init__(self):
++        self.mode = "rb+"
++        self.written_data = []
++    
++    def write(self, data):
++        self.written_data.append(data)
++        return len(data)
++
++# Test the fix
++buffer = MockBuffer()
++encoded_file = EncodedFile(buffer, "utf-8")
++
++print(f"Buffer mode: {buffer.mode}")
++print(f"EncodedFile mode: {encoded_file.mode}")
++print(f"'b' in mode: {'b' in encoded_file.mode}")
++
++# Test writing strings (should work)
++try:
++    encoded_file.write("Hello string")
++    print("✓ String write successful")
++except Exception as e:
++    print(f"✗ String write failed: {e}")
++
++# Test what youtube-dl would do
++if 'b' in encoded_file.mode:
++    print("Youtube-dl would try to write bytes (should not happen now)")
++else:
++    print("✓ Youtube-dl will write strings (correct behavior)")
++
++# Test edge cases for mode property
++test_modes = ["rb+", "wb", "ab", "r+b", "w+b", "a+b", "rb", "wb+", "r", "w", "a", "r+", "w+", "a+"]
++for test_mode in test_modes:
++    buffer.mode = test_mode
++    result_mode = encoded_file.mode
++    expected_mode = test_mode.replace("b", "")
++    if result_mode == expected_mode:
++        print(f"✓ {test_mode} -> {result_mode}")
++    else:
++        print(f"✗ {test_mode} -> {result_mode} (expected {expected_mode})")
+diff --git a/test_issue.py b/test_issue.py
+new file mode 100644
+index 000000000..1ad46f0dd
+--- /dev/null
++++ b/test_issue.py
+@@ -0,0 +1,43 @@
++import sys
++import os
++
++# Create a mock file object similar to what pytest creates
++class MockBuffer:
++    def __init__(self):
++        self.mode = "rb+"  # Binary mode
++    
++    def write(self, data):
++        print(f"Buffer received: {type(data)} - {data}")
++
++# Simulate the EncodedFile class from pytest
++class EncodedFile:
++    def __init__(self, buffer, encoding):
++        self.buffer = buffer
++        self.encoding = encoding
++    
++    def write(self, obj):
++        if isinstance(obj, str):
++            obj = obj.encode(self.encoding, "replace")
++        elif sys.version_info[0] >= 3:
++            raise TypeError(
++                "write() argument must be str, not {}".format(type(obj).__name__)
++            )
++        self.buffer.write(obj)
++    
++    def __getattr__(self, name):
++        return getattr(self.buffer, name)
++
++# Test the issue
++encoded_file = EncodedFile(MockBuffer(), "utf-8")
++print(f"Mode attribute: {encoded_file.mode}")
++
++# Simulate what youtube-dl does
++if 'b' in encoded_file.mode:
++    print("Youtube-dl thinks this is binary mode, will write bytes")
++    try:
++        encoded_file.write(b"Hello bytes")
++    except TypeError as e:
++        print(f"Error: {e}")
++else:
++    print("Youtube-dl thinks this is text mode, will write strings")
++    encoded_file.write("Hello string")
+diff --git a/test_youtube_dl_scenario.py b/test_youtube_dl_scenario.py
+new file mode 100644
+index 000000000..f2d9cca22
+--- /dev/null
++++ b/test_youtube_dl_scenario.py
+@@ -0,0 +1,38 @@
++import sys
++sys.path.insert(0, './src')
++
++from _pytest.capture import EncodedFile
++
++# Simulate what youtube-dl does (simplified version)
++def youtube_dl_write(out, message):
++    """Simulates youtube-dl's write logic based on mode"""
++    if hasattr(out, 'mode') and 'b' in out.mode:
++        # Binary mode - write bytes
++        print("Youtube-dl: Writing bytes because mode has 'b'")
++        out.write(message.encode('utf-8'))
++    else:
++        # Text mode - write string
++        print("Youtube-dl: Writing string because mode doesn't have 'b'")
++        out.write(message)
++
++# Create a binary buffer like pytest does
++class BinaryBuffer:
++    def __init__(self):
++        self.mode = "rb+"
++        self.data = []
++    
++    def write(self, data):
++        self.data.append(data)
++        print(f"  Buffer received: {type(data).__name__} data")
++
++# Test with our fixed EncodedFile
++buffer = BinaryBuffer()
++encoded_file = EncodedFile(buffer, "utf-8")
++
++print(f"EncodedFile.mode = '{encoded_file.mode}'")
++print("\nTesting youtube-dl scenario:")
++try:
++    youtube_dl_write(encoded_file, "[generic] example: Requesting header\n")
++    print("✓ Success! No TypeError raised")
++except TypeError as e:
++    print(f"✗ Failed with TypeError: {e}")

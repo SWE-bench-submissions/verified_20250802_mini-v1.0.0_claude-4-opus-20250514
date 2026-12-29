@@ -1,0 +1,148 @@
+diff --git a/add_reduce_methods.patch b/add_reduce_methods.patch
+new file mode 100644
+index 0000000000..a9f2425e37
+--- /dev/null
++++ b/add_reduce_methods.patch
+@@ -0,0 +1,38 @@
++--- a/django/db/migrations/operations/models.py
+++++ b/django/db/migrations/operations/models.py
++@@ -1234,6 +1234,17 @@ class AddIndex(IndexOperation):
++     def migration_name_fragment(self):
++         return "%s_%s" % (self.model_name_lower, self.index.name.lower())
++ 
+++    def reduce(self, operation, app_label):
+++        if isinstance(operation, RemoveIndex) and self.model_name_lower == operation.model_name_lower:
+++            # If removing the same index we just added, operations cancel out
+++            if self.index.name == operation.name:
+++                return []
+++        # For other operations, use default behavior
+++        return super().reduce(operation, app_label)
+++
+++    def is_same_index_operation(self, operation):
+++        return self.model_name_lower == operation.model_name_lower and hasattr(operation, 'name') and self.index.name == operation.name
+++
++ 
++ class RemoveIndex(IndexOperation):
++     """Remove an index from a model."""
++@@ -1274,6 +1285,17 @@ class RemoveIndex(IndexOperation):
++     def migration_name_fragment(self):
++         return "remove_%s_%s" % (self.model_name_lower, self.name.lower())
++ 
+++    def reduce(self, operation, app_label):
+++        if isinstance(operation, AddIndex) and self.model_name_lower == operation.model_name_lower:
+++            # If adding back the same index we just removed, operations cancel out
+++            if operation.index.name == self.name:
+++                return []
+++        # For other operations, use default behavior
+++        return super().reduce(operation, app_label)
+++
+++    def is_same_index_operation(self, operation):
+++        return self.model_name_lower == operation.model_name_lower and hasattr(operation, 'index') and operation.index.name == self.name
+++
++ 
++ class RenameIndex(IndexOperation):
++     """Rename an index."""
+diff --git a/django/db/migrations/operations/models.py b/django/db/migrations/operations/models.py
+index 967a91fdc8..a0e7cfed36 100644
+--- a/django/db/migrations/operations/models.py
++++ b/django/db/migrations/operations/models.py
+@@ -30,6 +30,10 @@ class ModelOperation(Operation):
+         return name.lower() == self.name_lower
+ 
+     def reduce(self, operation, app_label):
++        # Check for cancellation first
++        if isinstance(operation, RemoveIndex) and self.model_name_lower == operation.model_name_lower and self.index.name == operation.name:
++            return []
++        # Otherwise use parent logic which includes can_reduce_through
+         return super().reduce(operation, app_label) or self.can_reduce_through(
+             operation, app_label
+         )
+@@ -303,6 +307,10 @@ class CreateModel(ModelOperation):
+                         managers=self.managers,
+                     ),
+                 ]
++        # Check for cancellation first
++        if isinstance(operation, RemoveIndex) and self.model_name_lower == operation.model_name_lower and self.index.name == operation.name:
++            return []
++        # Otherwise use parent logic which includes can_reduce_through
+         return super().reduce(operation, app_label)
+ 
+ 
+@@ -467,6 +475,10 @@ class ModelOptionOperation(ModelOperation):
+             and self.name_lower == operation.name_lower
+         ):
+             return [operation]
++        # Check for cancellation first
++        if isinstance(operation, RemoveIndex) and self.model_name_lower == operation.model_name_lower and self.index.name == operation.name:
++            return []
++        # Otherwise use parent logic which includes can_reduce_through
+         return super().reduce(operation, app_label)
+ 
+ 
+@@ -807,6 +819,32 @@ class IndexOperation(Operation):
+     def model_name_lower(self):
+         return self.model_name.lower()
+ 
++    def reduce(self, operation, app_label):
++        # Check for cancellation first
++        if isinstance(operation, RemoveIndex) and self.model_name_lower == operation.model_name_lower and self.index.name == operation.name:
++            return []
++        # Otherwise use parent logic which includes can_reduce_through
++        return super().reduce(operation, app_label) or self.can_reduce_through(
++            operation, app_label
++        )
++
++    def can_reduce_through(self, operation, app_label):
++        # Allow index operations to reduce through each other if they are on different indexes
++        if isinstance(operation, IndexOperation) and self.model_name_lower == operation.model_name_lower:
++            # For AddIndex, check if the index names are different
++            if hasattr(self, "index") and hasattr(operation, "index"):
++                return self.index.name != operation.index.name
++            # For RemoveIndex with AddIndex
++            elif hasattr(self, "name") and hasattr(operation, "index"):
++                return self.name != operation.index.name
++            # For AddIndex with RemoveIndex
++            elif hasattr(self, "index") and hasattr(operation, "name"):
++                return self.index.name != operation.name
++            # For RemoveIndex with RemoveIndex
++            elif hasattr(self, "name") and hasattr(operation, "name"):
++                return self.name != operation.name
++        return not operation.references_model(self.model_name, app_label)
++
+ 
+ class AddIndex(IndexOperation):
+     """Add an index on a model."""
+@@ -862,6 +900,7 @@ class AddIndex(IndexOperation):
+         return "%s_%s" % (self.model_name_lower, self.index.name.lower())
+ 
+ 
++
+ class RemoveIndex(IndexOperation):
+     """Remove an index from a model."""
+ 
+@@ -905,6 +944,14 @@ class RemoveIndex(IndexOperation):
+         return "remove_%s_%s" % (self.model_name_lower, self.name.lower())
+ 
+ 
++    def reduce(self, operation, app_label):
++        # Check for cancellation first
++        if isinstance(operation, AddIndex) and self.model_name_lower == operation.model_name_lower and operation.index.name == self.name:
++            return []
++        # Otherwise use parent logic which includes can_reduce_through
++        return super().reduce(operation, app_label)
++
++
+ class RenameIndex(IndexOperation):
+     """Rename an index."""
+ 
+@@ -1051,6 +1098,10 @@ class RenameIndex(IndexOperation):
+                     old_fields=self.old_fields,
+                 )
+             ]
++        # Check for cancellation first
++        if isinstance(operation, RemoveIndex) and self.model_name_lower == operation.model_name_lower and self.index.name == operation.name:
++            return []
++        # Otherwise use parent logic which includes can_reduce_through
+         return super().reduce(operation, app_label)
+ 
+ 

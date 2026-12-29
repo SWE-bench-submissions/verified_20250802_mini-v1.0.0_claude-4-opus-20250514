@@ -1,0 +1,250 @@
+diff --git a/debug_issue.py b/debug_issue.py
+new file mode 100644
+index 0000000000..b49fc09803
+--- /dev/null
++++ b/debug_issue.py
+@@ -0,0 +1,19 @@
++import numpy as np
++import matplotlib.pyplot as plt
++
++y = np.linspace(1000e2, 1, 100)
++x = np.exp(-np.linspace(0, 1, y.size))
++
++fig, ax = plt.subplots()
++ax.plot(x, y)
++ax.set_yscale('log')
++
++print(f"Before set_ylim: {ax.get_ylim()}")
++print(f"Setting ylim to: ({y.max()}, {y.min()})")
++ax.set_ylim(y.max(), y.min())
++print(f"After set_ylim: {ax.get_ylim()}")
++
++# Let's also check what happens with explicit values
++print("\nTrying with explicit values:")
++ax.set_ylim(100000, 1)
++print(f"After set_ylim(100000, 1): {ax.get_ylim()}")
+diff --git a/fixed_linear.png b/fixed_linear.png
+new file mode 100644
+index 0000000000..76f2deee55
+Binary files /dev/null and b/fixed_linear.png differ
+diff --git a/fixed_log.png b/fixed_log.png
+new file mode 100644
+index 0000000000..715b95f849
+Binary files /dev/null and b/fixed_log.png differ
+diff --git a/lib/matplotlib/scale.py b/lib/matplotlib/scale.py
+index b482a664b7..fa776dd27c 100644
+--- a/lib/matplotlib/scale.py
++++ b/lib/matplotlib/scale.py
+@@ -425,8 +425,21 @@ class LogScale(ScaleBase):
+             minpos = 1e-300  # This value should rarely if ever
+                              # end up with a visible effect.
+ 
+-        return (minpos if vmin <= 0 else vmin,
+-                minpos if vmax <= 0 else vmax)
++        # Preserve inverted axis order
++        inverted = vmin > vmax
++        if inverted:
++            # Swap to ensure we work with min and max in correct order
++            vmin, vmax = vmax, vmin
++        
++        # Apply limits
++        vmin_limited = minpos if vmin <= 0 else vmin
++        vmax_limited = minpos if vmax <= 0 else vmax
++        
++        # Restore original order if axis was inverted
++        if inverted:
++            return (vmax_limited, vmin_limited)
++        else:
++            return (vmin_limited, vmax_limited)
+ 
+ 
+ class FuncScaleLog(LogScale):
+diff --git a/lib/matplotlib/ticker.py b/lib/matplotlib/ticker.py
+index 209a3f92ce..4f6306d577 100644
+--- a/lib/matplotlib/ticker.py
++++ b/lib/matplotlib/ticker.py
+@@ -2379,8 +2379,11 @@ class LogLocator(Locator):
+         if not np.isfinite(vmin) or not np.isfinite(vmax):
+             return 1, 10  # initial range, no data plotted yet
+ 
+-        if vmin > vmax:
++        # Remember if axis is inverted
++        inverted = vmin > vmax
++        if inverted:
+             vmin, vmax = vmax, vmin
++            
+         if vmax <= 0:
+             cbook._warn_external(
+                 "Data has no positive values, and therefore cannot be "
+@@ -2395,6 +2398,10 @@ class LogLocator(Locator):
+         if vmin == vmax:
+             vmin = _decade_less(vmin, self._base)
+             vmax = _decade_greater(vmax, self._base)
++            
++        # Restore inverted order if necessary
++        if inverted:
++            return vmax, vmin
+         return vmin, vmax
+ 
+ 
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..fd1e05b5dc
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,19 @@
++import numpy as np
++import matplotlib.pyplot as plt
++
++y = np.linspace(1000e2, 1, 100)
++x = np.exp(-np.linspace(0, 1, y.size))
++
++for yscale in ('linear', 'log'):
++    fig, ax = plt.subplots()
++    ax.plot(x, y)
++    ax.set_yscale(yscale)
++    ax.set_ylim(y.max(), y.min())
++    
++    # Check if the axis is inverted
++    ylim = ax.get_ylim()
++    print(f"{yscale} scale: ylim = {ylim}, inverted = {ylim[0] > ylim[1]}")
++    
++    # Save the figure to check visually
++    plt.savefig(f'test_{yscale}.png')
++    plt.close()
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..ba4c8b6984
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,43 @@
++import numpy as np
++import matplotlib.pyplot as plt
++
++# Test various scenarios
++test_cases = [
++    # (bottom, top, description)
++    (1, 100, "Normal order positive"),
++    (100, 1, "Inverted order positive"),
++    (0.1, 1000, "Normal order with small positive"),
++    (1000, 0.1, "Inverted order with small positive"),
++    (-10, 100, "Normal order with negative bottom"),
++    (100, -10, "Inverted order with negative top"),
++    (-100, -10, "Both negative normal order"),
++    (-10, -100, "Both negative inverted order"),
++]
++
++for bottom, top, desc in test_cases:
++    fig, ax = plt.subplots()
++    ax.plot([1, 2, 3], [10, 100, 1000])
++    ax.set_yscale('log')
++    
++    try:
++        ax.set_ylim(bottom, top)
++        ylim = ax.get_ylim()
++        inverted = ylim[0] > ylim[1]
++        print(f"{desc}: set_ylim({bottom}, {top}) -> {ylim}, inverted={inverted}")
++    except Exception as e:
++        print(f"{desc}: set_ylim({bottom}, {top}) -> ERROR: {e}")
++    
++    plt.close()
++
++# Test with actual data that goes from high to low
++print("\nTest with inverted data:")
++y = np.linspace(1000, 1, 100)
++x = np.arange(100)
++
++fig, ax = plt.subplots()
++ax.plot(x, y)
++ax.set_yscale('log')
++ax.set_ylim(y.max(), y.min())
++ylim = ax.get_ylim()
++print(f"Data from {y.max()} to {y.min()}: ylim = {ylim}, inverted = {ylim[0] > ylim[1]}")
++plt.close()
+diff --git a/test_limit_range.py b/test_limit_range.py
+new file mode 100644
+index 0000000000..a234c96115
+--- /dev/null
++++ b/test_limit_range.py
+@@ -0,0 +1,25 @@
++import numpy as np
++from matplotlib.scale import LogScale
++
++# Create a mock axis object
++class MockAxis:
++    def get_minpos(self):
++        return 1e-300
++
++# Test the limit_range_for_scale method directly
++scale = LogScale(MockAxis())
++
++# Test normal order
++result1 = scale.limit_range_for_scale(1, 100, 1e-300)
++print(f"Normal order (1, 100): {result1}")
++
++# Test inverted order
++result2 = scale.limit_range_for_scale(100, 1, 1e-300)
++print(f"Inverted order (100, 1): {result2}")
++
++# Test with negative values
++result3 = scale.limit_range_for_scale(100, -1, 1e-300)
++print(f"With negative (100, -1): {result3}")
++
++result4 = scale.limit_range_for_scale(-100, 1, 1e-300)
++print(f"With negative (-100, 1): {result4}")
+diff --git a/test_limit_range2.py b/test_limit_range2.py
+new file mode 100644
+index 0000000000..a99498f6c5
+--- /dev/null
++++ b/test_limit_range2.py
+@@ -0,0 +1,13 @@
++import numpy as np
++from matplotlib.scale import LogScale
++
++# Test the limit_range_for_scale method directly
++# We need to check if it's preserving order
++
++# First, let's import and check the actual method
++import matplotlib.scale
++import inspect
++
++# Print the current implementation
++print("Current limit_range_for_scale implementation:")
++print(inspect.getsource(matplotlib.scale.LogScale.limit_range_for_scale))
+diff --git a/test_linear.png b/test_linear.png
+new file mode 100644
+index 0000000000..76f2deee55
+Binary files /dev/null and b/test_linear.png differ
+diff --git a/test_log.png b/test_log.png
+new file mode 100644
+index 0000000000..715b95f849
+Binary files /dev/null and b/test_log.png differ
+diff --git a/test_pr_example.py b/test_pr_example.py
+new file mode 100644
+index 0000000000..fad02b9003
+--- /dev/null
++++ b/test_pr_example.py
+@@ -0,0 +1,23 @@
++import numpy as np
++import matplotlib.pyplot as plt
++
++y = np.linspace(1000e2, 1, 100)
++x = np.exp(-np.linspace(0, 1, y.size))
++
++for yscale in ('linear', 'log'):
++    fig, ax = plt.subplots()
++    ax.plot(x, y)
++    ax.set_yscale(yscale)
++    ax.set_ylim(y.max(), y.min())
++    
++    ylim = ax.get_ylim()
++    print(f"{yscale} scale: ylim = {ylim}, inverted = {ylim[0] > ylim[1]}")
++    
++    # Verify the plot shows decreasing y values from top to bottom
++    if ylim[0] > ylim[1]:
++        print(f"  ✓ {yscale} scale correctly shows inverted axis")
++    else:
++        print(f"  ✗ {yscale} scale FAILED to show inverted axis")
++    
++    plt.savefig(f'fixed_{yscale}.png')
++    plt.close()

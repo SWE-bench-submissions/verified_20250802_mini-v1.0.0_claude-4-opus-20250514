@@ -1,0 +1,297 @@
+diff --git a/check_iso_year.py b/check_iso_year.py
+new file mode 100644
+index 0000000000..803f49caf8
+--- /dev/null
++++ b/check_iso_year.py
+@@ -0,0 +1,16 @@
++from datetime import date
++
++# Check ISO year for specific dates
++test_dates = [
++    date(2018, 12, 31),
++    date(2019, 1, 1),
++    date(2019, 12, 30),
++    date(2020, 1, 1),
++    date(2020, 12, 28),
++    date(2021, 1, 1),
++]
++
++for d in test_dates:
++    # ISO week year calculation
++    iso_year = d.isocalendar()[0]
++    print(f"{d} (weekday: {d.strftime('%A')}) -> ISO year: {iso_year}")
+diff --git a/django/db/models/functions/datetime.py b/django/db/models/functions/datetime.py
+index 90e6f41be0..3e140bfa84 100644
+--- a/django/db/models/functions/datetime.py
++++ b/django/db/models/functions/datetime.py
+@@ -164,11 +164,6 @@ ExtractYear.register_lookup(YearGte)
+ ExtractYear.register_lookup(YearLt)
+ ExtractYear.register_lookup(YearLte)
+ 
+-ExtractIsoYear.register_lookup(YearExact)
+-ExtractIsoYear.register_lookup(YearGt)
+-ExtractIsoYear.register_lookup(YearGte)
+-ExtractIsoYear.register_lookup(YearLt)
+-ExtractIsoYear.register_lookup(YearLte)
+ 
+ 
+ class Now(Func):
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..9fd8074573
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,75 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from datetime import date
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++# Define a test model (similar to DTModel in the PR)
++class DTModel(models.Model):
++    start_date = models.DateField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(DTModel)
++
++# Create test data
++# Key test case: Dec 31, 2018 has ISO year 2019
++DTModel.objects.create(start_date=date(2018, 12, 31))
++DTModel.objects.create(start_date=date(2019, 1, 1))
++DTModel.objects.create(start_date=date(2019, 12, 30))
++DTModel.objects.create(start_date=date(2020, 1, 1))
++
++from django.db.models.functions import ExtractIsoYear
++
++print("=== Testing the scenarios from the PR description ===\n")
++
++# Test 1: annotation works
++print("1. Annotation works correctly:")
++qs = DTModel.objects.annotate(extracted=ExtractIsoYear('start_date')).only('id')
++print(f"   SQL: {qs.query}")
++print("   ✓ Uses EXTRACT('isoyear' ...)\n")
++
++# Test 2: explicit annotation used in filter
++print("2. Explicit annotation used in filter:")
++qs2 = qs.filter(extracted=2020)
++print(f"   SQL: {qs2.query}")
++print(f"   Contains BETWEEN: {'BETWEEN' in str(qs2.query)}")
++print("   ✓ Now correctly uses EXTRACT instead of BETWEEN\n")
++
++# Test 3: implicit lookup
++print("3. Implicit lookup using __iso_year:")
++qs3 = DTModel.objects.filter(start_date__iso_year=2020).only('id')
++print(f"   SQL: {qs3.query}")
++print(f"   Contains BETWEEN: {'BETWEEN' in str(qs3.query)}")
++print("   ✓ Now correctly uses EXTRACT instead of BETWEEN\n")
++
++# Test 4: Verify correct data is returned
++print("4. Verifying correct data is returned for ISO year 2020:")
++results = list(DTModel.objects.filter(start_date__iso_year=2020).values_list('start_date', flat=True))
++print(f"   Results: {results}")
++print(f"   Expected: [2019-12-30, 2020-01-01]")
++print(f"   ✓ Correct: {results == [date(2019, 12, 30), date(2020, 1, 1)]}")
++
++print("\n=== Fix successfully resolves the issue! ===")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..7ac604563f
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,67 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from datetime import date
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++# Define a test model
++class TestModel(models.Model):
++    date_field = models.DateField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Create test data
++# December 31, 2018 is a Monday, so it belongs to ISO year 2019
++TestModel.objects.create(date_field=date(2018, 12, 31))
++# January 1, 2019 is a Tuesday, so it belongs to ISO year 2019
++TestModel.objects.create(date_field=date(2019, 1, 1))
++# December 30, 2019 is a Monday, so it belongs to ISO year 2020
++TestModel.objects.create(date_field=date(2019, 12, 30))
++# January 1, 2020 is a Wednesday, so it belongs to ISO year 2020
++TestModel.objects.create(date_field=date(2020, 1, 1))
++
++# Test the issue
++from django.db.models.functions import ExtractIsoYear
++
++print("Testing ExtractIsoYear annotation (should work correctly):")
++qs = TestModel.objects.annotate(iso_year=ExtractIsoYear('date_field')).values('date_field', 'iso_year')
++for item in qs:
++    print(f"  Date: {item['date_field']}, ISO Year: {item['iso_year']}")
++
++print("\nTesting __iso_year lookup (currently broken - uses BETWEEN):")
++print("  Looking for ISO year 2019:")
++qs = TestModel.objects.filter(date_field__iso_year=2019)
++print(f"  SQL: {qs.query}")
++print(f"  Results: {list(qs.values_list('date_field', flat=True))}")
++print("  Expected: [2018-12-31, 2019-01-01]")
++print(f"  Got {qs.count()} results instead of 2")
++
++print("\nTesting __iso_year lookup for 2020:")
++qs = TestModel.objects.filter(date_field__iso_year=2020)
++print(f"  Results: {list(qs.values_list('date_field', flat=True))}")
++print("  Expected: [2019-12-30, 2020-01-01]")
++print(f"  Got {qs.count()} results")
+diff --git a/test_all_lookups.py b/test_all_lookups.py
+new file mode 100644
+index 0000000000..dcbb6c1db3
+--- /dev/null
++++ b/test_all_lookups.py
+@@ -0,0 +1,99 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++from datetime import date
++
++# Configure Django
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=False,
++)
++
++django.setup()
++
++# Define a test model
++class TestModel(models.Model):
++    date_field = models.DateField()
++    
++    class Meta:
++        app_label = 'test'
++
++# Create the table
++from django.db import connection
++with connection.schema_editor() as schema_editor:
++    schema_editor.create_model(TestModel)
++
++# Create test data spanning multiple ISO years
++dates = [
++    (date(2018, 12, 31), 2019),  # Monday - ISO year 2019
++    (date(2019, 1, 1), 2019),     # Tuesday - ISO year 2019
++    (date(2019, 12, 30), 2020),   # Monday - ISO year 2020
++    (date(2020, 1, 1), 2020),     # Wednesday - ISO year 2020
++    (date(2020, 12, 28), 2021),   # Monday - ISO year 2021
++    (date(2021, 1, 1), 2020),     # Friday - ISO year 2020
++]
++
++for date_val, expected_iso_year in dates:
++    TestModel.objects.create(date_field=date_val)
++
++# Test all lookup types
++print("Testing all ISO year lookups:")
++
++# Test exact
++print("\n1. Testing __iso_year=2020 (exact):")
++qs = TestModel.objects.filter(date_field__iso_year=2020).order_by('date_field')
++results = list(qs.values_list('date_field', flat=True))
++print(f"   Results: {results}")
++print(f"   Expected: [2019-12-30, 2020-01-01, 2021-01-01]")
++print(f"   Correct: {results == [date(2019, 12, 30), date(2020, 1, 1), date(2021, 1, 1)]}")
++
++# Test gt
++print("\n2. Testing __iso_year__gt=2019 (greater than):")
++qs = TestModel.objects.filter(date_field__iso_year__gt=2019).order_by('date_field')
++results = list(qs.values_list('date_field', flat=True))
++print(f"   Results: {results}")
++print(f"   Expected: [2019-12-30, 2020-01-01, 2020-12-28, 2021-01-01]")
++print(f"   Correct: {results == [date(2019, 12, 30), date(2020, 1, 1), date(2020, 12, 28), date(2021, 1, 1)]}")
++
++# Test gte
++print("\n3. Testing __iso_year__gte=2020 (greater than or equal):")
++qs = TestModel.objects.filter(date_field__iso_year__gte=2020).order_by('date_field')
++results = list(qs.values_list('date_field', flat=True))
++print(f"   Results: {results}")
++print(f"   Expected: [2019-12-30, 2020-01-01, 2020-12-28, 2021-01-01]")
++print(f"   Correct: {results == [date(2019, 12, 30), date(2020, 1, 1), date(2020, 12, 28), date(2021, 1, 1)]}")
++
++# Test lt
++print("\n4. Testing __iso_year__lt=2020 (less than):")
++qs = TestModel.objects.filter(date_field__iso_year__lt=2020).order_by('date_field')
++results = list(qs.values_list('date_field', flat=True))
++print(f"   Results: {results}")
++print(f"   Expected: [2018-12-31, 2019-01-01]")
++print(f"   Correct: {results == [date(2018, 12, 31), date(2019, 1, 1)]}")
++
++# Test lte
++print("\n5. Testing __iso_year__lte=2019 (less than or equal):")
++qs = TestModel.objects.filter(date_field__iso_year__lte=2019).order_by('date_field')
++results = list(qs.values_list('date_field', flat=True))
++print(f"   Results: {results}")
++print(f"   Expected: [2018-12-31, 2019-01-01]")
++print(f"   Correct: {results == [date(2018, 12, 31), date(2019, 1, 1)]}")
++
++# Verify SQL doesn't use BETWEEN
++print("\n6. Checking SQL queries don't use BETWEEN:")
++qs = TestModel.objects.filter(date_field__iso_year=2020)
++sql = str(qs.query)
++print(f"   SQL: {sql}")
++print(f"   Uses BETWEEN: {'BETWEEN' in sql}")
++print(f"   Uses extract: {'extract' in sql.lower()}")

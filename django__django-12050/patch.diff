@@ -1,0 +1,206 @@
+diff --git a/apply_fix.py b/apply_fix.py
+new file mode 100644
+index 0000000000..16ed522cb3
+--- /dev/null
++++ b/apply_fix.py
+@@ -0,0 +1,22 @@
++# Read the file
++with open('./django/db/models/sql/query.py', 'r') as f:
++    lines = f.readlines()
++
++# Find the line with "value = tuple(resolved_values)"
++for i, line in enumerate(lines):
++    if line.strip() == "value = tuple(resolved_values)":
++        # Get the indentation of this line
++        indent = line[:len(line) - len(line.lstrip())]
++        
++        # Replace with the fixed code
++        lines[i] = f"{indent}if isinstance(value, list):\n"
++        lines.insert(i + 1, f"{indent}    value = resolved_values\n")
++        lines.insert(i + 2, f"{indent}else:\n")
++        lines.insert(i + 3, f"{indent}    value = tuple(resolved_values)\n")
++        break
++
++# Write back
++with open('./django/db/models/sql/query.py', 'w') as f:
++    f.writelines(lines)
++
++print("Fix applied successfully!")
+diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py
+index ea51912e8b..ea3a570059 100644
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -1073,7 +1073,10 @@ class Query(BaseExpression):
+                         ))
+                 else:
+                     resolved_values.append(sub_value)
+-            value = tuple(resolved_values)
++            if isinstance(value, list):
++                value = resolved_values
++            else:
++                value = tuple(resolved_values)
+         return value
+ 
+     def solve_lookup_type(self, lookup):
+diff --git a/fix_query.py b/fix_query.py
+new file mode 100644
+index 0000000000..2951be573e
+--- /dev/null
++++ b/fix_query.py
+@@ -0,0 +1,17 @@
++import re
++
++# Read the file
++with open('./django/db/models/sql/query.py', 'r') as f:
++    content = f.read()
++
++# Find and replace the specific line with proper indentation
++old_pattern = r'(\s+)value = tuple\(resolved_values\)'
++new_code = r'\1if isinstance(value, list):\n\1    value = resolved_values\n\1else:\n\1    value = tuple(resolved_values)'
++
++content = re.sub(old_pattern, new_code, content)
++
++# Write back
++with open('./django/db/models/sql/query.py', 'w') as f:
++    f.write(content)
++
++print("Fixed!")
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 0000000000..080afdc0d6
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,32 @@
++# Script to reproduce the issue with resolve_lookup_value coercing lists to tuples
++
++from django.db.models.sql.query import Query
++from django.db import models
++
++# Create a simple model for testing
++class TestModel(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test'
++
++# Create a Query instance
++query = Query(TestModel)
++
++# Test with a list
++test_list = [1, 2, 3]
++result_list = query.resolve_lookup_value(test_list, None, True, False)
++print(f"Input type: {type(test_list)}, Output type: {type(result_list)}")
++print(f"Input: {test_list}, Output: {result_list}")
++
++# Test with a tuple
++test_tuple = (1, 2, 3)
++result_tuple = query.resolve_lookup_value(test_tuple, None, True, False)
++print(f"\nInput type: {type(test_tuple)}, Output type: {type(result_tuple)}")
++print(f"Input: {test_tuple}, Output: {result_tuple}")
++
++# Test with nested list
++nested_list = [[1, 2], [3, 4]]
++result_nested = query.resolve_lookup_value(nested_list, None, True, False)
++print(f"\nNested list - Input type: {type(nested_list)}, Output type: {type(result_nested)}")
++print(f"Input: {nested_list}, Output: {result_nested}")
+diff --git a/test_resolve_lookup.py b/test_resolve_lookup.py
+new file mode 100644
+index 0000000000..b81bc9e226
+--- /dev/null
++++ b/test_resolve_lookup.py
+@@ -0,0 +1,39 @@
++# Simplified test to show the issue
++
++def resolve_lookup_value_current(value):
++    """Current implementation that always returns tuple"""
++    if isinstance(value, (list, tuple)):
++        resolved_values = []
++        for sub_value in value:
++            resolved_values.append(sub_value)
++        value = tuple(resolved_values)  # This is the problem line
++    return value
++
++def resolve_lookup_value_fixed(value):
++    """Fixed implementation that preserves the original type"""
++    if isinstance(value, (list, tuple)):
++        resolved_values = []
++        for sub_value in value:
++            resolved_values.append(sub_value)
++        # Preserve the original type
++        if isinstance(value, list):
++            value = resolved_values
++        else:
++            value = tuple(resolved_values)
++    return value
++
++# Test cases
++test_list = [1, 2, 3]
++test_tuple = (1, 2, 3)
++
++print("Current implementation:")
++print(f"List input: {test_list} -> {resolve_lookup_value_current(test_list)}")
++print(f"Type: {type(test_list)} -> {type(resolve_lookup_value_current(test_list))}")
++print(f"Tuple input: {test_tuple} -> {resolve_lookup_value_current(test_tuple)}")
++print(f"Type: {type(test_tuple)} -> {type(resolve_lookup_value_current(test_tuple))}")
++
++print("\nFixed implementation:")
++print(f"List input: {test_list} -> {resolve_lookup_value_fixed(test_list)}")
++print(f"Type: {type(test_list)} -> {type(resolve_lookup_value_fixed(test_list))}")
++print(f"Tuple input: {test_tuple} -> {resolve_lookup_value_fixed(test_tuple)}")
++print(f"Type: {type(test_tuple)} -> {type(resolve_lookup_value_fixed(test_tuple))}")
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 0000000000..afd0accfa7
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,50 @@
++# Test to verify the fix works correctly
++import sys
++import os
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++# Mock minimal Django components needed for testing
++class F:
++    def resolve_expression(self, *args, **kwargs):
++        return self
++
++# Import and test the fixed method
++from django.db.models.sql.query import Query
++
++# Create a mock Query class instance
++class MockModel:
++    pass
++
++query = Query(MockModel)
++
++# Test cases
++print("Testing resolve_lookup_value with the fix:")
++
++# Test 1: List should remain list
++test_list = [1, 2, 3]
++result = query.resolve_lookup_value(test_list, None, True, False)
++print(f"Test 1 - List input: {test_list} -> {result}")
++print(f"         Type preserved: {type(test_list)} -> {type(result)}")
++print(f"         Success: {type(result) == list}")
++
++# Test 2: Tuple should remain tuple
++test_tuple = (1, 2, 3)
++result = query.resolve_lookup_value(test_tuple, None, True, False)
++print(f"\nTest 2 - Tuple input: {test_tuple} -> {result}")
++print(f"         Type preserved: {type(test_tuple)} -> {type(result)}")
++print(f"         Success: {type(result) == tuple}")
++
++# Test 3: List with expressions
++test_list_expr = [F(), 2, F()]
++result = query.resolve_lookup_value(test_list_expr, None, True, False)
++print(f"\nTest 3 - List with expressions: Type {type(test_list_expr)} -> {type(result)}")
++print(f"         Success: {type(result) == list}")
++
++# Test 4: Non-iterable should pass through unchanged
++test_scalar = 42
++result = query.resolve_lookup_value(test_scalar, None, True, False)
++print(f"\nTest 4 - Scalar value: {test_scalar} -> {result}")
++print(f"         Type unchanged: {type(test_scalar)} -> {type(result)}")
++print(f"         Success: {result == test_scalar}")
++
++print("\nAll tests completed!")

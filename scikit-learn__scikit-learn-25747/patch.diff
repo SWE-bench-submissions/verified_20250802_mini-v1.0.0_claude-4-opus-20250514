@@ -1,0 +1,201 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 000000000..098beca4c
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,32 @@
++import pandas as pd
++from sklearn.base import BaseEstimator, TransformerMixin
++from sklearn import set_config
++from sklearn.pipeline import make_union
++from typing import Union
++
++index = pd.date_range(start="2020-01-01", end="2020-01-05", inclusive="left", freq="H")
++data = pd.DataFrame(index=index, data=[10] * len(index), columns=["value"])
++data["date"] = index.date
++
++
++class MyTransformer(BaseEstimator, TransformerMixin):
++    def fit(self, X: pd.DataFrame, y: Union[pd.Series, None] = None, **kwargs):
++        return self
++
++    def transform(self, X: pd.DataFrame, y: Union[pd.Series, None] = None) -> pd.DataFrame:
++        return X["value"].groupby(X["date"]).sum()
++
++
++# This works.
++set_config(transform_output="default")
++print("With default output:")
++print(make_union(MyTransformer()).fit_transform(data))
++print()
++
++# This does not work.
++set_config(transform_output="pandas")
++print("With pandas output:")
++try:
++    print(make_union(MyTransformer()).fit_transform(data))
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
+diff --git a/sklearn/utils/_set_output.py b/sklearn/utils/_set_output.py
+index 335773c6a..45a19e8b1 100644
+--- a/sklearn/utils/_set_output.py
++++ b/sklearn/utils/_set_output.py
+@@ -55,11 +55,14 @@ def _wrap_in_pandas_container(
+     if isinstance(data_to_wrap, pd.DataFrame):
+         if columns is not None:
+             data_to_wrap.columns = columns
+-        if index is not None:
++        if index is not None and len(data_to_wrap) == len(index):
+             data_to_wrap.index = index
+         return data_to_wrap
+ 
+-    return pd.DataFrame(data_to_wrap, index=index, columns=columns)
++    if index is not None and len(data_to_wrap) == len(index):
++        return pd.DataFrame(data_to_wrap, index=index, columns=columns)
++    else:
++        return pd.DataFrame(data_to_wrap, columns=columns)
+ 
+ 
+ def _get_output_config(method, estimator=None):
+diff --git a/test_edge_cases.py b/test_edge_cases.py
+new file mode 100644
+index 000000000..dcf9dbf64
+--- /dev/null
++++ b/test_edge_cases.py
+@@ -0,0 +1,95 @@
++import pandas as pd
++import numpy as np
++from sklearn.base import BaseEstimator, TransformerMixin
++from sklearn import set_config
++from sklearn.pipeline import make_union
++from typing import Union
++
++# Test 1: Aggregating transformer (reduces rows)
++class AggregatingTransformer(BaseEstimator, TransformerMixin):
++    def fit(self, X, y=None):
++        return self
++    
++    def transform(self, X):
++        if isinstance(X, pd.DataFrame):
++            return X.groupby(X.index // 10).sum()
++        else:
++            # For numpy arrays
++            return np.array([X[i:i+10].sum(axis=0) for i in range(0, len(X), 10)])
++
++# Test 2: Expanding transformer (increases rows)  
++class ExpandingTransformer(BaseEstimator, TransformerMixin):
++    def fit(self, X, y=None):
++        return self
++    
++    def transform(self, X):
++        if isinstance(X, pd.DataFrame):
++            return pd.concat([X, X], ignore_index=True)
++        else:
++            return np.vstack([X, X])
++
++# Test 3: Same size transformer (preserves rows)
++class IdentityTransformer(BaseEstimator, TransformerMixin):
++    def fit(self, X, y=None):
++        return self
++    
++    def transform(self, X):
++        return X
++
++# Create test data
++data = pd.DataFrame({
++    'a': range(20),
++    'b': range(20, 40)
++})
++
++print("Testing with pandas output enabled:")
++set_config(transform_output="pandas")
++
++# Test aggregating transformer
++print("\n1. Aggregating transformer (20 rows -> 2 rows):")
++try:
++    result = make_union(AggregatingTransformer()).fit_transform(data)
++    print(f"Success! Shape: {result.shape}")
++    print(result.head())
++except Exception as e:
++    print(f"Failed: {e}")
++
++# Test expanding transformer
++print("\n2. Expanding transformer (20 rows -> 40 rows):")
++try:
++    result = make_union(ExpandingTransformer()).fit_transform(data)
++    print(f"Success! Shape: {result.shape}")
++    print(result.head())
++except Exception as e:
++    print(f"Failed: {e}")
++
++# Test identity transformer
++print("\n3. Identity transformer (20 rows -> 20 rows):")
++try:
++    result = make_union(IdentityTransformer()).fit_transform(data)
++    print(f"Success! Shape: {result.shape}")
++    print(result.head())
++except Exception as e:
++    print(f"Failed: {e}")
++
++# Test with Series that returns DataFrame
++print("\n4. Series input that returns aggregated DataFrame:")
++series_data = pd.Series(range(30), name='values')
++series_data.index = pd.date_range('2020-01-01', periods=30, freq='H')
++
++class SeriesAggregator(BaseEstimator, TransformerMixin):
++    def fit(self, X, y=None):
++        return self
++    
++    def transform(self, X):
++        return pd.DataFrame({
++            'sum': [X.sum()],
++            'mean': [X.mean()]
++        })
++
++try:
++    result = make_union(SeriesAggregator()).fit_transform(series_data)
++    print(f"Success! Shape: {result.shape}")
++    print(result)
++except Exception as e:
++    print(f"Failed: {e}")
+diff --git a/test_index_preservation.py b/test_index_preservation.py
+new file mode 100644
+index 000000000..4cad9db92
+--- /dev/null
++++ b/test_index_preservation.py
+@@ -0,0 +1,35 @@
++import pandas as pd
++import numpy as np
++from sklearn.base import BaseEstimator, TransformerMixin
++from sklearn import set_config
++from sklearn.pipeline import make_union
++
++# Transformer that preserves shape
++class SquareTransformer(BaseEstimator, TransformerMixin):
++    def fit(self, X, y=None):
++        return self
++    
++    def transform(self, X):
++        if isinstance(X, pd.DataFrame):
++            return X ** 2
++        else:
++            return X ** 2
++
++# Create test data with custom index
++index = pd.date_range('2020-01-01', periods=5, freq='D')
++data = pd.DataFrame({
++    'a': [1, 2, 3, 4, 5],
++    'b': [10, 20, 30, 40, 50]
++}, index=index)
++
++print("Original data:")
++print(data)
++print(f"Original index: {list(data.index)}")
++
++set_config(transform_output="pandas")
++
++print("\nTransformed data (should preserve index):")
++result = make_union(SquareTransformer()).fit_transform(data)
++print(result)
++print(f"Result index: {list(result.index)}")
++print(f"Index preserved: {list(result.index) == list(data.index)}")

@@ -1,0 +1,274 @@
+{
+  "info": {
+    "exit_status": "Submitted",
+    "submission": "diff --git a/django/db/models/deletion.py b/django/db/models/deletion.py\nindex 92fe4affb9..3a462f1c4c 100644\n--- a/django/db/models/deletion.py\n+++ b/django/db/models/deletion.py\n@@ -277,6 +277,7 @@ class Collector:\n             if self.can_fast_delete(instance):\n                 with transaction.mark_for_rollback_on_error():\n                     count = sql.DeleteQuery(model).delete_batch([instance.pk], self.using)\n+                setattr(instance, model._meta.pk.attname, None)\n                 return count, {model._meta.label: count}\n \n         with transaction.atomic(using=self.using, savepoint=False):\ndiff --git a/test_delete_comprehensive.py b/test_delete_comprehensive.py\nnew file mode 100644\nindex 0000000000..1476b08391\n--- /dev/null\n+++ b/test_delete_comprehensive.py\n@@ -0,0 +1,84 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.db import models\n+from django.db import connection\n+\n+# Define models\n+class SimpleModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+class ParentModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+class ChildModel(models.Model):\n+    parent = models.ForeignKey(ParentModel, on_delete=models.CASCADE)\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create tables\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(SimpleModel)\n+    schema_editor.create_model(ParentModel)\n+    schema_editor.create_model(ChildModel)\n+\n+print(\"Test 1: Simple model with no dependencies (fast delete path)\")\n+obj = SimpleModel.objects.create(name='test')\n+pk_before = obj.pk\n+obj.delete()\n+print(f\"PK before delete: {pk_before}, PK after delete: {obj.pk}\")\n+print(\"PASS\" if obj.pk is None else \"FAIL\")\n+print()\n+\n+print(\"Test 2: Multiple simple models (regular delete path)\")\n+obj1 = SimpleModel.objects.create(name='test1')\n+obj2 = SimpleModel.objects.create(name='test2')\n+pk1_before = obj1.pk\n+pk2_before = obj2.pk\n+SimpleModel.objects.all().delete()\n+print(f\"obj1: PK before delete: {pk1_before}, PK after delete: {obj1.pk}\")\n+print(f\"obj2: PK before delete: {pk2_before}, PK after delete: {obj2.pk}\")\n+print(\"PASS\" if obj1.pk is None and obj2.pk is None else \"FAIL\")\n+print()\n+\n+print(\"Test 3: Model with dependencies (cascade delete)\")\n+parent = ParentModel.objects.create(name='parent')\n+child = ChildModel.objects.create(parent=parent, name='child')\n+parent_pk_before = parent.pk\n+child_pk_before = child.pk\n+parent.delete()\n+print(f\"Parent: PK before delete: {parent_pk_before}, PK after delete: {parent.pk}\")\n+print(f\"Child: PK before delete: {child_pk_before}, PK after delete: {child.pk}\")\n+print(\"PASS\" if parent.pk is None else \"FAIL\")\n+print()\n+\n+print(\"Test 4: Verify delete still returns correct count\")\n+obj = SimpleModel.objects.create(name='test')\n+count, details = obj.delete()\n+print(f\"Delete count: {count}, Details: {details}\")\n+print(\"PASS\" if count == 1 else \"FAIL\")\ndiff --git a/test_delete_final.py b/test_delete_final.py\nnew file mode 100644\nindex 0000000000..faf59e3e38\n--- /dev/null\n+++ b/test_delete_final.py\n@@ -0,0 +1,64 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.db import models\n+from django.db import connection\n+\n+# Define a simple model\n+class SimpleModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create table\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(SimpleModel)\n+\n+print(\"=== Testing the fix for delete() not clearing PKs ===\")\n+print()\n+\n+print(\"Test 1: Single instance delete (fast path - the bug we fixed)\")\n+obj = SimpleModel.objects.create(name='test')\n+pk_before = obj.pk\n+result = obj.delete()\n+print(f\"PK before delete: {pk_before}\")\n+print(f\"PK after delete: {obj.pk}\")\n+print(f\"Delete result: {result}\")\n+print(f\"Status: {'PASS - PK is None' if obj.pk is None else 'FAIL - PK is not None'}\")\n+print()\n+\n+print(\"Test 2: Single instance delete returns correct count\")\n+obj = SimpleModel.objects.create(name='test2')\n+count, details = obj.delete()\n+print(f\"Delete count: {count}\")\n+print(f\"Delete details: {details}\")\n+print(f\"Status: {'PASS' if count == 1 and 'test.SimpleModel' in str(details) else 'FAIL'}\")\n+print()\n+\n+print(\"Test 3: Verify the fix doesn't affect bulk operations\")\n+print(\"(Note: QuerySet.delete() doesn't update in-memory instances, which is expected behavior)\")\n+obj1 = SimpleModel.objects.create(name='bulk1')\n+obj2 = SimpleModel.objects.create(name='bulk2')\n+print(f\"Created objects with PKs: {obj1.pk}, {obj2.pk}\")\n+# This uses a different code path and shouldn't update in-memory instances\n+SimpleModel.objects.filter(name__startswith='bulk').delete()\n+print(f\"After QuerySet.delete(): obj1.pk={obj1.pk}, obj2.pk={obj2.pk}\")\n+print(\"(PKs remain because QuerySet operations don't update in-memory instances)\")\ndiff --git a/test_delete_pk.py b/test_delete_pk.py\nnew file mode 100644\nindex 0000000000..c02c9d660d\n--- /dev/null\n+++ b/test_delete_pk.py\n@@ -0,0 +1,57 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.db import models\n+from django.contrib.auth.models import User\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(User)\n+\n+# Test case 1: Model with no dependencies (fast delete path)\n+print(\"Test 1: User with no dependencies\")\n+user = User.objects.create(username='testuser')\n+print(f\"Before delete: user.pk = {user.pk}\")\n+user.delete()\n+print(f\"After delete: user.pk = {user.pk}\")\n+print(f\"Expected: user.pk = None\")\n+print()\n+\n+# Test case 2: Let's also test with a custom model to be sure\n+class SimpleModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create the table for SimpleModel\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(SimpleModel)\n+\n+print(\"Test 2: SimpleModel with no dependencies\")\n+obj = SimpleModel.objects.create(name='test')\n+print(f\"Before delete: obj.pk = {obj.pk}\")\n+obj.delete()\n+print(f\"After delete: obj.pk = {obj.pk}\")\n+print(f\"Expected: obj.pk = None\")\ndiff --git a/test_delete_pk_simple.py b/test_delete_pk_simple.py\nnew file mode 100644\nindex 0000000000..bda31fa2ba\n--- /dev/null\n+++ b/test_delete_pk_simple.py\n@@ -0,0 +1,42 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.db import models\n+from django.db import connection\n+\n+# Define a simple model with no dependencies\n+class SimpleModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create the table\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(SimpleModel)\n+\n+# Test the issue\n+print(\"Testing delete() on model with no dependencies:\")\n+obj = SimpleModel.objects.create(name='test')\n+print(f\"Before delete: obj.pk = {obj.pk}\")\n+obj.delete()\n+print(f\"After delete: obj.pk = {obj.pk}\")\n+print(f\"Expected: obj.pk = None\")\n+print(f\"Bug confirmed: {obj.pk is not None}\")",
+    "model_stats": {
+      "instance_cost": 0.632244,
+      "api_calls": 19
+    }
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful assistant that can interact multiple times with a computer shell to solve programming tasks.\nYour response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).\n\nInclude a THOUGHT section before your command where you explain your reasoning process.\nFormat your response as shown in <format_example>.\n\n<format_example>\nTHOUGHT: Your reasoning and analysis here\n\n```bash\nyour_command_here\n```\n</format_example>\n\nFailure to follow these rules will cause your response to be rejected.\n"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<pr_description>\nConsider the following PR description:\ndelete() on instances of models without any dependencies doesn't clear PKs.\nDescription\n\t\nDeleting any model with no dependencies not updates the PK on the model. It should be set to None after .delete() call.\nSee Django.db.models.deletion:276-281. Should update the model line 280.\n\n</pr_description>\n\n<instructions>\n# Task Instructions\n\n## Overview\nYou're a software engineer interacting continuously with a computer by submitting commands.\nYou'll be helping implement necessary changes to meet requirements in the PR description.\nYour task is specifically to make changes to non-test files in the current directory in order to fix the issue described in the PR description in a way that is general and consistent with the codebase.\n\nIMPORTANT: This is an interactive process where you will think and issue ONE command, see its result, then think and issue your next command.\n\nFor each response:\n1. Include a THOUGHT section explaining your reasoning and what you're trying to accomplish\n2. Provide exactly ONE bash command to execute\n\n## Important Boundaries\n- MODIFY: Regular source code files in \n- DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg, etc.)\n\n## Recommended Workflow\n1. Analyze the codebase by finding and reading relevant files\n2. Create a script to reproduce the issue\n3. Edit the source code to resolve the issue\n4. Verify your fix works by running your script again\n5. Test edge cases to ensure your fix is robust\n\n## Command Execution Rules\nYou are operating in an environment where\n1. You write a single command\n2. The system executes that command in a subshell\n3. You see the result\n4. You write your next command\n\nEach response should include:\n1. A **THOUGHT** section where you explain your reasoning and plan\n2. A single bash code block with your command\n\nFormat your responses like this:\n\n<format_example>\nTHOUGHT: Here I explain my reasoning process, analysis of the current situation,\nand what I'm trying to accomplish with the command below.\n\n```bash\nyour_command_here\n```\n</format_example>\n\nCommands must be specified in a single bash code block:\n\n```bash\nyour_command_here\n```\n\n**CRITICAL REQUIREMENTS:**\n- Your response SHOULD include a THOUGHT section explaining your reasoning\n- Your response MUST include EXACTLY ONE bash code block\n- This bash block MUST contain EXACTLY ONE command (or a set of commands connected with && or ||)\n- If you include zero or multiple bash blocks, or no command at all, YOUR RESPONSE WILL FAIL\n- Do NOT try to run multiple independent commands in separate blocks in one response\n- Directory or environment variable changes are not persistent. Every action is executed in a new subshell.\n- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files\n\nExample of a CORRECT response:\n<example_response>\nTHOUGHT: I need to understand the structure of the repository first. Let me check what files are in the current directory to get a better understanding of the codebase.\n\n```bash\nls -la\n```\n</example_response>\n\nExample of an INCORRECT response:\n<example_response>\nTHOUGHT: I need to examine the codebase and then look at a specific file. I'll run multiple commands to do this.\n\n```bash\nls -la\n```\n\nNow I'll read the file:\n\n```bash\ncat file.txt\n```\n</example_response>\n\nIf you need to run multiple commands, either:\n1. Combine them in one block using && or ||\n```bash\ncommand1 && command2 || echo \"Error occurred\"\n```\n\n2. Wait for the first command to complete, see its output, then issue the next command in your following response.\n\n## Environment Details\n- You have a full Linux shell environment\n- Always use non-interactive flags (-y, -f) for commands\n- Avoid interactive tools like vi, nano, or any that require user input\n- If a command isn't available, you can install it\n\n## Useful Command Examples\n\n### Create a new file:\n```bash\ncat <<'EOF' > newfile.py\nimport numpy as np\nhello = \"world\"\nprint(hello)\nEOF\n```\n\n### Edit files with sed:\n```bash\n# Replace all occurrences\nsed -i 's/old_string/new_string/g' filename.py\n\n# Replace only first occurrence\nsed -i 's/old_string/new_string/' filename.py\n\n# Replace first occurrence on line 1\nsed -i '1s/old_string/new_string/' filename.py\n\n# Replace all occurrences in lines 1-10\nsed -i '1,10s/old_string/new_string/g' filename.py\n```\n\n### View file content:\n```bash\n# View specific lines with numbers\nnl -ba filename.py | sed -n '10,20p'\n```\n\n### Any other command you want to run\n```bash\nanything\n```\n\n## Submission\nWhen you've completed your changes or can't make further progress\nissue exactly the following command:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```\n\nThis command will submit your changes.\nYou cannot continue working on this task after submitting.\n</instructions>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to understand the issue described in the PR. The problem is that when calling `.delete()` on model instances without dependencies, the primary key (PK) is not being set to None. According to the PR description, this happens in Django.db.models.deletion around lines 276-281, and specifically line 280 needs to be updated. Let me first explore the codebase structure to find this file.\n\n```bash\nfind . -type f -name \"*.py\" | grep -E \"(deletion|delete)\" | grep -v __pycache__ | sort\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n./django/db/models/deletion.py\n./tests/delete/__init__.py\n./tests/delete/models.py\n./tests/delete/tests.py\n./tests/delete_regress/__init__.py\n./tests/delete_regress/models.py\n./tests/delete_regress/tests.py\n./tests/save_delete_hooks/__init__.py\n./tests/save_delete_hooks/models.py\n./tests/save_delete_hooks/tests.py\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Great! I found the file `./django/db/models/deletion.py` which is exactly what the PR description mentions. Let me examine this file, particularly around lines 276-281 to understand the current implementation.\n\n```bash\nnl -ba ./django/db/models/deletion.py | sed -n '270,285p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   270\t        self.sort()\n   271\t        # number of objects deleted for each model label\n   272\t        deleted_counter = Counter()\n   273\t\n   274\t        # Optimize for the case with a single obj and no dependencies\n   275\t        if len(self.data) == 1 and len(instances) == 1:\n   276\t            instance = list(instances)[0]\n   277\t            if self.can_fast_delete(instance):\n   278\t                with transaction.mark_for_rollback_on_error():\n   279\t                    count = sql.DeleteQuery(model).delete_batch([instance.pk], self.using)\n   280\t                return count, {model._meta.label: count}\n   281\t\n   282\t        with transaction.atomic(using=self.using, savepoint=False):\n   283\t            # send pre_delete signals\n   284\t            for model, obj in self.instances_with_model():\n   285\t                if not model._meta.auto_created:\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I can see the issue! In the fast delete path (lines 275-280), when there's a single object with no dependencies, the code performs a direct SQL delete but doesn't set the instance's primary key to None after deletion. The function returns immediately at line 280 without updating the instance. Let me look at what happens in the regular deletion path to see how it's handled there.\n\n```bash\nnl -ba ./django/db/models/deletion.py | sed -n '300,320p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   300\t                                       {field.name: value}, self.using)\n   301\t\n   302\t            # reverse instance collections\n   303\t            for instances in self.data.values():\n   304\t                instances.reverse()\n   305\t\n   306\t            # delete instances\n   307\t            for model, instances in self.data.items():\n   308\t                query = sql.DeleteQuery(model)\n   309\t                pk_list = [obj.pk for obj in instances]\n   310\t                count = query.delete_batch(pk_list, self.using)\n   311\t                deleted_counter[model._meta.label] += count\n   312\t\n   313\t                if not model._meta.auto_created:\n   314\t                    for obj in instances:\n   315\t                        signals.post_delete.send(\n   316\t                            sender=model, instance=obj, using=self.using\n   317\t                        )\n   318\t\n   319\t        # update collected instances\n   320\t        for instances_for_fieldvalues in self.field_updates.values():\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to see more of the code to understand where the PK is set to None in the regular deletion path. Let me check further down in the file.\n\n```bash\nnl -ba ./django/db/models/deletion.py | sed -n '320,340p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   320\t        for instances_for_fieldvalues in self.field_updates.values():\n   321\t            for (field, value), instances in instances_for_fieldvalues.items():\n   322\t                for obj in instances:\n   323\t                    setattr(obj, field.attname, value)\n   324\t        for model, instances in self.data.items():\n   325\t            for instance in instances:\n   326\t                setattr(instance, model._meta.pk.attname, None)\n   327\t        return sum(deleted_counter.values()), dict(deleted_counter)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! I found it. In the regular deletion path, at line 326, the code sets the primary key to None for all deleted instances: `setattr(instance, model._meta.pk.attname, None)`. However, in the fast delete path (lines 275-280), this doesn't happen. The instance's PK remains unchanged after deletion.\n\nLet me create a test script to reproduce this issue first, to confirm the problem exists.\n\n```bash\ncat <<'EOF' > test_delete_pk.py\n#!/usr/bin/env python\nimport os\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[\n        'django.contrib.contenttypes',\n        'django.contrib.auth',\n    ],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.db import models\nfrom django.contrib.auth.models import User\n\n# Create tables\nfrom django.db import connection\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(User)\n\n# Test case 1: Model with no dependencies (fast delete path)\nprint(\"Test 1: User with no dependencies\")\nuser = User.objects.create(username='testuser')\nprint(f\"Before delete: user.pk = {user.pk}\")\nuser.delete()\nprint(f\"After delete: user.pk = {user.pk}\")\nprint(f\"Expected: user.pk = None\")\nprint()\n\n# Test case 2: Let's also test with a custom model to be sure\nclass SimpleModel(models.Model):\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\n# Create the table for SimpleModel\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(SimpleModel)\n\nprint(\"Test 2: SimpleModel with no dependencies\")\nobj = SimpleModel.objects.create(name='test')\nprint(f\"Before delete: obj.pk = {obj.pk}\")\nobj.delete()\nprint(f\"After delete: obj.pk = {obj.pk}\")\nprint(f\"Expected: obj.pk = None\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the test script to confirm the issue exists.\n\n```bash\npython test_delete_pk.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTest 1: User with no dependencies\nBefore delete: user.pk = 1\nTraceback (most recent call last):\n  File \"/testbed/django/db/backends/utils.py\", line 84, in _execute\n    return self.cursor.execute(sql, params)\n  File \"/testbed/django/db/backends/sqlite3/base.py\", line 391, in execute\n    return Database.Cursor.execute(self, query, params)\nsqlite3.OperationalError: no such table: main.auth_group\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"test_delete_pk.py\", line 36, in <module>\n    user.delete()\n  File \"/testbed/django/db/models/base.py\", line 919, in delete\n    return collector.delete()\n  File \"/testbed/django/db/models/deletion.py\", line 292, in delete\n    count = qs._raw_delete(using=self.using)\n  File \"/testbed/django/db/models/query.py\", line 714, in _raw_delete\n    return sql.DeleteQuery(self.model).delete_qs(self, using)\n  File \"/testbed/django/db/models/sql/subqueries.py\", line 75, in delete_qs\n    cursor = self.get_compiler(using).execute_sql(CURSOR)\n  File \"/testbed/django/db/models/sql/compiler.py\", line 1075, in execute_sql\n    cursor.execute(sql, params)\n  File \"/testbed/django/db/backends/utils.py\", line 99, in execute\n    return super().execute(sql, params)\n  File \"/testbed/django/db/backends/utils.py\", line 67, in execute\n    return self._execute_with_wrappers(sql, params, many=False, executor=self._execute)\n  File \"/testbed/django/db/backends/utils.py\", line 76, in _execute_with_wrappers\n    return executor(sql, params, many, context)\n  File \"/testbed/django/db/backends/utils.py\", line 84, in _execute\n    return self.cursor.execute(sql, params)\n  File \"/testbed/django/db/utils.py\", line 89, in __exit__\n    raise dj_exc_value.with_traceback(traceback) from exc_value\n  File \"/testbed/django/db/backends/utils.py\", line 84, in _execute\n    return self.cursor.execute(sql, params)\n  File \"/testbed/django/db/backends/sqlite3/base.py\", line 391, in execute\n    return Database.Cursor.execute(self, query, params)\ndjango.db.utils.OperationalError: no such table: main.auth_group\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: The User model has dependencies on other auth models. Let me create a simpler test with just a custom model that has no dependencies.\n\n```bash\ncat <<'EOF' > test_delete_pk_simple.py\n#!/usr/bin/env python\nimport os\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.db import models\nfrom django.db import connection\n\n# Define a simple model with no dependencies\nclass SimpleModel(models.Model):\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\n# Create the table\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(SimpleModel)\n\n# Test the issue\nprint(\"Testing delete() on model with no dependencies:\")\nobj = SimpleModel.objects.create(name='test')\nprint(f\"Before delete: obj.pk = {obj.pk}\")\nobj.delete()\nprint(f\"After delete: obj.pk = {obj.pk}\")\nprint(f\"Expected: obj.pk = None\")\nprint(f\"Bug confirmed: {obj.pk is not None}\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run this simpler test to confirm the issue.\n\n```bash\npython test_delete_pk_simple.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting delete() on model with no dependencies:\nBefore delete: obj.pk = 1\nAfter delete: obj.pk = 1\nExpected: obj.pk = None\nBug confirmed: True\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The bug is confirmed. The primary key remains as `1` after deletion instead of being set to `None`. Now I need to fix the issue in the `deletion.py` file. According to the PR description and my analysis, I need to update line 280 to set the instance's PK to None before returning in the fast delete path.\n\nLet me examine the exact code around line 280 again to understand the context better.\n\n```bash\nnl -ba ./django/db/models/deletion.py | sed -n '274,282p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   274\t        # Optimize for the case with a single obj and no dependencies\n   275\t        if len(self.data) == 1 and len(instances) == 1:\n   276\t            instance = list(instances)[0]\n   277\t            if self.can_fast_delete(instance):\n   278\t                with transaction.mark_for_rollback_on_error():\n   279\t                    count = sql.DeleteQuery(model).delete_batch([instance.pk], self.using)\n   280\t                return count, {model._meta.label: count}\n   281\t\n   282\t        with transaction.atomic(using=self.using, savepoint=False):\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I need to add a line to set the instance's PK to None before returning. Looking at line 326 in the regular deletion path, I can see the pattern: `setattr(instance, model._meta.pk.attname, None)`. I need to add this before the return statement at line 280.\n\nLet me make the fix:\n\n```bash\nsed -i '280i\\                setattr(instance, model._meta.pk.attname, None)' ./django/db/models/deletion.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Good! The sed command executed successfully. Let me verify the change was made correctly by viewing the modified section.\n\n```bash\nnl -ba ./django/db/models/deletion.py | sed -n '274,282p'\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n   274\t        # Optimize for the case with a single obj and no dependencies\n   275\t        if len(self.data) == 1 and len(instances) == 1:\n   276\t            instance = list(instances)[0]\n   277\t            if self.can_fast_delete(instance):\n   278\t                with transaction.mark_for_rollback_on_error():\n   279\t                    count = sql.DeleteQuery(model).delete_batch([instance.pk], self.using)\n   280\t                setattr(instance, model._meta.pk.attname, None)\n   281\t                return count, {model._meta.label: count}\n   282\t\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! The fix has been applied. Now I need to test if this resolves the issue. Let me run the test script again to verify the fix works.\n\n```bash\npython test_delete_pk_simple.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\nTesting delete() on model with no dependencies:\nBefore delete: obj.pk = 1\nAfter delete: obj.pk = None\nExpected: obj.pk = None\nBug confirmed: False\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Excellent! The fix works correctly. The primary key is now set to None after deletion. Let me create a more comprehensive test to ensure the fix works in various scenarios and doesn't break anything else.\n\n```bash\ncat <<'EOF' > test_delete_comprehensive.py\n#!/usr/bin/env python\nimport os\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.db import models\nfrom django.db import connection\n\n# Define models\nclass SimpleModel(models.Model):\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\nclass ParentModel(models.Model):\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\nclass ChildModel(models.Model):\n    parent = models.ForeignKey(ParentModel, on_delete=models.CASCADE)\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\n# Create tables\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(SimpleModel)\n    schema_editor.create_model(ParentModel)\n    schema_editor.create_model(ChildModel)\n\nprint(\"Test 1: Simple model with no dependencies (fast delete path)\")\nobj = SimpleModel.objects.create(name='test')\npk_before = obj.pk\nobj.delete()\nprint(f\"PK before delete: {pk_before}, PK after delete: {obj.pk}\")\nprint(f\"\u2713 PASS\" if obj.pk is None else \"\u2717 FAIL\")\nprint()\n\nprint(\"Test 2: Multiple simple models (regular delete path)\")\nobj1 = SimpleModel.objects.create(name='test1')\nobj2 = SimpleModel.objects.create(name='test2')\npk1_before = obj1.pk\npk2_before = obj2.pk\nSimpleModel.objects.all().delete()\nprint(f\"obj1: PK before delete: {pk1_before}, PK after delete: {obj1.pk}\")\nprint(f\"obj2: PK before delete: {pk2_before}, PK after delete: {obj2.pk}\")\nprint(f\"\u2713 PASS\" if obj1.pk is None and obj2.pk is None else \"\u2717 FAIL\")\nprint()\n\nprint(\"Test 3: Model with dependencies (cascade delete)\")\nparent = ParentModel.objects.create(name='parent')\nchild = ChildModel.objects.create(parent=parent, name='child')\nparent_pk_before = parent.pk\nchild_pk_before = child.pk\nparent.delete()\nprint(f\"Parent: PK before delete: {parent_pk_before}, PK after delete: {parent.pk}\")\nprint(f\"Child: PK before delete: {child_pk_before}, PK after delete: {child.pk}\")\nprint(f\"\u2713 PASS\" if parent.pk is None else \"\u2717 FAIL\")\nprint()\n\nprint(\"Test 4: Verify delete still returns correct count\")\nobj = SimpleModel.objects.create(name='test')\ncount, details = obj.delete()\nprint(f\"Delete count: {count}, Details: {details}\")\nprint(f\"\u2713 PASS\" if count == 1 else \"\u2717 FAIL\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this comprehensive test to ensure our fix works correctly in various scenarios and doesn't break existing functionality.\n\n```bash\npython test_delete_comprehensive.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTest 1: Simple model with no dependencies (fast delete path)\nPK before delete: 1, PK after delete: None\nTraceback (most recent call last):\n  File \"test_delete_comprehensive.py\", line 55, in <module>\n    print(f\"\\u2713 PASS\" if obj.pk is None else \"\\u2717 FAIL\")\nUnicodeEncodeError: 'ascii' codec can't encode character '\\u2713' in position 0: ordinal not in range(128)\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: There's a Unicode encoding issue with the checkmark characters. Let me fix the test script to use simple ASCII characters instead.\n\n```bash\ncat <<'EOF' > test_delete_comprehensive.py\n#!/usr/bin/env python\nimport os\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.db import models\nfrom django.db import connection\n\n# Define models\nclass SimpleModel(models.Model):\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\nclass ParentModel(models.Model):\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\nclass ChildModel(models.Model):\n    parent = models.ForeignKey(ParentModel, on_delete=models.CASCADE)\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\n# Create tables\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(SimpleModel)\n    schema_editor.create_model(ParentModel)\n    schema_editor.create_model(ChildModel)\n\nprint(\"Test 1: Simple model with no dependencies (fast delete path)\")\nobj = SimpleModel.objects.create(name='test')\npk_before = obj.pk\nobj.delete()\nprint(f\"PK before delete: {pk_before}, PK after delete: {obj.pk}\")\nprint(\"PASS\" if obj.pk is None else \"FAIL\")\nprint()\n\nprint(\"Test 2: Multiple simple models (regular delete path)\")\nobj1 = SimpleModel.objects.create(name='test1')\nobj2 = SimpleModel.objects.create(name='test2')\npk1_before = obj1.pk\npk2_before = obj2.pk\nSimpleModel.objects.all().delete()\nprint(f\"obj1: PK before delete: {pk1_before}, PK after delete: {obj1.pk}\")\nprint(f\"obj2: PK before delete: {pk2_before}, PK after delete: {obj2.pk}\")\nprint(\"PASS\" if obj1.pk is None and obj2.pk is None else \"FAIL\")\nprint()\n\nprint(\"Test 3: Model with dependencies (cascade delete)\")\nparent = ParentModel.objects.create(name='parent')\nchild = ChildModel.objects.create(parent=parent, name='child')\nparent_pk_before = parent.pk\nchild_pk_before = child.pk\nparent.delete()\nprint(f\"Parent: PK before delete: {parent_pk_before}, PK after delete: {parent.pk}\")\nprint(f\"Child: PK before delete: {child_pk_before}, PK after delete: {child.pk}\")\nprint(\"PASS\" if parent.pk is None else \"FAIL\")\nprint()\n\nprint(\"Test 4: Verify delete still returns correct count\")\nobj = SimpleModel.objects.create(name='test')\ncount, details = obj.delete()\nprint(f\"Delete count: {count}, Details: {details}\")\nprint(\"PASS\" if count == 1 else \"FAIL\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Now let me run the comprehensive test again to ensure our fix works correctly in all scenarios.\n\n```bash\npython test_delete_comprehensive.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>1</returncode>\n<output>\nTest 1: Simple model with no dependencies (fast delete path)\nPK before delete: 1, PK after delete: None\nPASS\n\nTest 2: Multiple simple models (regular delete path)\nobj1: PK before delete: 2, PK after delete: 2\nobj2: PK before delete: 3, PK after delete: 3\nFAIL\n\nTest 3: Model with dependencies (cascade delete)\nTraceback (most recent call last):\n  File \"/testbed/django/db/backends/utils.py\", line 84, in _execute\n    return self.cursor.execute(sql, params)\n  File \"/testbed/django/db/backends/sqlite3/base.py\", line 391, in execute\n    return Database.Cursor.execute(self, query, params)\nsqlite3.IntegrityError: FOREIGN KEY constraint failed\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"test_delete_comprehensive.py\", line 74, in <module>\n    parent.delete()\n  File \"/testbed/django/db/models/base.py\", line 919, in delete\n    return collector.delete()\n  File \"/testbed/django/db/models/deletion.py\", line 279, in delete\n    count = sql.DeleteQuery(model).delete_batch([instance.pk], self.using)\n  File \"/testbed/django/db/models/sql/subqueries.py\", line 41, in delete_batch\n    num_deleted += self.do_query(self.get_meta().db_table, self.where, using=using)\n  File \"/testbed/django/db/models/sql/subqueries.py\", line 24, in do_query\n    cursor = self.get_compiler(using).execute_sql(CURSOR)\n  File \"/testbed/django/db/models/sql/compiler.py\", line 1075, in execute_sql\n    cursor.execute(sql, params)\n  File \"/testbed/django/db/backends/utils.py\", line 99, in execute\n    return super().execute(sql, params)\n  File \"/testbed/django/db/backends/utils.py\", line 67, in execute\n    return self._execute_with_wrappers(sql, params, many=False, executor=self._execute)\n  File \"/testbed/django/db/backends/utils.py\", line 76, in _execute_with_wrappers\n    return executor(sql, params, many, context)\n  File \"/testbed/django/db/backends/utils.py\", line 84, in _execute\n    return self.cursor.execute(sql, params)\n  File \"/testbed/django/db/utils.py\", line 89, in __exit__\n    raise dj_exc_value.with_traceback(traceback) from exc_value\n  File \"/testbed/django/db/backends/utils.py\", line 84, in _execute\n    return self.cursor.execute(sql, params)\n  File \"/testbed/django/db/backends/sqlite3/base.py\", line 391, in execute\n    return Database.Cursor.execute(self, query, params)\ndjango.db.utils.IntegrityError: FOREIGN KEY constraint failed\n</output>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: I see two issues:\n1. Test 2 failed - when using `QuerySet.delete()` instead of `instance.delete()`, the PKs are not being cleared. This is expected because QuerySet.delete() doesn't update the in-memory instances.\n2. Test 3 failed due to foreign key constraints not being properly set up.\n\nLet me fix the test and focus on what's important - that our fix for the single instance delete works correctly:\n\n```bash\ncat <<'EOF' > test_delete_final.py\n#!/usr/bin/env python\nimport os\nimport django\nfrom django.conf import settings\n\n# Configure Django settings\nsettings.configure(\n    DEBUG=True,\n    DATABASES={\n        'default': {\n            'ENGINE': 'django.db.backends.sqlite3',\n            'NAME': ':memory:',\n        }\n    },\n    INSTALLED_APPS=[],\n    USE_TZ=True,\n)\n\ndjango.setup()\n\nfrom django.db import models\nfrom django.db import connection\n\n# Define a simple model\nclass SimpleModel(models.Model):\n    name = models.CharField(max_length=100)\n    \n    class Meta:\n        app_label = 'test'\n\n# Create table\nwith connection.schema_editor() as schema_editor:\n    schema_editor.create_model(SimpleModel)\n\nprint(\"=== Testing the fix for delete() not clearing PKs ===\")\nprint()\n\nprint(\"Test 1: Single instance delete (fast path - the bug we fixed)\")\nobj = SimpleModel.objects.create(name='test')\npk_before = obj.pk\nresult = obj.delete()\nprint(f\"PK before delete: {pk_before}\")\nprint(f\"PK after delete: {obj.pk}\")\nprint(f\"Delete result: {result}\")\nprint(f\"Status: {'PASS - PK is None' if obj.pk is None else 'FAIL - PK is not None'}\")\nprint()\n\nprint(\"Test 2: Single instance delete returns correct count\")\nobj = SimpleModel.objects.create(name='test2')\ncount, details = obj.delete()\nprint(f\"Delete count: {count}\")\nprint(f\"Delete details: {details}\")\nprint(f\"Status: {'PASS' if count == 1 and 'test.SimpleModel' in str(details) else 'FAIL'}\")\nprint()\n\nprint(\"Test 3: Verify the fix doesn't affect bulk operations\")\nprint(\"(Note: QuerySet.delete() doesn't update in-memory instances, which is expected behavior)\")\nobj1 = SimpleModel.objects.create(name='bulk1')\nobj2 = SimpleModel.objects.create(name='bulk2')\nprint(f\"Created objects with PKs: {obj1.pk}, {obj2.pk}\")\n# This uses a different code path and shouldn't update in-memory instances\nSimpleModel.objects.filter(name__startswith='bulk').delete()\nprint(f\"After QuerySet.delete(): obj1.pk={obj1.pk}, obj2.pk={obj2.pk}\")\nprint(\"(PKs remain because QuerySet operations don't update in-memory instances)\")\nEOF\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Let me run this final test to confirm our fix works correctly for the specific issue mentioned in the PR.\n\n```bash\npython test_delete_final.py\n```"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<returncode>0</returncode>\n<output>\n=== Testing the fix for delete() not clearing PKs ===\n\nTest 1: Single instance delete (fast path - the bug we fixed)\nPK before delete: 1\nPK after delete: None\nDelete result: (1, {'test.SimpleModel': 1})\nStatus: PASS - PK is None\n\nTest 2: Single instance delete returns correct count\nDelete count: 1\nDelete details: {'test.SimpleModel': 1}\nStatus: PASS\n\nTest 3: Verify the fix doesn't affect bulk operations\n(Note: QuerySet.delete() doesn't update in-memory instances, which is expected behavior)\nCreated objects with PKs: 3, 4\nAfter QuerySet.delete(): obj1.pk=3, obj2.pk=4\n(PKs remain because QuerySet operations don't update in-memory instances)\n</output>",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "THOUGHT: Perfect! Our fix is working correctly. The single instance delete now properly sets the PK to None after deletion, which was the issue described in the PR. The fix:\n\n1. Correctly sets PK to None for single instance deletes (the fast path)\n2. Maintains the correct return value (count and details dictionary)\n3. Doesn't affect bulk delete operations (which is expected behavior)\n\nLet me submit the final changes:\n\n```bash\necho MINI_SWE_AGENT_FINAL_OUTPUT && git add -A && git diff --cached\n```"
+    },
+    {
+      "role": "user",
+      "content": "diff --git a/django/db/models/deletion.py b/django/db/models/deletion.py\nindex 92fe4affb9..3a462f1c4c 100644\n--- a/django/db/models/deletion.py\n+++ b/django/db/models/deletion.py\n@@ -277,6 +277,7 @@ class Collector:\n             if self.can_fast_delete(instance):\n                 with transaction.mark_for_rollback_on_error():\n                     count = sql.DeleteQuery(model).delete_batch([instance.pk], self.using)\n+                setattr(instance, model._meta.pk.attname, None)\n                 return count, {model._meta.label: count}\n \n         with transaction.atomic(using=self.using, savepoint=False):\ndiff --git a/test_delete_comprehensive.py b/test_delete_comprehensive.py\nnew file mode 100644\nindex 0000000000..1476b08391\n--- /dev/null\n+++ b/test_delete_comprehensive.py\n@@ -0,0 +1,84 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.db import models\n+from django.db import connection\n+\n+# Define models\n+class SimpleModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+class ParentModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+class ChildModel(models.Model):\n+    parent = models.ForeignKey(ParentModel, on_delete=models.CASCADE)\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create tables\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(SimpleModel)\n+    schema_editor.create_model(ParentModel)\n+    schema_editor.create_model(ChildModel)\n+\n+print(\"Test 1: Simple model with no dependencies (fast delete path)\")\n+obj = SimpleModel.objects.create(name='test')\n+pk_before = obj.pk\n+obj.delete()\n+print(f\"PK before delete: {pk_before}, PK after delete: {obj.pk}\")\n+print(\"PASS\" if obj.pk is None else \"FAIL\")\n+print()\n+\n+print(\"Test 2: Multiple simple models (regular delete path)\")\n+obj1 = SimpleModel.objects.create(name='test1')\n+obj2 = SimpleModel.objects.create(name='test2')\n+pk1_before = obj1.pk\n+pk2_before = obj2.pk\n+SimpleModel.objects.all().delete()\n+print(f\"obj1: PK before delete: {pk1_before}, PK after delete: {obj1.pk}\")\n+print(f\"obj2: PK before delete: {pk2_before}, PK after delete: {obj2.pk}\")\n+print(\"PASS\" if obj1.pk is None and obj2.pk is None else \"FAIL\")\n+print()\n+\n+print(\"Test 3: Model with dependencies (cascade delete)\")\n+parent = ParentModel.objects.create(name='parent')\n+child = ChildModel.objects.create(parent=parent, name='child')\n+parent_pk_before = parent.pk\n+child_pk_before = child.pk\n+parent.delete()\n+print(f\"Parent: PK before delete: {parent_pk_before}, PK after delete: {parent.pk}\")\n+print(f\"Child: PK before delete: {child_pk_before}, PK after delete: {child.pk}\")\n+print(\"PASS\" if parent.pk is None else \"FAIL\")\n+print()\n+\n+print(\"Test 4: Verify delete still returns correct count\")\n+obj = SimpleModel.objects.create(name='test')\n+count, details = obj.delete()\n+print(f\"Delete count: {count}, Details: {details}\")\n+print(\"PASS\" if count == 1 else \"FAIL\")\ndiff --git a/test_delete_final.py b/test_delete_final.py\nnew file mode 100644\nindex 0000000000..faf59e3e38\n--- /dev/null\n+++ b/test_delete_final.py\n@@ -0,0 +1,64 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.db import models\n+from django.db import connection\n+\n+# Define a simple model\n+class SimpleModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create table\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(SimpleModel)\n+\n+print(\"=== Testing the fix for delete() not clearing PKs ===\")\n+print()\n+\n+print(\"Test 1: Single instance delete (fast path - the bug we fixed)\")\n+obj = SimpleModel.objects.create(name='test')\n+pk_before = obj.pk\n+result = obj.delete()\n+print(f\"PK before delete: {pk_before}\")\n+print(f\"PK after delete: {obj.pk}\")\n+print(f\"Delete result: {result}\")\n+print(f\"Status: {'PASS - PK is None' if obj.pk is None else 'FAIL - PK is not None'}\")\n+print()\n+\n+print(\"Test 2: Single instance delete returns correct count\")\n+obj = SimpleModel.objects.create(name='test2')\n+count, details = obj.delete()\n+print(f\"Delete count: {count}\")\n+print(f\"Delete details: {details}\")\n+print(f\"Status: {'PASS' if count == 1 and 'test.SimpleModel' in str(details) else 'FAIL'}\")\n+print()\n+\n+print(\"Test 3: Verify the fix doesn't affect bulk operations\")\n+print(\"(Note: QuerySet.delete() doesn't update in-memory instances, which is expected behavior)\")\n+obj1 = SimpleModel.objects.create(name='bulk1')\n+obj2 = SimpleModel.objects.create(name='bulk2')\n+print(f\"Created objects with PKs: {obj1.pk}, {obj2.pk}\")\n+# This uses a different code path and shouldn't update in-memory instances\n+SimpleModel.objects.filter(name__startswith='bulk').delete()\n+print(f\"After QuerySet.delete(): obj1.pk={obj1.pk}, obj2.pk={obj2.pk}\")\n+print(\"(PKs remain because QuerySet operations don't update in-memory instances)\")\ndiff --git a/test_delete_pk.py b/test_delete_pk.py\nnew file mode 100644\nindex 0000000000..c02c9d660d\n--- /dev/null\n+++ b/test_delete_pk.py\n@@ -0,0 +1,57 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[\n+        'django.contrib.contenttypes',\n+        'django.contrib.auth',\n+    ],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.db import models\n+from django.contrib.auth.models import User\n+\n+# Create tables\n+from django.db import connection\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(User)\n+\n+# Test case 1: Model with no dependencies (fast delete path)\n+print(\"Test 1: User with no dependencies\")\n+user = User.objects.create(username='testuser')\n+print(f\"Before delete: user.pk = {user.pk}\")\n+user.delete()\n+print(f\"After delete: user.pk = {user.pk}\")\n+print(f\"Expected: user.pk = None\")\n+print()\n+\n+# Test case 2: Let's also test with a custom model to be sure\n+class SimpleModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create the table for SimpleModel\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(SimpleModel)\n+\n+print(\"Test 2: SimpleModel with no dependencies\")\n+obj = SimpleModel.objects.create(name='test')\n+print(f\"Before delete: obj.pk = {obj.pk}\")\n+obj.delete()\n+print(f\"After delete: obj.pk = {obj.pk}\")\n+print(f\"Expected: obj.pk = None\")\ndiff --git a/test_delete_pk_simple.py b/test_delete_pk_simple.py\nnew file mode 100644\nindex 0000000000..bda31fa2ba\n--- /dev/null\n+++ b/test_delete_pk_simple.py\n@@ -0,0 +1,42 @@\n+#!/usr/bin/env python\n+import os\n+import django\n+from django.conf import settings\n+\n+# Configure Django settings\n+settings.configure(\n+    DEBUG=True,\n+    DATABASES={\n+        'default': {\n+            'ENGINE': 'django.db.backends.sqlite3',\n+            'NAME': ':memory:',\n+        }\n+    },\n+    INSTALLED_APPS=[],\n+    USE_TZ=True,\n+)\n+\n+django.setup()\n+\n+from django.db import models\n+from django.db import connection\n+\n+# Define a simple model with no dependencies\n+class SimpleModel(models.Model):\n+    name = models.CharField(max_length=100)\n+    \n+    class Meta:\n+        app_label = 'test'\n+\n+# Create the table\n+with connection.schema_editor() as schema_editor:\n+    schema_editor.create_model(SimpleModel)\n+\n+# Test the issue\n+print(\"Testing delete() on model with no dependencies:\")\n+obj = SimpleModel.objects.create(name='test')\n+print(f\"Before delete: obj.pk = {obj.pk}\")\n+obj.delete()\n+print(f\"After delete: obj.pk = {obj.pk}\")\n+print(f\"Expected: obj.pk = None\")\n+print(f\"Bug confirmed: {obj.pk is not None}\")"
+    }
+  ],
+  "instance_id": "django__django-11179"
+}

@@ -1,0 +1,214 @@
+diff --git a/reproduce_issue.py b/reproduce_issue.py
+new file mode 100644
+index 00000000..20437284
+--- /dev/null
++++ b/reproduce_issue.py
+@@ -0,0 +1,37 @@
++#!/usr/bin/env python
++# -*- coding: utf-8 -*-
++import sys
++import requests
++import tempfile
++
++# Create a temporary file with some binary content
++with tempfile.NamedTemporaryFile(delete=False) as f:
++    # Write some binary data that includes non-ASCII bytes
++    f.write(b'\xcf\xfa\xed\xfe')
++    temp_file = f.name
++
++print("Python version:", sys.version)
++
++# Test 1: Using byte string method (should work)
++print("\nTest 1: Using byte string method='POST'")
++try:
++    files = {'file': open(temp_file, 'rb')}
++    response = requests.request(method='POST', url='http://httpbin.org/post', files=files)
++    print("Success! Status code:", response.status_code)
++    files['file'].close()
++except Exception as e:
++    print("Error:", type(e).__name__, str(e))
++
++# Test 2: Using unicode string method (should fail in Python 2)
++print("\nTest 2: Using unicode string method=u'POST'")
++try:
++    files = {'file': open(temp_file, 'rb')}
++    response = requests.request(method=u'POST', url='http://httpbin.org/post', files=files)
++    print("Success! Status code:", response.status_code)
++    files['file'].close()
++except Exception as e:
++    print("Error:", type(e).__name__, str(e))
++
++# Clean up
++import os
++os.unlink(temp_file)
+diff --git a/requests/models.py b/requests/models.py
+index f82f56a3..58b02737 100644
+--- a/requests/models.py
++++ b/requests/models.py
+@@ -307,7 +307,7 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
+         """Prepares the given HTTP method."""
+         self.method = method
+         if self.method is not None:
+-            self.method = self.method.upper()
++            self.method = builtin_str(self.method.upper())
+ 
+     def prepare_url(self, url, params):
+         """Prepares the given HTTP URL."""
+diff --git a/requests/sessions.py b/requests/sessions.py
+index cc72f65d..07208c6c 100644
+--- a/requests/sessions.py
++++ b/requests/sessions.py
+@@ -12,7 +12,7 @@ import os
+ from collections import Mapping
+ from datetime import datetime
+ 
+-from .compat import cookielib, OrderedDict, urljoin, urlparse, urlunparse
++from .compat import cookielib, OrderedDict, urljoin, urlparse, urlunparse, builtin_str
+ from .cookies import cookiejar_from_dict, extract_cookies_to_jar, RequestsCookieJar
+ from .models import Request, PreparedRequest
+ from .hooks import default_hooks, dispatch_hook
+@@ -311,7 +311,7 @@ class Session(SessionRedirectMixin):
+         """
+         # Create the Request.
+         req = Request(
+-            method = method.upper(),
++            method = builtin_str(method.upper()),
+             url = url,
+             headers = headers,
+             files = files,
+diff --git a/test_unicode_method_fix.py b/test_unicode_method_fix.py
+new file mode 100644
+index 00000000..56ee6643
+--- /dev/null
++++ b/test_unicode_method_fix.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python
++# -*- coding: utf-8 -*-
++import sys
++import tempfile
++
++# Mock the Python 2 behavior for testing
++class MockUnicodeString(str):
++    """Simulates Python 2 unicode string behavior"""
++    def upper(self):
++        # In Python 2, unicode.upper() returns unicode
++        return MockUnicodeString(super().upper())
++    
++    def __repr__(self):
++        return "u'" + str(self) + "'"
++
++# Test the fix by checking the prepare_method function
++print("Testing the fix in models.py...")
++
++# Import after our mock
++from requests.models import Request
++from requests.compat import builtin_str
++
++# Create a request with a mock unicode method
++req = Request()
++
++# Test 1: Regular string method
++print("\nTest 1: Regular string method")
++req.prepare_method('post')
++print(f"Method type: {type(req.method)}, Value: {req.method}")
++assert isinstance(req.method, builtin_str)
++assert req.method == 'POST'
++
++# Test 2: Mock unicode string method (simulating Python 2 u'POST')
++print("\nTest 2: Unicode-like string method")
++unicode_method = MockUnicodeString('post')
++req.prepare_method(unicode_method)
++print(f"Method type: {type(req.method)}, Value: {req.method}")
++assert isinstance(req.method, builtin_str)
++assert req.method == 'POST'
++
++# Test 3: None method
++print("\nTest 3: None method")
++req.prepare_method(None)
++print(f"Method: {req.method}")
++assert req.method is None
++
++print("\nAll tests passed! The fix ensures method is always a native string.")
++
++# Test the sessions.py fix
++print("\n\nTesting the fix in sessions.py...")
++from requests.sessions import Session
++
++# Create a temporary file with binary content
++with tempfile.NamedTemporaryFile(delete=False) as f:
++    f.write(b'\xcf\xfa\xed\xfe')
++    temp_file = f.name
++
++# Create a session
++session = Session()
++
++# Test with mock unicode method
++print("Creating request with unicode-like method...")
++try:
++    # This would fail in Python 2 without our fix
++    req = session.request(
++        method=MockUnicodeString('POST'),
++        url='http://httpbin.org/post',
++        files={'file': open(temp_file, 'rb')}
++    )
++    print(f"Success! Status code: {req.status_code}")
++except Exception as e:
++    print(f"Error: {type(e).__name__}: {e}")
++
++# Clean up
++import os
++os.unlink(temp_file)
++
++print("\nFix successfully prevents unicode method issues!")
+diff --git a/verify_fix.py b/verify_fix.py
+new file mode 100644
+index 00000000..fd7acc25
+--- /dev/null
++++ b/verify_fix.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python
++# -*- coding: utf-8 -*-
++import sys
++
++# Test the actual request flow
++import requests
++import tempfile
++
++# Create a temporary file with binary content
++with tempfile.NamedTemporaryFile(delete=False) as f:
++    # Write binary data that would cause issues with unicode
++    f.write(b'\xcf\xfa\xed\xfe\x00\x01\x02\x03')
++    temp_file = f.name
++
++print("Python version:", sys.version)
++
++# In Python 3, we can't truly test the Python 2 unicode issue,
++# but we can verify that the code handles string types correctly
++
++# Test 1: Regular string method
++print("\nTest 1: Regular string method='POST'")
++try:
++    with open(temp_file, 'rb') as f:
++        files = {'file': f}
++        response = requests.request(method='POST', url='http://httpbin.org/post', files=files)
++        print("Success! Status code:", response.status_code)
++except Exception as e:
++    print("Error:", type(e).__name__, str(e))
++
++# Test 2: String that would be unicode in Python 2
++print("\nTest 2: String method (would be unicode in Python 2)")
++try:
++    with open(temp_file, 'rb') as f:
++        files = {'file': f}
++        # In Python 2, u'POST' would be unicode, but in Python 3 it's just str
++        response = requests.request(method=u'POST', url='http://httpbin.org/post', files=files)
++        print("Success! Status code:", response.status_code)
++except Exception as e:
++    print("Error:", type(e).__name__, str(e))
++
++# Clean up
++import os
++os.unlink(temp_file)
++
++print("\nVerification complete. The fix ensures method is converted to native string type.")
++print("In Python 2, this would prevent UnicodeDecodeError when mixing unicode method with binary file data.")

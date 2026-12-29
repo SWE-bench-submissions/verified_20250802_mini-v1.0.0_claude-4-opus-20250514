@@ -1,0 +1,436 @@
+diff --git a/django/contrib/messages/storage/cookie.py b/django/contrib/messages/storage/cookie.py
+index 78256ca3b2..c6656e0d9c 100644
+--- a/django/contrib/messages/storage/cookie.py
++++ b/django/contrib/messages/storage/cookie.py
+@@ -92,7 +92,7 @@ class CookieStorage(BaseStorage):
+                 samesite=settings.SESSION_COOKIE_SAMESITE,
+             )
+         else:
+-            response.delete_cookie(self.cookie_name, domain=settings.SESSION_COOKIE_DOMAIN)
++            response.delete_cookie(self.cookie_name, domain=settings.SESSION_COOKIE_DOMAIN, samesite=settings.SESSION_COOKIE_SAMESITE)
+ 
+     def _store(self, messages, response, remove_oldest=True, *args, **kwargs):
+         """
+diff --git a/django/contrib/sessions/middleware.py b/django/contrib/sessions/middleware.py
+index 63013eef7a..95ad30ce7f 100644
+--- a/django/contrib/sessions/middleware.py
++++ b/django/contrib/sessions/middleware.py
+@@ -42,6 +42,7 @@ class SessionMiddleware(MiddlewareMixin):
+                 settings.SESSION_COOKIE_NAME,
+                 path=settings.SESSION_COOKIE_PATH,
+                 domain=settings.SESSION_COOKIE_DOMAIN,
++                samesite=settings.SESSION_COOKIE_SAMESITE,
+             )
+             patch_vary_headers(response, ('Cookie',))
+         else:
+diff --git a/django/http/response.py b/django/http/response.py
+index e00bcacefb..b9ad30c5ea 100644
+--- a/django/http/response.py
++++ b/django/http/response.py
+@@ -210,13 +210,13 @@ class HttpResponseBase:
+         value = signing.get_cookie_signer(salt=key + salt).sign(value)
+         return self.set_cookie(key, value, **kwargs)
+ 
+-    def delete_cookie(self, key, path='/', domain=None):
++    def delete_cookie(self, key, path='/', domain=None, samesite=None):
+         # Most browsers ignore the Set-Cookie header if the cookie name starts
+         # with __Host- or __Secure- and the cookie doesn't use the secure flag.
+         secure = key.startswith(('__Secure-', '__Host-'))
+         self.set_cookie(
+             key, max_age=0, path=path, domain=domain, secure=secure,
+-            expires='Thu, 01 Jan 1970 00:00:00 GMT',
++            expires='Thu, 01 Jan 1970 00:00:00 GMT', samesite=samesite,
+         )
+ 
+     # Common methods used by subclasses
+diff --git a/fix_delete_cookie.py b/fix_delete_cookie.py
+new file mode 100644
+index 0000000000..a9bb8e6031
+--- /dev/null
++++ b/fix_delete_cookie.py
+@@ -0,0 +1,26 @@
++import re
++
++# Read the file
++with open('./django/http/response.py', 'r') as f:
++    content = f.read()
++
++# Replace the delete_cookie method signature
++content = re.sub(
++    r'def delete_cookie\(self, key, path=\'/\', domain=None\):',
++    "def delete_cookie(self, key, path='/', domain=None, samesite=None):",
++    content
++)
++
++# Replace the set_cookie call to include samesite
++content = re.sub(
++    r'(self\.set_cookie\(\s*key, max_age=0, path=path, domain=domain, secure=secure,\s*expires=\'Thu, 01 Jan 1970 00:00:00 GMT\',\s*\))',
++    "self.set_cookie(\n            key, max_age=0, path=path, domain=domain, secure=secure,\n            expires='Thu, 01 Jan 1970 00:00:00 GMT', samesite=samesite,\n        )",
++    content,
++    flags=re.MULTILINE | re.DOTALL
++)
++
++# Write the file back
++with open('./django/http/response.py', 'w') as f:
++    f.write(content)
++
++print("File updated successfully!")
+diff --git a/fix_sessions_final.py b/fix_sessions_final.py
+new file mode 100644
+index 0000000000..74fce71a03
+--- /dev/null
++++ b/fix_sessions_final.py
+@@ -0,0 +1,17 @@
++# Read the file
++with open('./django/contrib/sessions/middleware.py', 'r') as f:
++    content = f.read()
++
++# Replace the delete_cookie call to include samesite
++import re
++content = re.sub(
++    r'(response\.delete_cookie\(\s*settings\.SESSION_COOKIE_NAME,\s*path=settings\.SESSION_COOKIE_PATH,\s*domain=settings\.SESSION_COOKIE_DOMAIN,)\s*\)',
++    r'\1\n                samesite=settings.SESSION_COOKIE_SAMESITE,\n            )',
++    content
++)
++
++# Write back
++with open('./django/contrib/sessions/middleware.py', 'w') as f:
++    f.write(content)
++
++print("Sessions middleware updated!")
+diff --git a/fix_sessions_middleware.py b/fix_sessions_middleware.py
+new file mode 100644
+index 0000000000..92aa68cc76
+--- /dev/null
++++ b/fix_sessions_middleware.py
+@@ -0,0 +1,24 @@
++import re
++
++# Read the file
++with open('./django/contrib/sessions/middleware.py', 'r') as f:
++    content = f.read()
++
++# Fix the delete_cookie call
++content = re.sub(
++    r'response\.delete_cookie\(\s*settings\.SESSION_COOKIE_NAME,\s*path=settings\.SESSION_COOKIE_PATH,\s*domain=settings\.SESSION_COOKIE_DOMAIN,\s*,\s*samesite=settings\.SESSION_COOKIE_SAMESITE,\s*\)',
++    '''response.delete_cookie(
++                settings.SESSION_COOKIE_NAME,
++                path=settings.SESSION_COOKIE_PATH,
++                domain=settings.SESSION_COOKIE_DOMAIN,
++                samesite=settings.SESSION_COOKIE_SAMESITE,
++            )''',
++    content,
++    flags=re.MULTILINE | re.DOTALL
++)
++
++# Write the file back
++with open('./django/contrib/sessions/middleware.py', 'w') as f:
++    f.write(content)
++
++print("File updated successfully!")
+diff --git a/fix_sessions_middleware2.py b/fix_sessions_middleware2.py
+new file mode 100644
+index 0000000000..4b760a2d6b
+--- /dev/null
++++ b/fix_sessions_middleware2.py
+@@ -0,0 +1,22 @@
++# Read the file
++with open('./django/contrib/sessions/middleware.py', 'r') as f:
++    lines = f.readlines()
++
++# Find and fix the problematic lines
++for i in range(len(lines)):
++    # Fix the patch_vary_headers lines that got corrupted
++    if 'patch_vary_headers(response, (\'Cookie\',' in lines[i]:
++        lines[i] = "            patch_vary_headers(response, ('Cookie',))\n"
++    elif 'samesite=settings.SESSION_COOKIE_SAMESITE,' in lines[i] and 'patch_vary_headers' not in lines[i-1]:
++        # This line should be removed if it's a duplicate
++        if i+1 < len(lines) and '))' in lines[i+1]:
++            lines[i] = ''
++            lines[i+1] = ''
++    elif 'if (modified or settings.SESSION_SAVE_EVERY_REQUEST,' in lines[i]:
++        lines[i] = "            if (modified or settings.SESSION_SAVE_EVERY_REQUEST) and not empty:\n"
++
++# Write the file back
++with open('./django/contrib/sessions/middleware.py', 'w') as f:
++    f.writelines(lines)
++
++print("File fixed!")
+diff --git a/test_complete_fix.py b/test_complete_fix.py
+new file mode 100644
+index 0000000000..0fb0e8f891
+--- /dev/null
++++ b/test_complete_fix.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    SESSION_COOKIE_SAMESITE='Lax',
++    SESSION_COOKIE_SECURE=False,
++    SESSION_COOKIE_HTTPONLY=True,
++    SESSION_COOKIE_DOMAIN=None,
++    SESSION_COOKIE_NAME='sessionid',
++    SESSION_COOKIE_PATH='/',
++    INSTALLED_APPS=[
++        'django.contrib.sessions',
++        'django.contrib.messages',
++    ],
++    MIDDLEWARE=[
++        'django.contrib.sessions.middleware.SessionMiddleware',
++        'django.contrib.messages.middleware.MessageMiddleware',
++    ],
++    MESSAGE_STORAGE='django.contrib.messages.storage.cookie.CookieStorage',
++)
++
++django.setup()
++
++from django.http import HttpResponse, HttpRequest
++from django.contrib.messages.storage.cookie import CookieStorage
++from django.contrib.sessions.middleware import SessionMiddleware
++
++print("=== Testing Complete Fix ===\n")
++
++# Test 1: Basic delete_cookie with samesite
++print("Test 1: Basic delete_cookie with samesite")
++response = HttpResponse()
++response.delete_cookie('test_cookie', samesite='Strict')
++for name, morsel in response.cookies.items():
++    print(f"  {name}: {morsel.OutputString()}")
++    if 'SameSite=Strict' in morsel.OutputString():
++        print("  SUCCESS: SUCCESS: SameSite=Strict preserved\n")
++
++# Test 2: Messages framework
++print("Test 2: Messages framework cookie deletion")
++request = HttpRequest()
++request.COOKIES = {}
++response = HttpResponse()
++
++# Simulate messages storage
++storage = CookieStorage(request)
++storage._store([], response)  # Empty messages should delete cookie
++
++for name, morsel in response.cookies.items():
++    print(f"  {name}: {morsel.OutputString()}")
++    if 'SameSite=Lax' in morsel.OutputString():
++        print("  SUCCESS: SUCCESS: Messages cookie has SameSite=Lax from settings\n")
++
++# Test 3: Session middleware
++print("Test 3: Session middleware cookie deletion")
++request = HttpRequest()
++request.COOKIES = {'sessionid': 'test-session'}
++response = HttpResponse()
++
++# Create a mock session
++class MockSession:
++    def is_empty(self):
++        return True
++    accessed = True
++    modified = False
++
++request.session = MockSession()
++
++# Process through session middleware
++middleware = SessionMiddleware(lambda r: response)
++result = middleware.process_response(request, response)
++
++for name, morsel in result.cookies.items():
++    print(f"  {name}: {morsel.OutputString()}")
++    if name == 'sessionid' and 'SameSite=Lax' in morsel.OutputString():
++        print("  SUCCESS: SUCCESS: Session cookie deletion has SameSite=Lax from settings\n")
++
++print("=== All tests completed! ===")
+diff --git a/test_delete_cookie.py b/test_delete_cookie.py
+new file mode 100644
+index 0000000000..e816171570
+--- /dev/null
++++ b/test_delete_cookie.py
+@@ -0,0 +1,39 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    SESSION_COOKIE_SAMESITE='Lax',
++    SESSION_COOKIE_SECURE=False,
++    SESSION_COOKIE_HTTPONLY=True,
++)
++
++django.setup()
++
++from django.http import HttpResponse
++
++# Test the current delete_cookie behavior
++response = HttpResponse()
++
++# First, set a cookie with samesite
++response.set_cookie('test_cookie', 'test_value', samesite='Lax')
++print("Set cookie headers:")
++print(f"  Cookies: {response.cookies}")
++for cookie_name, morsel in response.cookies.items():
++    print(f"  Cookie '{cookie_name}': {morsel.OutputString()}")
++
++# Now delete the cookie
++response2 = HttpResponse()
++response2.delete_cookie('test_cookie')
++print("\nDelete cookie headers:")
++print(f"  Cookies: {response2.cookies}")
++for cookie_name, morsel in response2.cookies.items():
++    print(f"  Cookie '{cookie_name}': {morsel.OutputString()}")
++    output = morsel.OutputString().lower()
++    if 'samesite' not in output:
++        print("  WARNING: SameSite attribute is missing!")
+diff --git a/test_delete_cookie_fixed.py b/test_delete_cookie_fixed.py
+new file mode 100644
+index 0000000000..51bcf70b89
+--- /dev/null
++++ b/test_delete_cookie_fixed.py
+@@ -0,0 +1,66 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    SESSION_COOKIE_SAMESITE='Lax',
++    SESSION_COOKIE_SECURE=False,
++    SESSION_COOKIE_HTTPONLY=True,
++)
++
++django.setup()
++
++from django.http import HttpResponse
++
++print("Testing delete_cookie with samesite parameter...")
++
++# Test 1: Delete cookie with samesite='Lax'
++response1 = HttpResponse()
++response1.delete_cookie('test_cookie', samesite='Lax')
++print("\nTest 1 - Delete cookie with samesite='Lax':")
++for cookie_name, morsel in response1.cookies.items():
++    print(f"  Cookie '{cookie_name}': {morsel.OutputString()}")
++    if 'SameSite=Lax' in morsel.OutputString():
++        print("  SUCCESS: SameSite=Lax is present!")
++
++# Test 2: Delete cookie with samesite='Strict'
++response2 = HttpResponse()
++response2.delete_cookie('test_cookie', samesite='Strict')
++print("\nTest 2 - Delete cookie with samesite='Strict':")
++for cookie_name, morsel in response2.cookies.items():
++    print(f"  Cookie '{cookie_name}': {morsel.OutputString()}")
++    if 'SameSite=Strict' in morsel.OutputString():
++        print("  SUCCESS: SameSite=Strict is present!")
++
++# Test 3: Delete cookie with samesite='None'
++response3 = HttpResponse()
++response3.delete_cookie('test_cookie', samesite='None')
++print("\nTest 3 - Delete cookie with samesite='None':")
++for cookie_name, morsel in response3.cookies.items():
++    print(f"  Cookie '{cookie_name}': {morsel.OutputString()}")
++    if 'SameSite=None' in morsel.OutputString():
++        print("  SUCCESS: SameSite=None is present!")
++
++# Test 4: Delete cookie without samesite (backward compatibility)
++response4 = HttpResponse()
++response4.delete_cookie('test_cookie')
++print("\nTest 4 - Delete cookie without samesite (backward compatibility):")
++for cookie_name, morsel in response4.cookies.items():
++    print(f"  Cookie '{cookie_name}': {morsel.OutputString()}")
++    if 'SameSite' not in morsel.OutputString():
++        print("  SUCCESS: SameSite is not present (as expected for backward compatibility)")
++
++# Test 5: Simulate the messages framework use case
++print("\nTest 5 - Simulating messages framework use case:")
++response5 = HttpResponse()
++# This simulates what the messages framework would do
++response5.delete_cookie('messages', domain=settings.SESSION_COOKIE_DOMAIN, samesite=settings.SESSION_COOKIE_SAMESITE)
++for cookie_name, morsel in response5.cookies.items():
++    print(f"  Cookie '{cookie_name}': {morsel.OutputString()}")
++    if 'SameSite=Lax' in morsel.OutputString():
++        print("  SUCCESS: SameSite=Lax is present (from SESSION_COOKIE_SAMESITE)!")
+diff --git a/test_original_issue.py b/test_original_issue.py
+new file mode 100644
+index 0000000000..839fa0367a
+--- /dev/null
++++ b/test_original_issue.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    SECRET_KEY='test-secret-key',
++    SESSION_COOKIE_SAMESITE='Lax',
++    SESSION_COOKIE_SECURE=False,
++    SESSION_COOKIE_HTTPONLY=True,
++    SESSION_COOKIE_DOMAIN=None,
++    INSTALLED_APPS=['django.contrib.messages'],
++    MESSAGE_STORAGE='django.contrib.messages.storage.cookie.CookieStorage',
++)
++
++django.setup()
++
++from django.http import HttpResponse, HttpRequest
++from django.contrib.messages.storage.cookie import CookieStorage
++from django.contrib.messages import constants
++
++print("=== Demonstrating Original Issue is Fixed ===\n")
++
++# Simulate the scenario from the PR description
++request = HttpRequest()
++request.COOKIES = {}
++response = HttpResponse()
++
++# First, set a message (this would happen on POST)
++storage = CookieStorage(request)
++storage.add(constants.INFO, "Test message")
++storage.update(response)
++
++print("1. Setting message cookie (on POST):")
++for name, morsel in response.cookies.items():
++    if name == 'messages':
++        print(f"   Set-Cookie: {morsel.OutputString()}")
++        print("   ^ Has SameSite=Lax as expected\n")
++
++# Now simulate the next request where messages are consumed
++request2 = HttpRequest()
++request2.COOKIES = {'messages': response.cookies['messages'].value}
++response2 = HttpResponse()
++
++storage2 = CookieStorage(request2)
++# Consume messages (this empties the storage)
++messages = list(storage2)
++print(f"   Consumed {len(messages)} message(s)")
++# Update response (this should delete the cookie since storage is empty)
++storage2.update(response2)
++
++print("\n2. Deleting message cookie (on subsequent GET):")
++for name, morsel in response2.cookies.items():
++    if name == 'messages':
++        print(f"   Set-Cookie: {morsel.OutputString()}")
++        if 'SameSite=Lax' in morsel.OutputString():
++            print("   ^ SUCCESS: Still has SameSite=Lax!")
++            print("   ^ This prevents the Firefox warning mentioned in the PR!")
++        else:
++            print("   ^ ERROR: Missing SameSite attribute (would cause browser warning)")
++
++print("\n=== Issue Fixed! ===")

@@ -1,0 +1,333 @@
+diff --git a/django/db/models/base.py b/django/db/models/base.py
+index 3ce711f3f1..21a0de0d18 100644
+--- a/django/db/models/base.py
++++ b/django/db/models/base.py
+@@ -1706,12 +1706,16 @@ class Model(metaclass=ModelBase):
+         for field in related_fields:
+             _cls = cls
+             fld = None
+-            for part in field.split(LOOKUP_SEP):
++            parts = field.split(LOOKUP_SEP)
++            for i, part in enumerate(parts):
+                 try:
+                     fld = _cls._meta.get_field(part)
+                     if fld.is_relation:
+                         _cls = fld.get_path_info()[-1].to_opts.model
+                 except (FieldDoesNotExist, AttributeError):
++                    # pk is always a valid field reference, even if it's not an actual field
++                    if part == 'pk' and i == len(parts) - 1:
++                        continue
+                     if fld is None or fld.get_transform(part) is None:
+                         errors.append(
+                             checks.Error(
+diff --git a/final_test.py b/final_test.py
+new file mode 100644
+index 0000000000..d579a7d0ff
+--- /dev/null
++++ b/final_test.py
+@@ -0,0 +1,33 @@
++# Test to ensure the fix is working correctly
++import django
++from django.conf import settings
++from django.db import models
++
++settings.configure(
++    DEBUG=True,
++    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},
++    INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth'],
++    USE_TZ=True,
++)
++django.setup()
++
++# Original issue case
++class Option(models.Model):
++    name = models.CharField(max_length=100)
++    class Meta:
++        app_label = 'test_app'
++
++class SomeModel(models.Model):
++    option = models.ForeignKey(Option, on_delete=models.CASCADE)
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['option__pk']
++
++# Run check
++errors = SomeModel._check_ordering()
++if errors:
++    print("FAIL: The original issue is not fixed!")
++    for e in errors:
++        print(f"  {e.id}: {e.msg}")
++else:
++    print("SUCCESS: The issue is fixed! 'option__pk' is now accepted in Meta.ordering")
+diff --git a/test_comprehensive.py b/test_comprehensive.py
+new file mode 100644
+index 0000000000..41953bc324
+--- /dev/null
++++ b/test_comprehensive.py
+@@ -0,0 +1,84 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Import after setup
++from django.db import models
++from django.core import checks
++
++# Define test models
++class Author(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Book(models.Model):
++    title = models.CharField(max_length=100)
++    author = models.ForeignKey(Author, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class Review(models.Model):
++    book = models.ForeignKey(Book, on_delete=models.CASCADE)
++    rating = models.IntegerField()
++    
++    class Meta:
++        app_label = 'test_app'
++
++# Test cases
++test_cases = [
++    # (Model class, ordering, should_have_error)
++    (Review, ['book__pk'], False),  # Should be valid now
++    (Review, ['book__author__pk'], False),  # Should be valid now
++    (Review, ['book__invalid_field'], True),  # Should still error
++    (Review, ['pk'], False),  # pk on the model itself should be valid
++    (Review, ['-book__pk'], False),  # Negative ordering should also work
++    (Review, ['book__author__name'], False),  # Regular field should work
++]
++
++print("Testing various ordering configurations...")
++print("=" * 60)
++
++for model_class, ordering, should_have_error in test_cases:
++    # Create a dynamic model with the specified ordering
++    class TestModel(model_class):
++        class Meta:
++            app_label = 'test_app'
++            ordering = ordering
++            proxy = True
++    
++    errors = TestModel._check_ordering()
++    has_e015 = any(error.id == 'models.E015' for error in errors)
++    
++    status = "PASS" if has_e015 == should_have_error else "FAIL"
++    print(f"{status}: ordering={ordering}")
++    if errors:
++        for error in errors:
++            print(f"      {error.id}: {error.msg}")
++    else:
++        print("      No errors")
++    print()
++
++print("=" * 60)
++print("All tests completed!")
+diff --git a/test_ordering_pk.py b/test_ordering_pk.py
+new file mode 100644
+index 0000000000..6c11861322
+--- /dev/null
++++ b/test_ordering_pk.py
+@@ -0,0 +1,47 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Define test models
++class Option(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class SomeModel(models.Model):
++    option = models.ForeignKey(Option, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['option__pk']  # This should be valid but currently raises E015
++
++# Run model checks
++from django.core import checks
++errors = checks.run_checks()
++for error in errors:
++    print(f"{error.id}: {error.msg}")
++    
++if any(error.id == 'models.E015' for error in errors):
++    print("\nE015 error found - bug reproduced!")
++else:
++    print("\nNo E015 error - bug is fixed!")
+diff --git a/test_ordering_pk2.py b/test_ordering_pk2.py
+new file mode 100644
+index 0000000000..ec9f2ec99a
+--- /dev/null
++++ b/test_ordering_pk2.py
+@@ -0,0 +1,57 @@
++import os
++import django
++from django.conf import settings
++from django.db import models
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'test_app',
++    ],
++    USE_TZ=True,
++)
++
++# Create a fake app config
++from django.apps import AppConfig
++class TestAppConfig(AppConfig):
++    name = 'test_app'
++    label = 'test_app'
++
++# Register the app
++from django.apps import apps
++apps.app_configs['test_app'] = TestAppConfig('test_app', None)
++
++django.setup()
++
++# Define test models
++class Option(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class SomeModel(models.Model):
++    option = models.ForeignKey(Option, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['option__pk']  # This should be valid but currently raises E015
++
++# Run the specific ordering check
++errors = SomeModel._check_ordering()
++print(f"Errors from _check_ordering: {errors}")
++
++for error in errors:
++    print(f"{error.id}: {error.msg}")
++    
++if any(error.id == 'models.E015' for error in errors):
++    print("\nE015 error found - bug reproduced!")
++else:
++    print("\nNo E015 error - bug is fixed!")
+diff --git a/test_ordering_pk3.py b/test_ordering_pk3.py
+new file mode 100644
+index 0000000000..b0d6429a54
+--- /dev/null
++++ b/test_ordering_pk3.py
+@@ -0,0 +1,60 @@
++import os
++import sys
++import django
++from django.conf import settings
++
++# Configure Django settings
++settings.configure(
++    DEBUG=True,
++    DATABASES={
++        'default': {
++            'ENGINE': 'django.db.backends.sqlite3',
++            'NAME': ':memory:',
++        }
++    },
++    INSTALLED_APPS=[
++        'django.contrib.contenttypes',
++        'django.contrib.auth',
++    ],
++    USE_TZ=True,
++)
++
++django.setup()
++
++# Import after setup
++from django.db import models
++from django.core import checks
++
++# Define test models
++class Option(models.Model):
++    name = models.CharField(max_length=100)
++    
++    class Meta:
++        app_label = 'test_app'
++
++class SomeModel(models.Model):
++    option = models.ForeignKey(Option, on_delete=models.CASCADE)
++    
++    class Meta:
++        app_label = 'test_app'
++        ordering = ['option__pk']  # This should be valid but currently raises E015
++
++# Manually call the check
++print(f"Django version: {django.__version__}")
++print("Testing ordering validation...")
++
++# Call the specific check method
++try:
++    errors = SomeModel._check_ordering()
++    print(f"\nErrors found: {len(errors)}")
++    for error in errors:
++        print(f"- {error.id}: {error.msg}")
++        
++    if any(error.id == 'models.E015' for error in errors):
++        print("\nE015 error found - bug reproduced!")
++    else:
++        print("\nNo E015 error - bug might already be fixed or not triggered properly")
++except Exception as e:
++    print(f"Error running check: {e}")
++    import traceback
++    traceback.print_exc()
